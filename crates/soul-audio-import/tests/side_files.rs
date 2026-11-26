@@ -454,3 +454,28 @@ fn a_side_file_that_cannot_be_opened_is_retried_next_scan() {
         }
     );
 }
+
+#[test]
+fn a_warm_rescan_opens_no_file_and_skips_unchanged_artwork_folders() {
+    let r = tree("gating");
+    let cold = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    assert!(cold.covers.iter().any(Option::is_some));
+    let warm = scan_incremental(&r, &cold.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(
+        warm.stats.files_opened, 0,
+        "no tag, header or cover read on a warm rescan"
+    );
+    assert!(
+        warm.stats.dirs_listed < cold.stats.dirs_listed,
+        "Scans/ folders are not re-listed"
+    );
+    assert_eq!(warm.input.side_files.len(), cold.input.side_files.len());
+    assert_eq!(warm.covers, cold.covers);
+    put(&r, "Artist/Album A/Scans/Front.jpg", &jpeg(1000, 1000));
+    let after = scan_incremental(&r, &warm.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(
+        after.input.side_files.len(),
+        cold.input.side_files.len() + 1,
+        "a changed Scans/ mtime re-lists it"
+    );
+}

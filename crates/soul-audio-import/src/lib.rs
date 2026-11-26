@@ -29,10 +29,14 @@ mod identity;
 pub mod journal;
 mod keys;
 mod sidefiles;
+mod walk;
 
+pub use cover::CoverChoice;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use keys::{KIND_FLAC_MD5, content_key};
 pub use sidefiles::SideMeta;
+pub use walk::DirListing;
+use walk::{WalkCtx, Walked};
 
 /// Extensions the decoders support (lower-cased comparison). Together with
 /// [`KNOWN_AUDIO_WE_DO_NOT_DECODE`] this is exactly
@@ -118,9 +122,6 @@ impl Skips {
     }
 }
 
-/// Last-resort recursion guard against a pathological tree.
-const MAX_DEPTH: usize = 64;
-
 /// Whether a scan should import `path`.
 ///
 /// The extension must be one the decoders handle AND its decoder must be built
@@ -143,99 +144,6 @@ fn is_supported(path: &Path) -> bool {
     // `AAC_ENABLED` reflects the feature as resolved across the whole dependency
     // graph, so this agrees with whatever decoder was actually compiled.
     ext != "aac" || soul_audio_core::AAC_ENABLED
-}
-
-/// Skip dotfiles / dot-dirs (macOS `._*` AppleDouble sidecars, `.DS_Store`, …).
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
-}
-
-/// What a walk found: the audio files to import and the side files, each with
-/// its stamp (from the directory listing, no extra `stat`), plus every folder
-/// that holds a file with an audio extension (imported or not).
-#[derive(Debug, Default)]
-pub(crate) struct Walked {
-    pub(crate) audio: Vec<(PathBuf, FileStamp)>,
-    /// Non-audio files, minus hidden entries and OS junk (`Thumbs.db`, …).
-    pub(crate) side: Vec<(PathBuf, FileStamp)>,
-    pub(crate) audio_dirs: HashSet<PathBuf>,
-    /// Importable audio files whose metadata could not be read.
-    pub(crate) unreadable: HashSet<PathBuf>,
-    pub(crate) dirs_listed: usize,
-}
-
-/// Recursively collect files under `dir`, sorted for deterministic ids.
-/// Robust like the desktop service scan: symlink cycles terminate (canonical
-/// visited-set), an unreadable subdir is skipped with a warning, and only the
-/// root's own failure propagates.
-fn walk(
-    dir: &Path,
-    out: &mut Walked,
-    visited: &mut HashSet<PathBuf>,
-    skips: &mut Skips,
-    depth: usize,
-    progress: &mut dyn FnMut(ScanProgress),
-) -> std::io::Result<()> {
-    if depth >= MAX_DEPTH {
-        return Ok(());
-    }
-    let canon = std::fs::canonicalize(dir)?;
-    if !visited.insert(canon) {
-        return Ok(());
-    }
-    let listing = std::fs::read_dir(dir)?;
-    out.dirs_listed += 1;
-    let mut entries: Vec<std::fs::DirEntry> = listing.filter_map(Result::ok).collect();
-    entries.sort_by_cached_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let path = entry.path();
-        if is_hidden(&path) {
-            continue;
-        }
-        // The listing's metadata, except through a symlink (followed, as before).
-        let meta = match entry.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(&path),
-            _ => entry.metadata(),
-        };
-        let meta = match meta {
-            Ok(m) => m,
-            Err(_) => {
-                if is_supported(&path) {
-                    out.unreadable.insert(path);
-                }
-                continue;
-            }
-        };
-        if meta.is_dir() {
-            if let Err(e) = walk(&path, out, visited, skips, depth + 1, progress) {
-                eprintln!("import: skipping unreadable dir {path:?}: {e}");
-            }
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if soul_audio_tags::side::is_audio_name(name) {
-            out.audio_dirs.insert(dir.to_path_buf());
-        }
-        if is_supported(&path) {
-            out.audio.push((path, stamp_of(&meta)));
-        } else if soul_audio_tags::side::is_audio_name(name) {
-            // Not imported — tell the caller why, so the app can say so rather
-            // than leaving the user to wonder where their files went.
-            skips.record(&path);
-        } else if !soul_audio_tags::side::is_junk(name) {
-            out.side.push((path, stamp_of(&meta)));
-        }
-    }
-    // One event per listed folder: the audio files found so far (the total
-    // is not known until the walk ends).
-    progress(ScanProgress {
-        phase: ScanPhase::Discovering,
-        done: out.audio.len(),
-        total: out.audio.len(),
-    });
-    Ok(())
 }
 
 /// Open `path` once: tags + stream facts, then the audio key over the same
@@ -271,9 +179,10 @@ struct Interner {
     album_ids: HashMap<(u32, String, String), u32>,
     albums: Vec<AlbumMeta>,
     // Parallel to `albums`, recorded on first sight: the album's filesystem
-    // folder and one representative track path — cover-art discovery's inputs.
+    // folder and its representative track (input index) — the cover choice's
+    // inputs.
     album_dirs: Vec<PathBuf>,
-    album_tracks: Vec<PathBuf>,
+    album_tracks: Vec<usize>,
 }
 
 impl Interner {
@@ -343,7 +252,7 @@ impl Interner {
     /// Intern an album under folder-isolation, keyed on its ALBUM ROOT folder,
     /// title and MusicBrainz release id; fills its metadata on first sight
     /// (first track wins), along with `dir` (the album root on disk) and
-    /// `track_path` (a representative track, for embedded cover-art discovery).
+    /// `track` (the representative track's input index, for the cover choice).
     /// `disc_count` starts at 1 and grows via [`Interner::note_disc`].
     #[allow(clippy::too_many_arguments)] // album identity + both dates + cover-discovery inputs
     fn album(
@@ -355,7 +264,7 @@ impl Interner {
         original_date: soul_audio_catalog::PackedDate,
         release_date: soul_audio_catalog::PackedDate,
         dir: &Path,
-        track_path: &Path,
+        track: usize,
     ) -> u32 {
         let key = (folder, title.to_owned(), mb_album_id.to_owned());
         if let Some(&id) = self.album_ids.get(&key) {
@@ -373,7 +282,7 @@ impl Interner {
             ..Default::default()
         });
         self.album_dirs.push(dir.to_owned());
-        self.album_tracks.push(track_path.to_owned());
+        self.album_tracks.push(track);
         self.album_ids.insert(key, id);
         id
     }
@@ -616,11 +525,13 @@ fn extract_raw(path: &Path) -> RawTrack {
 pub(crate) struct AlbumDirs {
     pub(crate) roots: HashMap<PathBuf, Option<u32>>,
     pub(crate) disc_dirs: HashMap<PathBuf, PathBuf>,
+    /// Per album: its root folder and its representative track (input index).
+    pub(crate) albums: Vec<(PathBuf, usize)>,
 }
 
 /// Intern a walk-ordered slice of [`RawTrack`]s into a [`CatalogInput`] with
-/// folder-isolation, then discover each album's cover; also returns where the
-/// albums live (side-file attribution's input). Deterministic: ids follow the
+/// folder-isolation; also returns where the albums live (side-file
+/// attribution's and the cover choice's input). Deterministic: ids follow the
 /// input order, so the baked index is stable given a stable walk order (the
 /// invariant `scan` and `scan_incremental` share).
 fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
@@ -637,7 +548,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             .entry((album_dir, r.album_name.as_str()))
             .or_insert(r.mb_album_id.as_str());
     }
-    for r in raw {
+    for (i, r) in raw.iter().enumerate() {
         // The track's real folder (its playback locator) …
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
         // … vs. its album root (a disc folder folds into its parent).
@@ -671,7 +582,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             r.original_date,
             r.release_date,
             album_dir,
-            &r.path,
+            i,
         );
         // Disc: tag → disc-folder number (0, e.g. `CD0`, counts as absent) → 1.
         // Subtitle: tag → folder text → "".
@@ -719,12 +630,6 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             ..Default::default()
         });
     }
-    let covers: Vec<Option<Vec<u8>>> = interner
-        .album_dirs
-        .iter()
-        .zip(interner.album_tracks.iter())
-        .map(|(dir, track)| cover::find_album_cover(dir, track, root))
-        .collect();
     for (a, dir) in interner.album_dirs.iter().enumerate() {
         dirs.roots
             .entry(dir.clone())
@@ -738,21 +643,39 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         genres: interner.genres,
         albums: interner.albums,
         folders: interner.folders,
-        covers,
         ..Default::default()
     };
+    dirs.albums = interner
+        .album_dirs
+        .into_iter()
+        .zip(interner.album_tracks)
+        .collect();
     (input, dirs)
 }
 
 /// Scan `root` into a [`CatalogInput`] (the baker's input), reading tags and
-/// interning artists/albums/folders with folder-isolation. An unreadable `root`
+/// interning artists/albums/folders with folder-isolation, and the chosen
+/// covers' bytes ([`load_covers`]). An unreadable `root`
 /// errors; unreadable subtrees/tags degrade (never fail the whole scan). This is
 /// a one-shot scan from an [ephemeral](ScanCache::ephemeral) cache: every file
 /// is read, uids are minted in walk order from 1 (so the bake is
 /// deterministic) and `source_uid` is 0. For repeat scans prefer
 /// [`scan_incremental`].
 pub fn scan(root: &Path) -> std::io::Result<CatalogInput> {
-    scan_incremental(root, &ScanCache::ephemeral(), 1, &mut |_| {}).map(|o| o.input)
+    let outcome = scan_incremental(root, &ScanCache::ephemeral(), 1, &mut |_| {})?;
+    let mut input = outcome.input;
+    input.covers = load_covers(&outcome.covers);
+    Ok(input)
+}
+
+/// Read the bytes of each chosen cover ([`ScanOutcome::covers`]), aligned to
+/// the choices; a failed read is `None` (cover art is best-effort).
+#[must_use]
+pub fn load_covers(choices: &[Option<CoverChoice>]) -> Vec<Option<Vec<u8>>> {
+    choices
+        .iter()
+        .map(|c| c.as_ref().and_then(cover::load_cover))
+        .collect()
 }
 
 /// Scan `root` and bake the `.soulidx` `index.sidx` bytes.
@@ -953,6 +876,10 @@ pub struct Metadata {
     /// file's header is never read again.
     #[cfg_attr(feature = "serde", serde(default))]
     sides: HashMap<PathBuf, (FileStamp, SideMeta)>,
+    /// Folder listings, so a folder without audio whose mtime is unchanged
+    /// is not listed again (see [`DirListing`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    dirs: HashMap<PathBuf, DirListing>,
 }
 
 impl Metadata {
@@ -1125,10 +1052,12 @@ pub struct ScanProgress {
 /// header reads (an unchanged file is never opened twice).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanStats {
-    /// `read_dir` calls.
+    /// `read_dir` calls (a folder without audio whose mtime is unchanged is
+    /// not listed again).
     pub dirs_listed: usize,
-    /// Files opened for tag reads and side-file header reads (album cover
-    /// discovery is not counted).
+    /// Every file the scan opened: tag reads and side-file header reads. The
+    /// cover choice opens none (it comes from the walk); cover bytes are read
+    /// only by [`load_covers`], outside the scan.
     pub files_opened: usize,
     /// Side files whose header was read (new or changed stamp).
     pub side_headers_read: usize,
@@ -1136,7 +1065,8 @@ pub struct ScanStats {
 
 /// The result of an incremental scan.
 pub struct ScanOutcome {
-    /// Ready to bake via [`soul_audio_index::build::write_index`].
+    /// Ready to bake via [`soul_audio_index::build::write_index`]. Its
+    /// `covers` is empty: the scan reads no cover bytes (see [`Self::covers`]).
     pub input: CatalogInput,
     /// The updated cache — persist/keep it to make the next scan incremental.
     pub cache: ScanCache,
@@ -1175,6 +1105,9 @@ pub struct ScanOutcome {
     pub skipped: Vec<SkippedGroup>,
     /// What the scan touched on disk.
     pub stats: ScanStats,
+    /// Each album's chosen cover, aligned to `input.albums` (`None` = no
+    /// cover). Bytes are not read: pass this to [`load_covers`].
+    pub covers: Vec<Option<CoverChoice>>,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -1351,12 +1284,17 @@ fn scan_incremental_inner(
     // 1. Discovery: walk (sorted, deterministic); stamps come from the
     //    listing. A file whose metadata cannot be read is treated as not
     //    present (it may become a ghost with reason `Unreadable`).
-    let mut walked = Walked::default();
-    let mut visited = HashSet::new();
-    let mut skips = Skips::default();
-    walk(root, &mut walked, &mut visited, &mut skips, 0, progress)?;
+    let mut cx = WalkCtx::new(&prior.metadata.dirs);
+    walk::walk(root, walk::mtime_of(root), &mut cx, 0, progress)?;
+    let WalkCtx {
+        next: dirs,
+        out: mut walked,
+        skips,
+        dirs_listed,
+        ..
+    } = cx;
     let mut stats = ScanStats {
-        dirs_listed: walked.dirs_listed,
+        dirs_listed,
         ..ScanStats::default()
     };
     let current = std::mem::take(&mut walked.audio);
@@ -1662,6 +1600,8 @@ fn scan_incremental_inner(
     );
     input.side_files = sides.rows;
     metadata.sides = sides.cache;
+    metadata.dirs = dirs;
+    let covers = choose_covers(root, &walked, &album_dirs, &raw);
     for (i, t) in input.tracks.iter_mut().enumerate() {
         t.uid = uids[i];
         t.audio_key = raw[i].audio_key;
@@ -1712,7 +1652,30 @@ fn scan_incremental_inner(
         journal_ignored,
         journal_mark,
         stats,
+        covers,
     })
+}
+
+/// Each album's cover, chosen from the walk alone (no file is opened).
+fn choose_covers(
+    root: &Path,
+    walked: &Walked,
+    dirs: &AlbumDirs,
+    raw: &[RawTrack],
+) -> Vec<Option<CoverChoice>> {
+    let mut files = cover::DirFiles::default();
+    for (p, stamp) in &walked.side {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+            files.push(dir, name, stamp.size);
+        }
+    }
+    dirs.albums
+        .iter()
+        .map(|(dir, rep)| {
+            let r = &raw[*rep];
+            cover::choose_cover(dir, &r.path, r.has_art, root, &files)
+        })
+        .collect()
 }
 
 /// The side rows of a scan and the side-file cache to keep.
@@ -2218,8 +2181,8 @@ mod uid_tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::{
-        FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache, SideMeta,
-        TrackIdentity,
+        CoverChoice, DirListing, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack,
+        ScanCache, SideMeta, TrackIdentity,
     };
 
     /// The persistable cache types derive serde under the `serde` feature (the
@@ -2237,11 +2200,14 @@ mod serde_tests {
         assert_serde::<Ghost>();
         assert_serde::<MatchRule>();
         assert_serde::<SideMeta>();
+        assert_serde::<DirListing>();
+        assert_serde::<CoverChoice>();
     }
 
-    /// Side-file header facts persist with the metadata (a warm scan from
-    /// the round-tripped metadata reads no side header), and metadata written
-    /// before side files existed still loads.
+    /// Side-file header facts and folder listings persist with the metadata
+    /// (a warm scan from the round-tripped metadata reads no side header and
+    /// does not re-list the artwork folder), and metadata written before side
+    /// files existed still loads.
     #[test]
     fn side_meta_round_trips_with_the_metadata() {
         let dir = std::env::temp_dir().join(format!("import-serde-side-{}", std::process::id()));
@@ -2250,8 +2216,10 @@ mod serde_tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
         std::fs::copy(data.join("tagged.flac"), dir.join("A/a.flac")).unwrap();
         std::fs::write(dir.join("A/rip.log"), b"Exact Audio Copy V1.0").unwrap();
+        std::fs::create_dir_all(dir.join("A/Scans")).unwrap();
+        std::fs::write(dir.join("A/Scans/Front.jpg"), b"jpeg").unwrap();
         let s0 = super::scan_incremental(&dir, &ScanCache::default(), 1, &mut |_| {}).unwrap();
-        assert_eq!(s0.stats.side_headers_read, 1);
+        assert_eq!(s0.stats.side_headers_read, 2);
         let (id, meta) = s0.cache.into_parts();
         let json = serde_json::to_string(&meta).unwrap();
         let back: Metadata = serde_json::from_str(&json).unwrap();
@@ -2259,7 +2227,13 @@ mod serde_tests {
         let s1 = super::scan_incremental(&dir, &ScanCache::from_parts(id, back), 1, &mut |_| {})
             .unwrap();
         assert_eq!(s1.stats.side_headers_read, 0);
-        assert_eq!(s1.input.side_files.len(), 1);
+        assert_eq!(
+            s1.stats.dirs_listed,
+            s0.stats.dirs_listed - 2,
+            "root and Scans/ reused"
+        );
+        assert_eq!(s1.input.side_files.len(), 2);
+        assert_eq!(s1.covers, s0.covers);
         let old: Metadata = serde_json::from_str(r#"{"entries":{}}"#).unwrap();
         assert!(old.is_empty());
     }
@@ -2791,5 +2765,219 @@ mod supported_tests {
                 "{ext} must stay supported"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_parity_tests {
+    //! Differential: the cover chosen from the walk and loaded lazily equals
+    //! the pre-v9 scan-time discovery (`cover::legacy`) for every album.
+    use super::*;
+
+    /// One album: its dir, the legacy cover bytes and the new ones.
+    type Row = (PathBuf, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// Every album of `root`.
+    fn parity(root: &Path) -> Vec<Row> {
+        let out = scan_incremental(root, &ScanCache::ephemeral(), 4, &mut |_| {}).unwrap();
+        let new = load_covers(&out.covers);
+        // The albums' dirs and representative tracks, as the scan saw them.
+        let empty = HashMap::new();
+        let mut cx = WalkCtx::new(&empty);
+        walk::walk(root, walk::mtime_of(root), &mut cx, 0, &mut |_| {}).unwrap();
+        let raw: Vec<RawTrack> = cx
+            .out
+            .audio
+            .iter()
+            .map(|(p, _)| out.cache.metadata.entries[p].raw.clone())
+            .collect();
+        let (input, dirs) = build_catalog(&raw, root);
+        assert_eq!(input.albums.len(), new.len());
+        assert_eq!(
+            scan(root).unwrap().covers,
+            new,
+            "scan() loads the same bytes"
+        );
+        dirs.albums
+            .iter()
+            .zip(new)
+            .map(|((dir, rep), n)| {
+                let old = cover::legacy::find_album_cover(dir, &raw[*rep].path, root);
+                (dir.clone(), old, n)
+            })
+            .collect()
+    }
+
+    fn testdata(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata")
+            .join(name)
+    }
+
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn track(root: &Path, rel: &str, fixture: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::copy(testdata(fixture), p).unwrap();
+    }
+
+    /// `n` bytes, distinct per `tag`, so equal bytes mean the same file.
+    fn img(tag: &str, n: usize) -> Vec<u8> {
+        let mut v = tag.as_bytes().to_vec();
+        v.resize(n.max(tag.len()), b'.');
+        v
+    }
+
+    fn fresh(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("sai_parity_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    fn assert_parity(root: &Path, expect_some: usize) {
+        let rows = parity(root);
+        for (dir, old, new) in &rows {
+            assert_eq!(old, new, "cover of {dir:?}");
+        }
+        assert_eq!(
+            rows.iter().filter(|r| r.1.is_some()).count(),
+            expect_some,
+            "albums with a cover"
+        );
+    }
+
+    #[test]
+    fn every_cover_rule_picks_the_legacy_bytes() {
+        let r = fresh("rules");
+        put(&r, "folder.jpg", &img("root-folder", 40)); // the parent of every top-level album
+        // Embedded art wins over a sidecar; only the representative track counts.
+        track(&r, "Emb/01.flac", "arted.flac");
+        put(&r, "Emb/cover.jpg", &img("emb-sidecar", 10));
+        track(&r, "Mixed/01.flac", "tagged.flac");
+        track(&r, "Mixed/02.flac", "arted.flac");
+        put(&r, "Mixed/cover.jpg", &img("mixed-sidecar", 10));
+        // Every stem and extension, largest wins; junk and other names ignored.
+        track(&r, "Names/01.flac", "tagged.flac");
+        for (i, n) in [
+            "cover.jpg",
+            "Folder.JPEG",
+            "front.png",
+            "album.webp",
+            "artwork.gif",
+            "COVER.bmp",
+        ]
+        .iter()
+        .enumerate()
+        {
+            put(&r, &format!("Names/{n}"), &img(n, 10 + i * 3));
+        }
+        put(&r, "Names/back.jpg", &img("back", 999));
+        put(&r, "Names/._cover.jpg", &img("apple", 9999));
+        put(&r, "Names/cover.tiff", &img("tiff", 9999));
+        for (i, stem) in ["cover", "folder", "front", "album", "artwork"]
+            .iter()
+            .enumerate()
+        {
+            track(&r, &format!("Stem {i}/01.flac"), "tagged.flac");
+            put(&r, &format!("Stem {i}/{stem}.jpg"), &img(stem, 5));
+        }
+        // Equal sizes: the first listed wins.
+        track(&r, "Tie/01.flac", "tagged.flac");
+        put(&r, "Tie/cover.jpg", &img("tie-a", 7));
+        put(&r, "Tie/folder.jpg", &img("tie-b", 7));
+        track(&r, "Tie Case/01.flac", "tagged.flac");
+        put(&r, "Tie Case/Folder.jpg", &img("tie-c", 7));
+        put(&r, "Tie Case/cover.jpg", &img("tie-d", 7));
+        // Scans/Front*: largest front, case-insensitive folder, fronts only,
+        // a curated cover beats any scan.
+        track(&r, "Scans A/01.flac", "tagged.flac");
+        put(&r, "Scans A/Scans/Front-01.jpg", &img("f1", 100));
+        put(&r, "Scans A/Scans/Front-02.jpg", &img("f2", 800));
+        put(&r, "Scans A/Scans/Back.jpg", &img("bk", 9999));
+        track(&r, "Scans B/01.flac", "tagged.flac");
+        put(&r, "Scans B/scans/front.jpeg", &img("lower", 13));
+        track(&r, "Scans C/01.flac", "tagged.flac");
+        put(&r, "Scans C/Scans/Booklet-01.jpg", &img("booklet", 50));
+        track(&r, "Scans D/01.flac", "tagged.flac");
+        put(&r, "Scans D/cover.jpg", &img("curated", 8));
+        put(&r, "Scans D/Scans/Front.jpg", &img("scan", 9999));
+        // Disc folders: the disc folder beats the parent, the album root beats both.
+        track(&r, "Box/CD1/01.flac", "tagged.flac");
+        track(&r, "Box/CD2/01.flac", "tagged.flac");
+        put(&r, "Box/CD1/folder.jpg", &img("cd1", 4));
+        put(&r, "Box/CD2/folder.jpg", &img("cd2", 400));
+        track(&r, "Box2/CD1/01.flac", "tagged.flac");
+        put(&r, "Box2/CD1/folder.jpg", &img("box2-cd1", 4));
+        put(&r, "Box2/cover.png", &img("box2-root", 2));
+        track(&r, "Box3/Disc 1/01.flac", "tagged.flac");
+        put(&r, "Box3/Disc 1/Scans/Front.jpg", &img("box3-scan", 5));
+        // Parent folder: the artist folder's cover; none above an empty parent.
+        track(&r, "Artist/Album/01.flac", "tagged.flac");
+        put(&r, "Artist/cover.jpg", &img("artist", 30));
+        track(&r, "Deep/Nothing/01.flac", "tagged.flac");
+        put(&r, "Deep/Nothing/Thumbs.db", b"junk");
+        // 20 albums (`Mixed` holds two: its tracks carry different album
+        // tags): all but `Deep/Nothing` resolve one (`Scans C` via the root).
+        assert_parity(&r, 19);
+    }
+
+    #[test]
+    fn the_parent_fallback_never_leaves_the_root() {
+        let base = fresh("bound");
+        put(&base, "folder.jpg", &img("outside", 11));
+        let lib = base.join("Library");
+        track(&lib, "01.flac", "tagged.flac");
+        assert_parity(&lib, 0);
+        let disc = base.join("Disc 1");
+        track(&disc, "01.flac", "tagged.flac");
+        assert_parity(&disc, 0);
+    }
+
+    /// The real library (read-only): every album picks the legacy bytes, and
+    /// a warm rescan with no change opens no file. `SOUL_REAL_LIBRARY`
+    /// overrides the root; `SOUL_PARITY_OUT` receives one line per album.
+    #[test]
+    #[ignore = "reads the real library at E:/audio-library; run with --ignored --nocapture"]
+    fn real_library_cover_parity_and_warm_rescan() {
+        let root = PathBuf::from(
+            std::env::var("SOUL_REAL_LIBRARY").unwrap_or_else(|_| "E:/audio-library".into()),
+        );
+        let rows = parity(&root);
+        let same = rows.iter().filter(|r| r.1 == r.2).count();
+        let mut report = String::new();
+        for (dir, old, new) in &rows {
+            let len = |c: &Option<Vec<u8>>| c.as_ref().map_or(0, Vec::len);
+            report.push_str(&format!(
+                "{}\t{dir:?}\told={}\tnew={}\n",
+                if old == new { "SAME" } else { "DIFF" },
+                len(old),
+                len(new)
+            ));
+        }
+        let t = std::time::Instant::now();
+        let cold = scan_incremental(&root, &ScanCache::default(), 8, &mut |_| {}).unwrap();
+        let cold_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        let warm = scan_incremental(&root, &cold.cache, 8, &mut |_| {}).unwrap();
+        let warm_ms = t.elapsed().as_millis();
+        report.push_str(&format!(
+            "albums={} same={same}\ncold: {:?} in {cold_ms} ms\nwarm: {:?} in {warm_ms} ms\n",
+            rows.len(),
+            cold.stats,
+            warm.stats
+        ));
+        print!("{report}");
+        if let Ok(out) = std::env::var("SOUL_PARITY_OUT") {
+            std::fs::write(out, &report).unwrap();
+        }
+        assert_eq!(warm.covers, cold.covers);
+        assert_eq!(warm.stats.files_opened, 0);
+        assert_eq!(same, rows.len(), "every album picks the legacy cover");
     }
 }
