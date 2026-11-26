@@ -886,3 +886,36 @@ fn unreadable_journal_lines_are_reported() {
             .contains(&(PathBuf::from("no tab here"), PathBuf::new()))
     );
 }
+
+#[test]
+fn the_journal_prefers_the_latest_keyed_ghost_at_a_shared_path() {
+    let r = root("journal-shared-ghost-path");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (u1, u2) = (uid(&s0, &r, "A/01.flac"), uid(&s0, &r, "A/02.flac"));
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    let mut c = s1.cache.clone();
+    // u2 is displaced: a keyless ghost at A/02.flac.
+    assert_eq!(relink(&mut c, u1, &r.join("A/02.flac")), Ok(Some(u2)));
+    let s2 = scan(&r, &c);
+    // The relinked file is deleted: u1 is now a ghost at the same path.
+    let bytes = fs::read(r.join("A/02.flac")).unwrap();
+    fs::remove_file(r.join("A/02.flac")).unwrap();
+    let s3 = scan(&r, &s2.cache);
+    let at_two: Vec<u32> = s3
+        .cache
+        .ghosts()
+        .iter()
+        .filter(|g| g.path == r.join("A/02.flac"))
+        .map(|g| g.uid)
+        .collect();
+    assert_eq!(at_two.len(), 2, "both uids are ghosts at A/02.flac");
+    // It comes back elsewhere and the journal names the old path.
+    put(&r, "B/02.flac", &bytes);
+    journal::record(&r, &[("A/02.flac", "B/02.flac")]).unwrap();
+    let s4 = scan(&r, &s3.cache);
+    assert_eq!(uid(&s4, &r, "B/02.flac"), u1, "not the displaced u2");
+    assert!(s4.cache.ghosts().iter().any(|g| g.uid == u2));
+}

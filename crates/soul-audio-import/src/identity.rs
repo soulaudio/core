@@ -64,6 +64,8 @@ pub(crate) struct Gone<'a> {
     pub(crate) duration_ms: u32,
     pub(crate) mbid: &'a str,
     pub(crate) ghost: bool,
+    /// For a ghost: when it was first found missing (0 for a live track).
+    pub(crate) missing_since_s: u32,
 }
 
 /// A path seen for the first time.
@@ -396,13 +398,31 @@ pub(crate) fn reconcile_report(
         out: Vec::new(),
         scored: 0,
     };
-    // A live track wins over a ghost at the same path (lower index).
-    let by_old: HashMap<&Path, usize> = gone
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(i, g)| (g.path, i))
-        .collect();
+    // Which identity a journal's old path names when several share it: a
+    // live track (vanished in this scan) over any ghost; among ghosts the
+    // most recently ghosted, a keyless one (a relink-displaced uid, whose
+    // audio belongs to another uid) only as a last resort; then the later one.
+    let rank = |i: usize| {
+        let g = &gone[i];
+        let keyless = g.audio_key == 0 && g.duration_ms == 0 && g.mbid.is_empty();
+        (
+            g.ghost,
+            g.ghost && keyless,
+            std::cmp::Reverse(g.missing_since_s),
+            std::cmp::Reverse(i),
+        )
+    };
+    let mut by_old: HashMap<&Path, usize> = HashMap::new();
+    for (i, g) in gone.iter().enumerate() {
+        by_old
+            .entry(g.path)
+            .and_modify(|b| {
+                if rank(i) < rank(*b) {
+                    *b = i;
+                }
+            })
+            .or_insert(i);
+    }
     let by_new: HashMap<&Path, usize> = arrived
         .iter()
         .enumerate()
@@ -469,6 +489,7 @@ mod tests {
             duration_ms: dur,
             mbid,
             ghost,
+            missing_since_s: 0,
         }
     }
     fn a(p: &'static str, key: u64, dur: u32, mbid: &'static str) -> Arrived<'static> {
@@ -708,6 +729,7 @@ mod tests {
                     duration_ms: *d,
                     mbid: "",
                     ghost: *gh,
+                    missing_since_s: 0,
                 })
                 .collect();
             let arrived: Vec<Arrived<'_>> = self

@@ -1384,6 +1384,7 @@ fn scan_incremental_inner(
             duration_ms: t.duration_ms,
             mbid: &t.mbid,
             ghost: false,
+            missing_since_s: 0,
         })
         .collect();
     gone.extend(pid.ghosts.iter().map(|g| identity::Gone {
@@ -1392,6 +1393,7 @@ fn scan_incremental_inner(
         duration_ms: g.duration_ms,
         mbid: &g.mbid,
         ghost: true,
+        missing_since_s: g.missing_since_s,
     }));
     let arrived_at: Vec<usize> = (0..current.len()).filter(|&i| arriving[i]).collect();
     let arrived: Vec<identity::Arrived<'_>> = arrived_at
