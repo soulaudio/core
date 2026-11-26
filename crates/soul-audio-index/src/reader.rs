@@ -92,9 +92,69 @@ pub struct IndexReader<S> {
     version: Option<u16>,
 }
 
+/// `off .. off + len` lies inside a file of `file_len` bytes.
+fn within(off: u64, len: u64, file_len: u64) -> bool {
+    off.checked_add(len).is_some_and(|end| end <= file_len)
+}
+
+/// Structural validation of a decoded v9 header against the file length and
+/// its section directory: every range inside the file, every section sized
+/// exactly as the header counts say. `None` = not a readable index. After this
+/// passes, every row read is bounds-checked against its section only.
+fn validate<S: SeekSource>(src: &RefCell<S>, h: &Header, file_len: u64) -> Option<Sections> {
+    let w = u64::from(h.id_width);
+    let dir_len = u64::from(h.dir_count) * DIR_ENTRY_SIZE as u64;
+    if !within(u64::from(h.dir_off), dir_len, file_len)
+        || !within(u64::from(h.heap_off), u64::from(h.heap_len), file_len)
+    {
+        return None;
+    }
+    let mut sec = Sections::default();
+    for i in 0..u64::from(h.dir_count) {
+        let mut b = [0u8; DIR_ENTRY_SIZE];
+        let at = u64::from(h.dir_off) + i * DIR_ENTRY_SIZE as u64;
+        read_exact_at(src, at, &mut b).ok()?;
+        let e = DirEntry::decode(&b);
+        if !within(u64::from(e.off), u64::from(e.len), file_len) {
+            return None;
+        }
+        sec.set(e);
+    }
+    let exact = |s: Sec, count: u32, row: u64| u64::from(s.len) == u64::from(count) * row;
+    let rows_of = |s: Sec, row: u64| u64::from(s.len) % row == 0;
+    let ok = exact(sec.tracks, h.track_count, track_row(w as usize) as u64)
+        && exact(sec.albums, h.album_count, album_row(w as usize) as u64)
+        && exact(sec.discs, h.disc_count, DISC_ROW as u64)
+        && exact(sec.artists, h.artist_count, ARTIST_ROW as u64)
+        && exact(sec.genres, h.genre_count, GENRE_ROW as u64)
+        && exact(sec.folders, h.folder_count, folder_row(w as usize) as u64)
+        && exact(sec.orders, h.track_count, ORDER_AXES as u64 * w)
+        && exact(sec.folder_loc, h.folder_count, w)
+        && rows_of(sec.literal_names, literal_row(w as usize) as u64)
+        && rows_of(sec.rates, rate_row(w as usize) as u64)
+        && (if h.playlist_count == 0 {
+            !sec.playlists.present()
+        } else {
+            u64::from(sec.playlists.len) >= u64::from(h.playlist_count) * PLAYLIST_DIR_ROW as u64
+        });
+    ok.then_some(sec)
+}
+
+fn read_exact_at<S: SeekSource>(
+    src: &RefCell<S>,
+    off: u64,
+    buf: &mut [u8],
+) -> Result<(), CatalogError> {
+    let mut src = src.borrow_mut();
+    src.seek(SeekFrom::Start(off))
+        .map_err(|_| CatalogError::Io)?;
+    src.read_exact(buf).map_err(|_| CatalogError::Io)
+}
+
 impl<S: SeekSource> IndexReader<S> {
-    /// Open a reader. A short/garbled source, another version, or a v9 file
-    /// missing a required section reads as an empty catalog (never a panic).
+    /// Open a reader. A short/garbled/truncated source, another version, or a
+    /// v9 file whose directory or section sizes disagree with its header (or
+    /// with the file length) reads as an empty catalog — never a panic.
     pub fn new(src: S) -> Self {
         let mut r = Self {
             src: RefCell::new(src),
@@ -102,6 +162,9 @@ impl<S: SeekSource> IndexReader<S> {
             sec: Sections::default(),
             w: 2,
             version: None,
+        };
+        let Ok(file_len) = r.src.get_mut().seek(SeekFrom::End(0)) else {
+            return r;
         };
         let mut hb = [0u8; HEADER_SIZE];
         if r.read_at(0, &mut hb).is_err() {
@@ -114,28 +177,9 @@ impl<S: SeekSource> IndexReader<S> {
                 return r;
             }
         };
-        let mut sec = Sections::default();
-        for i in 0..h.dir_count {
-            let mut e = [0u8; DIR_ENTRY_SIZE];
-            if r.read_at(h.dir_off + i * DIR_ENTRY_SIZE as u32, &mut e)
-                .is_err()
-            {
-                return r;
-            }
-            sec.set(DirEntry::decode(&e));
-        }
-        let needs = |count: u32, s: Sec| count == 0 || s.present();
-        let complete = needs(h.track_count, sec.tracks)
-            && needs(h.album_count, sec.albums)
-            && needs(h.artist_count, sec.artists)
-            && needs(h.genre_count, sec.genres)
-            && needs(h.folder_count, sec.folders)
-            && needs(h.track_count, sec.orders)
-            && needs(h.folder_count, sec.folder_loc)
-            && needs(h.disc_count, sec.discs);
-        if !complete {
+        let Some(sec) = validate(&r.src, &h, file_len) else {
             return r;
-        }
+        };
         r.h = h;
         r.sec = sec;
         r.w = usize::from(h.id_width);
@@ -143,14 +187,22 @@ impl<S: SeekSource> IndexReader<S> {
         r
     }
 
+    /// [`crate::FORMAT_VERSION`] for a readable current index; another value
+    /// for a `.soulidx` of a different version (read as empty — re-bake it);
+    /// `None` when the source holds no readable `.soulidx` (wrong magic, too
+    /// short, unsupported widths, or structurally corrupt).
     pub fn format_version(&self) -> Option<u16> {
         self.version
     }
 
+    /// Whether this is a readable index of the current version: `false` means
+    /// the (empty) catalog is a stale, missing or corrupt index, not an empty
+    /// library.
     pub fn is_current(&self) -> bool {
         self.version == Some(FORMAT_V9)
     }
 
+    /// Consume the reader, returning the source.
     pub fn into_inner(self) -> S {
         self.src.into_inner()
     }
@@ -165,11 +217,8 @@ impl<S: SeekSource> IndexReader<S> {
         self.sec.get(t).map(|s| s.len)
     }
 
-    fn read_at(&self, off: u32, buf: &mut [u8]) -> Result<(), CatalogError> {
-        let mut src = self.src.borrow_mut();
-        src.seek(SeekFrom::Start(u64::from(off)))
-            .map_err(|_| CatalogError::Io)?;
-        src.read_exact(buf).map_err(|_| CatalogError::Io)
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), CatalogError> {
+        read_exact_at(&self.src, off, buf)
     }
 
     /// Row `idx` of `size` bytes from section `s` into `buf[..size]`.
@@ -178,7 +227,7 @@ impl<S: SeekSource> IndexReader<S> {
         if start + size as u64 > u64::from(s.len) {
             return Err(CatalogError::OutOfRange);
         }
-        self.read_at(s.off + start as u32, &mut buf[..size])
+        self.read_at(u64::from(s.off) + start, &mut buf[..size])
     }
 
     fn id_at(&self, s: Sec, idx: u32) -> Result<u32, CatalogError> {
@@ -200,13 +249,12 @@ impl<S: SeekSource> IndexReader<S> {
                 len: u16::from(l),
             });
         }
+        // The u16 length prefix must itself lie inside the heap.
+        if u64::from(off) + 2 > u64::from(self.h.heap_len) {
+            return Err(CatalogError::Corrupt);
+        }
         let mut n = [0u8; 2];
-        let at = self
-            .h
-            .heap_off
-            .checked_add(off)
-            .ok_or(CatalogError::Corrupt)?;
-        self.read_at(at, &mut n)?;
+        self.read_at(u64::from(self.h.heap_off) + u64::from(off), &mut n)?;
         Ok(StrRef {
             off: off + 2,
             len: u16::from_le_bytes(n),
@@ -373,7 +421,10 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             return Err(CatalogError::Corrupt);
         }
         if len > 0 {
-            self.read_at(self.h.heap_off + s.off, &mut buf[..len])?;
+            self.read_at(
+                u64::from(self.h.heap_off) + u64::from(s.off),
+                &mut buf[..len],
+            )?;
         }
         Ok(len)
     }
@@ -388,12 +439,17 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         }
         let slot = match axis {
             BrowseAxis::ArtistAlbumTrack => return Ok(i),
-            BrowseAxis::Title => 0,
+            BrowseAxis::Title => 0u32,
             BrowseAxis::Album => 1,
             BrowseAxis::Folder => 2,
             BrowseAxis::Genre => 3,
         };
-        self.id_at(self.sec.orders, slot * self.h.track_count + i)
+        // ORDERS was validated as exactly 4 × track_count ids, so this fits.
+        let idx = u64::from(slot) * u64::from(self.h.track_count) + u64::from(i);
+        self.id_at(
+            self.sec.orders,
+            u32::try_from(idx).map_err(|_| CatalogError::Corrupt)?,
+        )
     }
 
     fn album_track(&self, album: AlbumId, i: u32) -> Result<TrackId, CatalogError> {
@@ -401,7 +457,7 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         if i >= a.track_count {
             return Err(CatalogError::OutOfRange);
         }
-        Ok(a.first_track + i)
+        a.first_track.checked_add(i).ok_or(CatalogError::Corrupt)
     }
 
     fn album_track_count(&self, album: AlbumId) -> u32 {
@@ -440,26 +496,31 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         if total > buf.len() {
             return Err(CatalogError::Truncated);
         }
+        // Second walk writes the leaves back to front. It re-reads the same
+        // chain, so it ends within the same depth; the checks only guard a
+        // source that changed under us.
         let (mut end, mut written) = (total, 0usize);
         cur = id;
-        loop {
+        for _ in 0..=MAX_DEPTH {
             let f = self.folder(cur)?;
             if f.name.len > 0 {
-                let start = end - usize::from(f.name.len);
+                let start = end
+                    .checked_sub(usize::from(f.name.len))
+                    .ok_or(CatalogError::Corrupt)?;
                 self.resolve_str(f.name, &mut buf[start..end])?;
                 written += 1;
                 end = start;
                 if written < parts {
-                    end -= 1;
+                    end = end.checked_sub(1).ok_or(CatalogError::Corrupt)?;
                     buf[end] = b'/';
                 }
             }
             if f.parent == NO_FOLDER {
-                break;
+                return Ok(total);
             }
             cur = f.parent;
         }
-        Ok(total)
+        Err(CatalogError::Corrupt)
     }
 
     fn file_name(&self, id: TrackId, buf: &mut [u8]) -> Result<usize, CatalogError> {
@@ -502,12 +563,10 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         let mut ar = [0u8; MAX_ROW];
         self.row(self.sec.albums, album, album_row(self.w), &mut ar)?;
         let mut r = [0u8; DISC_ROW];
-        self.row(
-            self.sec.discs,
-            le_u32(&ar, c.first_disc) + u32::from(n) - 1,
-            DISC_ROW,
-            &mut r,
-        )?;
+        let row = le_u32(&ar, c.first_disc)
+            .checked_add(u32::from(n) - 1)
+            .ok_or(CatalogError::Corrupt)?;
+        self.row(self.sec.discs, row, DISC_ROW, &mut r)?;
         Ok(DiscRec {
             album,
             disc_no: u16::from(r[0]),
@@ -540,7 +599,7 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         let count = self.folder(fid).ok()?.track_count;
         let first = self.folder_first(fid).ok()?;
         let mut name = [0u8; 512];
-        for i in first..first + count {
+        for i in first..first.saturating_add(count) {
             let tid = self.order(BrowseAxis::Folder, i).ok()?;
             let n = self.file_name(tid, &mut name).ok()?;
             if cmp_norm(qname, &name[..n]) == Ordering::Equal {
@@ -564,11 +623,13 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         if i >= count {
             return Err(CatalogError::OutOfRange);
         }
+        // `run` is section-relative; the id must lie inside the section.
+        let at = u64::from(run) + u64::from(i) * self.w as u64;
+        if at + self.w as u64 > u64::from(self.sec.playlists.len) {
+            return Err(CatalogError::Corrupt);
+        }
         let mut b = [0u8; 4];
-        self.read_at(
-            self.sec.playlists.off + run + i * self.w as u32,
-            &mut b[..self.w],
-        )?;
+        self.read_at(u64::from(self.sec.playlists.off) + at, &mut b[..self.w])?;
         Ok(get_id(&b, self.w))
     }
 }

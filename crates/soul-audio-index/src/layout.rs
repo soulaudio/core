@@ -521,6 +521,21 @@ mod tests {
         let mut magic = b;
         magic[0] = b'X';
         assert_eq!(Header::decode(&magic), Err(None));
+        for w in [0u8, 1, 4, 5, 255] {
+            let mut c = b;
+            c[8] = w;
+            assert_eq!(Header::decode(&c), Err(None), "id_width {w}");
+        }
+        for ow in [0u8, 2, 3, 8] {
+            let mut c = b;
+            c[9] = ow;
+            assert_eq!(Header::decode(&c), Err(None), "off_width {ow}");
+        }
+        assert_eq!(
+            Header::decode(&[0u8; HEADER_SIZE]),
+            Err(None),
+            "zero header"
+        );
     }
 
     #[test]

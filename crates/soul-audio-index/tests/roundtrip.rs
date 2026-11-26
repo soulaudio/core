@@ -349,6 +349,51 @@ fn long_strings_use_the_escape_and_huge_ones_fail() {
     ));
 }
 
+/// The 5-byte StrRef stores lengths 0..=254 inline; 255 is the escape (a u16
+/// length prefix in the heap). Boundaries on both sides, through the baker and
+/// the reader, for a per-track string and a shared (deduplicated) one.
+#[test]
+fn str_ref_escape_boundaries() {
+    use soul_audio_index::layout::{DirEntry, Header, track_row};
+    for len in [254usize, 255, 256, 65_535] {
+        let mut input = fixture();
+        input.tracks[1].title = "a".repeat(len); // "Aria": TrackId 2 by AAT order
+        input.artists[0] = "b".repeat(len);
+        let bytes = write_index(&input).unwrap();
+        let rdr = IndexReader::new(SliceSource::new(&bytes[..]));
+        let t = rdr.track(2).unwrap();
+        assert_eq!(usize::from(t.title.len), len);
+        assert_eq!(s(&rdr, t.title), "a".repeat(len));
+        let mut b = vec![0u8; len];
+        assert_eq!(rdr.artist_name(0, &mut b), Ok(len));
+        assert!(b.iter().all(|&c| c == b'b'));
+        // On disk: the row's length byte is the length, or 255 = escape.
+        let h = Header::decode(bytes[..64].try_into().unwrap()).unwrap();
+        let tracks = (0..h.dir_count as usize)
+            .map(|i| DirEntry::decode(&bytes[64 + 12 * i..]))
+            .find(|e| e.tag == tag::TRACKS)
+            .unwrap();
+        let len_byte = bytes[tracks.off as usize + 2 * track_row(2) + 4];
+        assert_eq!(
+            len_byte,
+            if len < 255 { len as u8 } else { 255 },
+            "len {len}"
+        );
+    }
+    let mut input = fixture();
+    input.tracks[1].title = "a".repeat(65_536);
+    assert!(matches!(
+        write_index(&input),
+        Err(BakeError::StringTooLong { len: 65_536 })
+    ));
+    let mut input = fixture();
+    input.artists[0] = "b".repeat(65_536);
+    assert!(matches!(
+        write_index(&input),
+        Err(BakeError::StringTooLong { len: 65_536 })
+    ));
+}
+
 #[test]
 fn ids_widen_to_three_bytes_past_65535_entities() {
     let mut input = CatalogInput {

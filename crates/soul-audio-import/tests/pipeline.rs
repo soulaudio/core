@@ -744,3 +744,60 @@ fn out_of_range_disc_tag_is_treated_as_untagged() {
     assert_eq!(input.albums[0].disc_count, 2);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn embedded_lyrics_and_stream_facts_bake_into_the_track_row() {
+    use soul_audio_catalog::{FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_LYRICS};
+    let root = fresh("flags");
+    put(
+        &root,
+        "A/01.flac",
+        &["ALBUM=A", "TITLE=plain", "TRACKNUMBER=1"],
+    );
+    put(
+        &root,
+        "A/02.flac",
+        &[
+            "ALBUM=A",
+            "TITLE=words",
+            "TRACKNUMBER=2",
+            "LYRICS=just words",
+        ],
+    );
+    put(
+        &root,
+        "A/03.flac",
+        &[
+            "ALBUM=A",
+            "TITLE=synced",
+            "TRACKNUMBER=3",
+            "UNSYNCEDLYRICS=[00:01.00]hi",
+        ],
+    );
+    let bytes = soul_audio_import::bake(&root).expect("bake");
+    let rdr = IndexReader::new(SliceSource::new(&bytes));
+    let mut buf = [0u8; 128];
+    let flags: Vec<(String, u8)> = (0..rdr.track_count())
+        .map(|i| {
+            let t = rdr.track(i).unwrap();
+            (resolve(&rdr, t.title, &mut buf).to_owned(), t.flags)
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("plain".to_owned(), 0),
+            ("words".to_owned(), FLAG_HAS_EMBEDDED_LYRICS),
+            (
+                "synced".to_owned(),
+                FLAG_HAS_EMBEDDED_LYRICS | FLAG_EMBEDDED_LYRICS_SYNCED
+            ),
+        ]
+    );
+    // The fixture FLAC's STREAMINFO depth survives the bake.
+    let input = soul_audio_import::scan(&root).expect("scan");
+    let depth = input.tracks[0].bits_per_sample;
+    assert_ne!(depth, 0, "fixture declares a bit depth");
+    assert_eq!(rdr.track(0).unwrap().bits_per_sample, depth);
+    let _ = std::fs::remove_dir_all(&root);
+}
