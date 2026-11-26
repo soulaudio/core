@@ -1362,3 +1362,111 @@ fn file_name_and_mbid_route_to_the_owning_source() {
         }
     }
 }
+
+/// The SAME local track/album ids exist in every source, each with its own
+/// non-empty MBIDs (the source and local id are encoded in the UUID's last
+/// bytes) and loudness on ONE source's track only — so routing a v9 accessor to
+/// the wrong member returns a wrong-but-valid value, not just a miss.
+#[test]
+fn mbid_album_mbid_and_loudness_route_per_source() {
+    use soul_audio_catalog::{LoudnessRec, Mbid};
+    let track_mbid = |s: u32, t: u32| format!("00000000-0000-4000-8000-{:012x}", (s << 8) | t);
+    let album_mbid = |s: u32, a: u32| format!("aaaaaaaa-0000-4000-8000-{:012x}", (s << 8) | a);
+    let loud = LoudnessRec {
+        integrated_lufs: -14.5,
+        lra: 6.0,
+        true_peak_dbtp: -1.0,
+        plr: 13.5,
+        dr: 9.0,
+    };
+    let source = |s: u32| -> CatalogInput {
+        let mut input = CatalogInput {
+            artists: vec![format!("artist{s}")],
+            folders: vec![
+                FolderInput {
+                    path: String::new(),
+                    parent: NO_FOLDER,
+                },
+                FolderInput {
+                    path: format!("src{s}"),
+                    parent: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        for a in 0..2u32 {
+            input.albums.push(AlbumMeta {
+                title: format!("s{s}a{a}"),
+                album_artist: 0,
+                original_date: PackedDate::UNKNOWN,
+                release_date: PackedDate::UNKNOWN,
+                disc_count: 1,
+                mb_album_id: album_mbid(s, a),
+                folder: 1,
+            });
+        }
+        for t in 0..4u32 {
+            input.tracks.push(TrackInput {
+                title: format!("s{s}t{t}"),
+                artist: 0,
+                album: t / 2,
+                album_artist: 0,
+                genre: 0,
+                folder: 1,
+                track_no: (t % 2 + 1) as u16,
+                disc_no: 1,
+                duration_ms: 0,
+                sample_rate: 44_100,
+                channels: 2,
+                file_name: format!("s{s}t{t}.flac"),
+                mbid: track_mbid(s, t),
+                disc_subtitle: String::new(),
+                loudness: (s == 1 && t == 0).then_some(loud),
+            });
+        }
+        input
+    };
+    let inputs = [source(0), source(1)];
+    let multi = MultiCatalog::new(inputs.iter().map(boxed_member).collect());
+    let mut buf = [0u8; 64];
+    for (s, input) in inputs.iter().enumerate() {
+        let s = s as u32;
+        let local = reader(input);
+        for id in 0..local.track_count() {
+            let g = pack(s, id);
+            // Expected values derive from the title, so they hold whatever
+            // record order the baker chose.
+            let n = multi
+                .resolve_str(multi.track(g).unwrap().title, &mut buf)
+                .unwrap();
+            let title = core::str::from_utf8(&buf[..n]).unwrap().to_owned();
+            assert!(title.starts_with(&format!("s{s}t")), "{title}");
+            let t: u32 = title[format!("s{s}t").len()..].parse().unwrap();
+            assert_eq!(
+                multi.mbid(g),
+                Some(Mbid::parse(&track_mbid(s, t)).unwrap()),
+                "{title}"
+            );
+            assert_eq!(multi.loudness(g), local.loudness(id), "{title}");
+            let expect_loud = (s == 1 && t == 0).then_some(loud);
+            assert_eq!(multi.loudness(g), expect_loud, "{title}");
+        }
+        for album in 0..local.album_count() {
+            let g = pack(s, album);
+            let n = multi
+                .resolve_str(multi.album(g).unwrap().title, &mut buf)
+                .unwrap();
+            let title = core::str::from_utf8(&buf[..n]).unwrap().to_owned();
+            let a: u32 = title[format!("s{s}a").len()..].parse().unwrap();
+            assert_eq!(
+                multi.album_mbid(g),
+                Some(Mbid::parse(&album_mbid(s, a)).unwrap()),
+                "{title}"
+            );
+        }
+    }
+    // An out-of-range source routes nowhere.
+    assert_eq!(multi.mbid(pack(5, 0)), None);
+    assert_eq!(multi.album_mbid(pack(5, 0)), None);
+    assert_eq!(multi.loudness(pack(5, 0)), None);
+}

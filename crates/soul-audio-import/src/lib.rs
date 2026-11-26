@@ -364,7 +364,8 @@ fn file_stem(path: &Path) -> String {
 }
 
 /// The leaf file name incl. extension (e.g. `01 - Aria.flac`) — the DAP opens
-/// `card_root / folder.path / file_name`.
+/// `card_root / folder_path(folder) / file_name(id)` (the `Catalog::folder_path` /
+/// `Catalog::file_name` accessors).
 fn leaf_name(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
