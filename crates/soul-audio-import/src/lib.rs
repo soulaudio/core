@@ -16,9 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
     FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
-    NO_FOLDER,
+    InfoKind, NO_FOLDER, SideKind,
 };
-use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, GhostInput, TrackInput};
+use soul_audio_index::build::{
+    AlbumMeta, CatalogInput, FolderInput, GhostInput, SideFileInput, TrackInput,
+};
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
@@ -26,9 +28,11 @@ mod cover;
 mod identity;
 pub mod journal;
 mod keys;
+mod sidefiles;
 
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use keys::{KIND_FLAC_MD5, content_key};
+pub use sidefiles::SideMeta;
 
 /// Extensions the decoders support (lower-cased comparison). Together with
 /// [`KNOWN_AUDIO_WE_DO_NOT_DECODE`] this is exactly
@@ -148,13 +152,27 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with('.'))
 }
 
-/// Recursively collect supported files under `dir`, sorted for deterministic ids.
+/// What a walk found: the audio files to import and the side files, each with
+/// its stamp (from the directory listing, no extra `stat`), plus every folder
+/// that holds a file with an audio extension (imported or not).
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    pub(crate) audio: Vec<(PathBuf, FileStamp)>,
+    /// Non-audio files, minus hidden entries and OS junk (`Thumbs.db`, …).
+    pub(crate) side: Vec<(PathBuf, FileStamp)>,
+    pub(crate) audio_dirs: HashSet<PathBuf>,
+    /// Importable audio files whose metadata could not be read.
+    pub(crate) unreadable: HashSet<PathBuf>,
+    pub(crate) dirs_listed: usize,
+}
+
+/// Recursively collect files under `dir`, sorted for deterministic ids.
 /// Robust like the desktop service scan: symlink cycles terminate (canonical
 /// visited-set), an unreadable subdir is skipped with a warning, and only the
 /// root's own failure propagates.
 fn walk(
     dir: &Path,
-    out: &mut Vec<PathBuf>,
+    out: &mut Walked,
     visited: &mut HashSet<PathBuf>,
     skips: &mut Skips,
     depth: usize,
@@ -166,25 +184,47 @@ fn walk(
     if !visited.insert(canon) {
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
+    let listing = std::fs::read_dir(dir)?;
+    out.dirs_listed += 1;
+    let mut entries: Vec<std::fs::DirEntry> = listing.filter_map(Result::ok).collect();
+    entries.sort_by_cached_key(std::fs::DirEntry::path);
+    for entry in entries {
+        let path = entry.path();
         if is_hidden(&path) {
             continue;
         }
-        if path.is_dir() {
+        // The listing's metadata, except through a symlink (followed, as before).
+        let meta = match entry.file_type() {
+            Ok(t) if t.is_symlink() => std::fs::metadata(&path),
+            _ => entry.metadata(),
+        };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(_) => {
+                if is_supported(&path) {
+                    out.unreadable.insert(path);
+                }
+                continue;
+            }
+        };
+        if meta.is_dir() {
             if let Err(e) = walk(&path, out, visited, skips, depth + 1) {
                 eprintln!("import: skipping unreadable dir {path:?}: {e}");
             }
-        } else if is_supported(&path) {
-            out.push(path);
-        } else {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if soul_audio_tags::side::is_audio_name(name) {
+            out.audio_dirs.insert(dir.to_path_buf());
+        }
+        if is_supported(&path) {
+            out.audio.push((path, stamp_of(&meta)));
+        } else if soul_audio_tags::side::is_audio_name(name) {
             // Not imported — tell the caller why, so the app can say so rather
             // than leaving the user to wonder where their files went.
             skips.record(&path);
+        } else if !soul_audio_tags::side::is_junk(name) {
+            out.side.push((path, stamp_of(&meta)));
         }
     }
     Ok(())
@@ -562,13 +602,23 @@ fn extract_raw(path: &Path) -> RawTrack {
     }
 }
 
+/// Where a scan's albums live: each album root's album (`None` when the root
+/// holds more than one album), and each disc folder's album root.
+#[derive(Default)]
+pub(crate) struct AlbumDirs {
+    pub(crate) roots: HashMap<PathBuf, Option<u32>>,
+    pub(crate) disc_dirs: HashMap<PathBuf, PathBuf>,
+}
+
 /// Intern a walk-ordered slice of [`RawTrack`]s into a [`CatalogInput`] with
-/// folder-isolation, then discover each album's cover. Deterministic: ids follow
-/// the input order, so the baked index is stable given a stable walk order (the
+/// folder-isolation, then discover each album's cover; also returns where the
+/// albums live (side-file attribution's input). Deterministic: ids follow the
+/// input order, so the baked index is stable given a stable walk order (the
 /// invariant `scan` and `scan_incremental` share).
-fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
+fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     let mut interner = Interner::default();
     let mut tracks = Vec::with_capacity(raw.len());
+    let mut dirs = AlbumDirs::default();
     // Pre-pass (walk order): the first non-empty MB release id per (album root,
     // title). An untagged track adopts it, so a partially tagged release stays
     // one album while two distinct releases in one folder still split.
@@ -584,6 +634,13 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
         // … vs. its album root (a disc folder folds into its parent).
         let (album_dir, disc_dir) = album_root(&r.path, root);
+        if disc_dir.is_some()
+            && let Some(parent) = r.path.parent()
+        {
+            dirs.disc_dirs
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| album_dir.to_path_buf());
+        }
         let album_folder = interner.folder(album_dir, root);
         let mb_album_id = if r.mb_album_id.is_empty() {
             first_mb
@@ -660,7 +717,13 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         .zip(interner.album_tracks.iter())
         .map(|(dir, track)| cover::find_album_cover(dir, track, root))
         .collect();
-    CatalogInput {
+    for (a, dir) in interner.album_dirs.iter().enumerate() {
+        dirs.roots
+            .entry(dir.clone())
+            .and_modify(|e| *e = None)
+            .or_insert(Some(a as u32));
+    }
+    let input = CatalogInput {
         tracks,
         artists: interner.artists,
         artist_sorts: interner.artist_sorts,
@@ -669,7 +732,8 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         folders: interner.folders,
         covers,
         ..Default::default()
-    }
+    };
+    (input, dirs)
 }
 
 /// Scan `root` into a [`CatalogInput`] (the baker's input), reading tags and
@@ -877,6 +941,10 @@ struct MetaEntry {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Metadata {
     entries: HashMap<PathBuf, MetaEntry>,
+    /// Side files: `path -> (stamp, header facts)`, so an unchanged side
+    /// file's header is never read again.
+    #[cfg_attr(feature = "serde", serde(default))]
+    sides: HashMap<PathBuf, (FileStamp, SideMeta)>,
 }
 
 impl Metadata {
@@ -1045,6 +1113,18 @@ pub struct ScanProgress {
     pub total: usize,
 }
 
+/// What a scan touched on disk: directory listings, file opens and side-file
+/// header reads (an unchanged file is never opened twice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    /// `read_dir` calls.
+    pub dirs_listed: usize,
+    /// Files opened (audio tag reads + side-file header reads).
+    pub files_opened: usize,
+    /// Side files whose header was read (new or changed stamp).
+    pub side_headers_read: usize,
+}
+
 /// The result of an incremental scan.
 pub struct ScanOutcome {
     /// Ready to bake via [`soul_audio_index::build::write_index`].
@@ -1084,6 +1164,8 @@ pub struct ScanOutcome {
     /// from a broken scan: a user whose AAC rips simply do not appear has no way
     /// to learn that the decoder is disabled in this build.
     pub skipped: Vec<SkippedGroup>,
+    /// What the scan touched on disk.
+    pub stats: ScanStats,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -1257,23 +1339,21 @@ fn scan_incremental_inner(
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    // 1. Discovery: walk (sorted, deterministic) + stat each file. A file that
-    //    cannot be stat'ed is treated as not present (it may become a ghost
-    //    with reason `Unreadable`).
-    let mut paths = Vec::new();
+    // 1. Discovery: walk (sorted, deterministic); stamps come from the
+    //    listing. A file whose metadata cannot be read is treated as not
+    //    present (it may become a ghost with reason `Unreadable`).
+    let mut walked = Walked::default();
     let mut visited = HashSet::new();
     let mut skips = Skips::default();
-    walk(root, &mut paths, &mut visited, &mut skips, 0)?;
-    let total = paths.len();
-    let mut current: Vec<(PathBuf, FileStamp)> = Vec::with_capacity(total);
-    let mut unreadable: HashSet<PathBuf> = HashSet::new();
-    for (i, p) in paths.into_iter().enumerate() {
-        match std::fs::metadata(&p) {
-            Ok(m) => current.push((p, stamp_of(&m))),
-            Err(_) => {
-                unreadable.insert(p);
-            }
-        }
+    walk(root, &mut walked, &mut visited, &mut skips, 0)?;
+    let mut stats = ScanStats {
+        dirs_listed: walked.dirs_listed,
+        ..ScanStats::default()
+    };
+    let current = std::mem::take(&mut walked.audio);
+    let unreadable = std::mem::take(&mut walked.unreadable);
+    let total = current.len();
+    for i in 0..total {
         progress(ScanProgress {
             phase: ScanPhase::Discovering,
             done: i + 1,
@@ -1327,6 +1407,7 @@ fn scan_incremental_inner(
             total,
         });
     });
+    stats.files_opened += to_extract.len();
     let mut fresh: HashMap<&Path, RawTrack> = to_extract
         .iter()
         .map(PathBuf::as_path)
@@ -1338,7 +1419,10 @@ fn scan_incremental_inner(
             fresh
                 .remove(p.as_path())
                 .or_else(|| pmeta.get(p).map(|e| e.raw.clone()))
-                .unwrap_or_else(|| extract_raw(p))
+                .unwrap_or_else(|| {
+                    stats.files_opened += 1;
+                    extract_raw(p)
+                })
         })
         .collect();
 
@@ -1565,7 +1649,17 @@ fn scan_incremental_inner(
         }
     }
 
-    let mut input = build_catalog(&raw, root);
+    let (mut input, album_dirs) = build_catalog(&raw, root);
+    let sides = side_rows(
+        root,
+        &walked,
+        &album_dirs,
+        &raw,
+        &prior.metadata.sides,
+        &mut stats,
+    );
+    input.side_files = sides.rows;
+    metadata.sides = sides.cache;
     for (i, t) in input.tracks.iter_mut().enumerate() {
         t.uid = uids[i];
         t.audio_key = raw[i].audio_key;
@@ -1615,7 +1709,83 @@ fn scan_incremental_inner(
         relinked,
         journal_ignored,
         journal_mark,
+        stats,
     })
+}
+
+/// The side rows of a scan and the side-file cache to keep.
+struct SideRows {
+    rows: Vec<SideFileInput>,
+    cache: HashMap<PathBuf, (FileStamp, SideMeta)>,
+}
+
+/// Attribute, classify and describe every walked side file. Header facts
+/// are reused from `prior` while the file's stamp is unchanged. Lyrics
+/// (`.lrc`/`.elrc`, and a `.txt` with a track's stem) pair with the track of
+/// the same folder and stem.
+fn side_rows(
+    root: &Path,
+    walked: &Walked,
+    dirs: &AlbumDirs,
+    raw: &[RawTrack],
+    prior: &HashMap<PathBuf, (FileStamp, SideMeta)>,
+    stats: &mut ScanStats,
+) -> SideRows {
+    let stems: HashMap<(&Path, String), u32> = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            Some((
+                (r.path.parent()?, file_stem(&r.path).to_lowercase()),
+                i as u32,
+            ))
+        })
+        .collect();
+    let mut out = SideRows {
+        rows: Vec::new(),
+        cache: HashMap::new(),
+    };
+    for (p, stamp) in &walked.side {
+        let Some((album, album_root)) =
+            sidefiles::attribute(p, root, &dirs.roots, &dirs.disc_dirs, &walked.audio_dirs)
+        else {
+            continue;
+        };
+        let rel = normalize_rel(p.strip_prefix(&album_root).unwrap_or(p));
+        let class = soul_audio_tags::side::classify(&rel);
+        let paired = p
+            .parent()
+            .and_then(|d| stems.get(&(d, file_stem(p).to_lowercase())))
+            .copied();
+        let kind = match class.kind {
+            SideKind::Info if class.info == Some(InfoKind::Txt) && paired.is_some() => {
+                SideKind::Lyrics
+            }
+            k => k,
+        };
+        let meta = match prior.get(p) {
+            Some((s, m)) if s == stamp => *m,
+            _ if sidefiles::has_header(kind) => {
+                stats.side_headers_read += 1;
+                stats.files_opened += 1;
+                sidefiles::read_meta(p, kind, class.info)
+            }
+            _ => SideMeta::default(),
+        };
+        out.cache.insert(p.clone(), (*stamp, meta));
+        out.rows.push(SideFileInput {
+            album,
+            name: rel,
+            kind,
+            role: class.role,
+            disc: class.disc,
+            size: stamp.size,
+            mtime_s: u32::try_from(stamp.mtime_ns / 1_000_000_000).unwrap_or(u32::MAX),
+            content_key: 0,
+            detail: sidefiles::detail(kind, &meta, paired.filter(|_| kind == SideKind::Lyrics)),
+        });
+    }
+    out
 }
 
 /// A root-relative path as a normalized locator key (`/`-separated, ASCII
@@ -2024,7 +2194,8 @@ mod uid_tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::{
-        FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache, TrackIdentity,
+        FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache, SideMeta,
+        TrackIdentity,
     };
 
     /// The persistable cache types derive serde under the `serde` feature (the
@@ -2041,6 +2212,32 @@ mod serde_tests {
         assert_serde::<Metadata>();
         assert_serde::<Ghost>();
         assert_serde::<MatchRule>();
+        assert_serde::<SideMeta>();
+    }
+
+    /// Side-file header facts persist with the metadata (a warm scan from
+    /// the round-tripped metadata reads no side header), and metadata written
+    /// before side files existed still loads.
+    #[test]
+    fn side_meta_round_trips_with_the_metadata() {
+        let dir = std::env::temp_dir().join(format!("import-serde-side-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        std::fs::copy(data.join("tagged.flac"), dir.join("A/a.flac")).unwrap();
+        std::fs::write(dir.join("A/rip.log"), b"Exact Audio Copy V1.0").unwrap();
+        let s0 = super::scan_incremental(&dir, &ScanCache::default(), 1, &mut |_| {}).unwrap();
+        assert_eq!(s0.stats.side_headers_read, 1);
+        let (id, meta) = s0.cache.into_parts();
+        let json = serde_json::to_string(&meta).unwrap();
+        let back: Metadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, meta);
+        let s1 = super::scan_incremental(&dir, &ScanCache::from_parts(id, back), 1, &mut |_| {})
+            .unwrap();
+        assert_eq!(s1.stats.side_headers_read, 0);
+        assert_eq!(s1.input.side_files.len(), 1);
+        let old: Metadata = serde_json::from_str(r#"{"entries":{}}"#).unwrap();
+        assert!(old.is_empty());
     }
 
     /// The identity is persisted on its own: it round-trips through a real
