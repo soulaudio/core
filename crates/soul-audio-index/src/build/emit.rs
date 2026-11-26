@@ -5,11 +5,11 @@ use std::vec;
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use soul_audio_catalog::NO_FOLDER;
+use soul_audio_catalog::{FLAG_HAS_LOUDNESS, Mbid, NO_FOLDER, SideDetail, SideKind};
 
 use super::heap::Heap;
 use super::order::{self, Orders};
-use super::{BakeError, CatalogInput, sort_of};
+use super::{BakeError, CatalogInput, JOURNAL_CAP, SideFileInput, sort_of};
 use crate::layout::*;
 use crate::names::{self, NameTemplate};
 
@@ -84,7 +84,93 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             chk((t as usize) < n, "playlist.track", p, t)?;
         }
     }
+    for (i, sf) in input.side_files.iter().enumerate() {
+        chk((sf.album as usize) < na, "side.album", i, sf.album)?;
+        let matches = match sf.detail {
+            SideDetail::None => true,
+            SideDetail::Image { .. } => sf.kind == SideKind::Image,
+            SideDetail::Pdf { .. } => sf.kind == SideKind::Pdf,
+            SideDetail::Info(_) => sf.kind == SideKind::Info,
+            SideDetail::Lyrics { track, .. } => {
+                if let Some(t) = track {
+                    chk((t as usize) < n, "side.lyrics_track", i, t)?;
+                }
+                sf.kind == SideKind::Lyrics
+            }
+        };
+        chk(
+            matches,
+            "side.detail (does not match kind)",
+            i,
+            sf.kind as u32,
+        )?;
+        if sf.size >= 1 << 40 {
+            return Err(BakeError::FieldOverflow {
+                what: "side.size",
+                index: i,
+                value: sf.size,
+            });
+        }
+    }
+    for (i, g) in input.ghosts.iter().enumerate() {
+        let ok = g.folder == NO_FOLDER || (g.folder as usize) < nf;
+        chk(ok, "ghost.folder", i, g.folder)?;
+    }
+    if input.tracks.iter().any(|t| t.uid != 0) {
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        for (i, t) in input.tracks.iter().enumerate() {
+            if t.uid == 0 {
+                return Err(bad("track.uid (0 while other tracks have uids)", i, 0));
+            }
+            if !seen.insert(t.uid) {
+                return Err(BakeError::DuplicateUid { uid: t.uid });
+            }
+        }
+    }
     Ok(())
+}
+
+/// Sparse by-id sections are binary searched: their ids must be strictly
+/// increasing (no duplicates). The plan builds them in id order; this keeps
+/// that a checked invariant rather than an assumption.
+fn sparse_sorted<T>(rows: &[(u32, T)], what: &'static str) -> Result<(), BakeError> {
+    match rows.windows(2).position(|p| p[0].0 >= p[1].0) {
+        None => Ok(()),
+        Some(i) => Err(bad(what, i + 1, rows[i + 1].0)),
+    }
+}
+
+/// 0.01 dB / LU fixed point, clamped to `i16`.
+fn centi(v: f32) -> i16 {
+    (v * 100.0)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+/// `(role byte, ext u32, fmt byte)` of a side row, by kind (see `SideCols`).
+fn side_codes(sf: &SideFileInput, id_of: &[u32]) -> (u8, u32, u8) {
+    match (sf.kind, sf.detail) {
+        (
+            SideKind::Image,
+            SideDetail::Image {
+                format,
+                width,
+                height,
+            },
+        ) => (
+            sf.role as u8,
+            u32::from(width) | (u32::from(height) << 16),
+            format.map_or(0, |f| f as u8),
+        ),
+        (SideKind::Image | SideKind::Pdf, SideDetail::Pdf { pages }) => (sf.role as u8, pages, 0),
+        (SideKind::Image | SideKind::Pdf, _) => (sf.role as u8, 0, 0),
+        (SideKind::Info, SideDetail::Info(k)) => (k as u8, 0, 0),
+        (SideKind::Lyrics, SideDetail::Lyrics { track, flags }) => {
+            (flags, track.map_or(NO_TRACK, |i| id_of[i as usize]), 0)
+        }
+        (SideKind::Lyrics, _) => (0, NO_TRACK, 0),
+        _ => (0, 0, 0),
+    }
 }
 
 /// The leaf a folder stores: its path minus the parent's path and `/`.
@@ -130,6 +216,18 @@ pub(crate) struct Plan<'a> {
     folder_len: Vec<u32>,
     folder_loc: Vec<u32>,
     playlist_names: Vec<Ref>,
+    /// TrackIds sorted by uid; empty when the bake has no track uids.
+    uid_index: Vec<u32>,
+    track_mbids: Vec<(u32, [u8; 16])>,
+    album_mbids: Vec<(u32, [u8; 16])>,
+    loud: Vec<(u32, [i16; 5])>,
+    /// Indices into `input.side_files`, stable-sorted by album.
+    sides: Vec<usize>,
+    side_names: Vec<Ref>,
+    album_side_first: Vec<u32>,
+    album_side_len: Vec<u32>,
+    ghost_refs: Vec<[Ref; 4]>,
+    journal: Vec<(Ref, Ref)>,
     dir: Vec<DirEntry>,
     heap_off: u32,
     file_len: u64,
@@ -231,6 +329,65 @@ impl<'a> Plan<'a> {
             .iter()
             .map(|p| heap.add(&p.name))
             .collect::<Result<Vec<_>, _>>()?;
+        // Optional sections (each written only when non-empty).
+        let mut uid_index = Vec::new();
+        if input.tracks.iter().any(|t| t.uid != 0) {
+            uid_index = (0..n as u32).collect();
+            uid_index.sort_unstable_by_key(|&tid| input.tracks[o.aat[tid as usize] as usize].uid);
+        }
+        let has_audio_keys = input.tracks.iter().any(|t| t.audio_key != 0);
+        let has_album_uids = input.albums.iter().any(|a| a.uid != 0);
+        let (mut track_mbids, mut loud) = (Vec::new(), Vec::new());
+        for (tid, &i) in o.aat.iter().enumerate() {
+            let t = &input.tracks[i as usize];
+            if let Some(m) = Mbid::parse(&t.mbid) {
+                track_mbids.push((tid as u32, m.0));
+            }
+            if let Some(l) = t.loudness {
+                let v = [l.integrated_lufs, l.lra, l.true_peak_dbtp, l.plr, l.dr].map(centi);
+                loud.push((tid as u32, v));
+            }
+        }
+        let album_mbids: Vec<(u32, [u8; 16])> = input
+            .albums
+            .iter()
+            .enumerate()
+            .filter_map(|(a, m)| Mbid::parse(&m.mb_album_id).map(|x| (a as u32, x.0)))
+            .collect();
+        sparse_sorted(&literals, "literal name (unsorted)")?;
+        sparse_sorted(&rates, "rate (unsorted)")?;
+        sparse_sorted(&track_mbids, "track mbid (unsorted)")?;
+        sparse_sorted(&album_mbids, "album mbid (unsorted)")?;
+        sparse_sorted(&loud, "loudness (unsorted)")?;
+        let mut sides: Vec<usize> = (0..input.side_files.len()).collect();
+        sides.sort_by_key(|&k| input.side_files[k].album);
+        let (mut album_side_first, mut album_side_len) = (vec![0u32; na], vec![0u32; na]);
+        let mut side_names = Vec::with_capacity(sides.len());
+        for (pos, &k) in sides.iter().enumerate() {
+            let sf = &input.side_files[k];
+            let a = sf.album as usize;
+            if album_side_len[a] == 0 {
+                album_side_first[a] = pos as u32;
+            }
+            album_side_len[a] += 1;
+            side_names.push(heap.add_shared(&sf.name)?);
+        }
+        let ghost_refs = input
+            .ghosts
+            .iter()
+            .map(|g| {
+                Ok([
+                    heap.add(&g.name)?,
+                    heap.add_shared(&g.title)?,
+                    heap.add_shared(&g.artist)?,
+                    heap.add_shared(&g.album)?,
+                ])
+            })
+            .collect::<Result<Vec<_>, BakeError>>()?;
+        let journal = input.journal[input.journal.len().saturating_sub(JOURNAL_CAP)..]
+            .iter()
+            .map(|(old, new)| Ok((heap.add(old)?, heap.add(new)?)))
+            .collect::<Result<Vec<_>, BakeError>>()?;
         let heap_len = heap.len_checked()?;
 
         let n64 = n as u64;
@@ -259,6 +416,28 @@ impl<'a> Plan<'a> {
         }
         if !rates.is_empty() {
             secs.push((tag::RATES, rates.len() as u64 * rate_row(w) as u64));
+        }
+        if !uid_index.is_empty() {
+            secs.push((tag::UIDS, n64 * 4));
+            secs.push((tag::UID_INDEX, n64 * w as u64));
+        }
+        if has_audio_keys {
+            secs.push((tag::AUDIO_KEYS, n64 * 8));
+        }
+        if has_album_uids {
+            secs.push((tag::ALBUM_UIDS, na as u64 * 4));
+        }
+        for (t, rows, row) in [
+            (tag::TRACK_MBIDS, track_mbids.len(), mbid_row(w)),
+            (tag::ALBUM_MBIDS, album_mbids.len(), mbid_row(w)),
+            (tag::LOUDNESS, loud.len(), loudness_row(w)),
+            (tag::SIDE_FILES, sides.len(), side_row(w)),
+            (tag::GHOSTS, input.ghosts.len(), ghost_row(w)),
+            (tag::JOURNAL, journal.len(), JOURNAL_ROW),
+        ] {
+            if rows > 0 {
+                secs.push((t, rows as u64 * row as u64));
+            }
         }
         let mut off = (HEADER_SIZE + secs.len() * DIR_ENTRY_SIZE) as u64;
         let mut dir = Vec::with_capacity(secs.len());
@@ -297,6 +476,16 @@ impl<'a> Plan<'a> {
             folder_len,
             folder_loc,
             playlist_names,
+            uid_index,
+            track_mbids,
+            album_mbids,
+            loud,
+            sides,
+            side_names,
+            album_side_first,
+            album_side_len,
+            ghost_refs,
+            journal,
             dir,
             heap_off,
             file_len,
@@ -383,6 +572,45 @@ impl<'a> Plan<'a> {
                         out.write_all(&r[..rate_row(self.w)])?;
                     }
                 }
+                tag::UIDS => {
+                    for &i in &self.o.aat {
+                        out.write_all(&self.input.tracks[i as usize].uid.to_le_bytes())?;
+                    }
+                }
+                tag::UID_INDEX => self.ids(out, &self.uid_index)?,
+                tag::AUDIO_KEYS => {
+                    for &i in &self.o.aat {
+                        out.write_all(&self.input.tracks[i as usize].audio_key.to_le_bytes())?;
+                    }
+                }
+                tag::ALBUM_UIDS => {
+                    for a in &self.input.albums {
+                        out.write_all(&a.uid.to_le_bytes())?;
+                    }
+                }
+                tag::TRACK_MBIDS => self.mbids(out, &self.track_mbids)?,
+                tag::ALBUM_MBIDS => self.mbids(out, &self.album_mbids)?,
+                tag::LOUDNESS => {
+                    for &(tid, v) in &self.loud {
+                        let mut r = [0u8; MAX_ROW];
+                        put_id(&mut r, self.w, tid);
+                        for (k, x) in v.iter().enumerate() {
+                            let o = self.w + 2 * k;
+                            r[o..o + 2].copy_from_slice(&x.to_le_bytes());
+                        }
+                        out.write_all(&r[..loudness_row(self.w)])?;
+                    }
+                }
+                tag::SIDE_FILES => self.side_rows(out)?,
+                tag::GHOSTS => self.ghost_rows(out)?,
+                tag::JOURNAL => {
+                    for &((oo, ol), (no, nl)) in &self.journal {
+                        let mut r = [0u8; JOURNAL_ROW];
+                        put_str5(&mut r[..5], oo, ol);
+                        put_str5(&mut r[5..], no, nl);
+                        out.write_all(&r)?;
+                    }
+                }
                 _ => unreachable!("only planned sections are in the directory"),
             }
         }
@@ -419,7 +647,11 @@ impl<'a> Plan<'a> {
             row[c.rate] = rate_code(t.sample_rate);
             row[c.depth_ch] = depth_ch_code(t.bits_per_sample, t.channels);
             row[c.codec] = codec;
-            row[c.flags] = t.flags;
+            row[c.flags] = if t.loudness.is_some() {
+                t.flags | FLAG_HAS_LOUDNESS
+            } else {
+                t.flags & !FLAG_HAS_LOUDNESS
+            };
             out.write_all(row)?;
         }
         Ok(())
@@ -443,7 +675,10 @@ impl<'a> Plan<'a> {
             row[c.track_count..c.track_count + 4].copy_from_slice(&self.album_len[a].to_le_bytes());
             row[c.disc_count] = m.disc_count.max(1) as u8;
             row[c.first_disc..c.first_disc + 4].copy_from_slice(&self.first_disc[a].to_le_bytes());
-            // first_side / side_count: Task 8.
+            row[c.first_side..c.first_side + 4]
+                .copy_from_slice(&self.album_side_first[a].to_le_bytes());
+            row[c.side_count..c.side_count + 4]
+                .copy_from_slice(&self.album_side_len[a].to_le_bytes());
             out.write_all(row)?;
         }
         Ok(())
@@ -464,6 +699,64 @@ impl<'a> Plan<'a> {
             put_str5(&mut row[c.leaf..], off, l);
             row[c.first..c.first + 4].copy_from_slice(&self.folder_first[f].to_le_bytes());
             row[c.count..c.count + 4].copy_from_slice(&self.folder_len[f].to_le_bytes());
+            out.write_all(row)?;
+        }
+        Ok(())
+    }
+
+    fn mbids<W: Write>(&self, out: &mut W, rows: &[(u32, [u8; 16])]) -> io::Result<()> {
+        let mut r = [0u8; MAX_ROW];
+        for &(id, m) in rows {
+            put_id(&mut r, self.w, id);
+            r[self.w..self.w + 16].copy_from_slice(&m);
+            out.write_all(&r[..mbid_row(self.w)])?;
+        }
+        Ok(())
+    }
+
+    fn side_rows<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let (w, c) = (self.w, side_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        for (k, &si) in self.sides.iter().enumerate() {
+            let sf = &self.input.side_files[si];
+            let row = &mut r[..side_row(w)];
+            row.fill(0);
+            put_id(row, w, sf.album);
+            let (off, l) = self.side_names[k];
+            put_str5(&mut row[c.name..], off, l);
+            row[c.kind] = sf.kind as u8;
+            row[c.disc] = sf.disc;
+            put_u40(&mut row[c.size..], sf.size);
+            row[c.mtime..c.mtime + 4].copy_from_slice(&sf.mtime_s.to_le_bytes());
+            row[c.key..c.key + 8].copy_from_slice(&sf.content_key.to_le_bytes());
+            let (role, ext, fmt) = side_codes(sf, &self.o.id_of);
+            row[c.role] = role;
+            row[c.ext..c.ext + 4].copy_from_slice(&ext.to_le_bytes());
+            row[c.fmt] = fmt;
+            out.write_all(row)?;
+        }
+        Ok(())
+    }
+
+    fn ghost_rows<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let (w, c) = (self.w, ghost_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        for (g, refs) in self.input.ghosts.iter().zip(&self.ghost_refs) {
+            let row = &mut r[..ghost_row(w)];
+            row.fill(0);
+            row[0..4].copy_from_slice(&g.uid.to_le_bytes());
+            row[4..12].copy_from_slice(&g.audio_key.to_le_bytes());
+            let folder = if g.folder == NO_FOLDER {
+                id_none(w)
+            } else {
+                g.folder
+            };
+            put_id(&mut row[12..], w, folder);
+            for (col, &(off, l)) in [c.name, c.title, c.artist, c.album].into_iter().zip(refs) {
+                put_str5(&mut row[col..], off, l);
+            }
+            row[c.last_seen..c.last_seen + 4].copy_from_slice(&g.last_seen_s.to_le_bytes());
+            row[c.reason] = g.reason as u8;
             out.write_all(row)?;
         }
         Ok(())

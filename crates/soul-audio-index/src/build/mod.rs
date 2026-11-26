@@ -5,7 +5,11 @@
 use std::prelude::rust_2024::*;
 use std::vec;
 
-use soul_audio_catalog::{LoudnessRec, NO_FOLDER, PackedDate};
+use soul_audio_catalog::{
+    GhostReason, LoudnessRec, NO_FOLDER, PackedDate, SideDetail, SideKind, SideRole,
+};
+
+pub use crate::layout::JOURNAL_CAP;
 
 mod emit;
 mod heap;
@@ -35,6 +39,11 @@ pub struct TrackInput {
     /// Disc subtitle; the first non-empty one per (album, disc) is baked.
     pub disc_subtitle: String,
     pub loudness: Option<LoudnessRec>,
+    /// Stable per-source identity; `0` = none. If any track has a uid, every
+    /// track must have a distinct non-zero one.
+    pub uid: u32,
+    /// Content identity of the audio (`soul_audio_catalog::AudioKey`); `0` = none.
+    pub audio_key: u64,
 }
 
 /// One album (folder-isolated by the importer).
@@ -50,6 +59,8 @@ pub struct AlbumMeta {
     pub disc_count: u16,
     /// MusicBrainz release id (text), empty when untagged.
     pub mb_album_id: String,
+    /// Stable per-source album identity; `0` = none.
+    pub uid: u32,
 }
 
 /// One folder: `path` is root-relative and `/`-separated; `parent` is the
@@ -66,6 +77,72 @@ impl Default for FolderInput {
         Self {
             path: String::new(),
             parent: NO_FOLDER,
+        }
+    }
+}
+
+/// A non-audio file attributed to an album. `name` is relative to the album
+/// root; in `detail`, `Lyrics.track` is an index into [`CatalogInput::tracks`]
+/// (the baker maps it to the TrackId). `detail` must be `None` or match `kind`.
+#[derive(Clone, Debug)]
+pub struct SideFileInput {
+    pub album: u32,
+    pub name: String,
+    pub kind: SideKind,
+    pub role: SideRole,
+    /// 0 = whole album.
+    pub disc: u8,
+    /// Bytes; must be below 2^40.
+    pub size: u64,
+    pub mtime_s: u32,
+    pub content_key: u64,
+    pub detail: SideDetail,
+}
+
+impl Default for SideFileInput {
+    fn default() -> Self {
+        Self {
+            album: 0,
+            name: String::new(),
+            kind: SideKind::Other,
+            role: SideRole::Other,
+            disc: 0,
+            size: 0,
+            mtime_s: 0,
+            content_key: 0,
+            detail: SideDetail::None,
+        }
+    }
+}
+
+/// A track that vanished and was not matched (`soul_audio_catalog::GhostRec`).
+/// `folder` is its last folder or `NO_FOLDER` (then `name` is the whole
+/// root-relative path).
+#[derive(Clone, Debug)]
+pub struct GhostInput {
+    pub uid: u32,
+    pub audio_key: u64,
+    pub folder: u32,
+    pub name: String,
+    pub last_seen_s: u32,
+    pub reason: GhostReason,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+impl Default for GhostInput {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            audio_key: 0,
+            folder: NO_FOLDER,
+            name: String::new(),
+            last_seen_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
         }
     }
 }
@@ -92,6 +169,12 @@ pub struct CatalogInput {
     pub covers: Vec<Option<Vec<u8>>>,
     /// Random per-library-root id (0 = ephemeral bake).
     pub source_uid: u64,
+    /// Side files, any order (the baker groups them by album, stably).
+    pub side_files: Vec<SideFileInput>,
+    pub ghosts: Vec<GhostInput>,
+    /// Applied moves `(old, new)` as normalized root-relative locators, oldest
+    /// first; only the last [`JOURNAL_CAP`] are baked.
+    pub journal: Vec<(String, String)>,
 }
 
 /// Why a bake was refused. Nothing is ever silently truncated or masked.
@@ -120,6 +203,9 @@ pub enum BakeError {
         index: usize,
         value: u64,
     },
+    DuplicateUid {
+        uid: u32,
+    },
     Io(std::io::Error),
 }
 
@@ -138,6 +224,7 @@ impl core::fmt::Display for BakeError {
             BakeError::FieldOverflow { what, index, value } => {
                 write!(f, "{what} #{index} = {value} does not fit")
             }
+            BakeError::DuplicateUid { uid } => write!(f, "uid {uid} is used by two tracks"),
             BakeError::Io(e) => write!(f, "writing the index: {e}"),
         }
     }

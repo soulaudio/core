@@ -158,6 +158,7 @@ fn to_input(m: &MemberData) -> CatalogInput {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: *folder,
+                ..Default::default()
             })
             .collect(),
         folders: m
@@ -210,6 +211,7 @@ fn to_union(ms: &[MemberData]) -> CatalogInput {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: *folder + folder_base,
+                ..Default::default()
             });
         }
         for (path, parent) in &m.folders {
@@ -458,6 +460,7 @@ fn merge_orders_albums_chronologically_across_sources() {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: 1,
+                ..Default::default()
             }],
             folders: vec![
                 FolderInput {
@@ -530,6 +533,7 @@ fn merge_orders_artists_by_sort_name_across_sources() {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: 1,
+                ..Default::default()
             }],
             folders: vec![
                 FolderInput {
@@ -611,6 +615,7 @@ fn merge_orders_tracks_by_genre_across_sources() {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: 1,
+                ..Default::default()
             }],
             folders: vec![
                 FolderInput {
@@ -1340,7 +1345,6 @@ fn file_name_and_mbid_route_to_the_owning_source() {
 /// bytes) and loudness on ONE source's track only — so routing a v9 accessor to
 /// the wrong member returns a wrong-but-valid value, not just a miss.
 #[test]
-#[ignore = "the v9 TRACK_MBIDS / ALBUM_MBIDS / LOUDNESS sections land in Task 8; re-enable there"]
 fn mbid_album_mbid_and_loudness_route_per_source() {
     use soul_audio_catalog::{LoudnessRec, Mbid};
     let track_mbid = |s: u32, t: u32| format!("00000000-0000-4000-8000-{:012x}", (s << 8) | t);
@@ -1355,6 +1359,7 @@ fn mbid_album_mbid_and_loudness_route_per_source() {
     let source = |s: u32| -> CatalogInput {
         let mut input = CatalogInput {
             artists: vec![format!("artist{s}")],
+            genres: vec![format!("genre{s}")],
             folders: vec![
                 FolderInput {
                     path: String::new(),
@@ -1376,6 +1381,7 @@ fn mbid_album_mbid_and_loudness_route_per_source() {
                 disc_count: 1,
                 mb_album_id: album_mbid(s, a),
                 folder: 1,
+                ..Default::default()
             });
         }
         for t in 0..4u32 {

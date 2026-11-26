@@ -428,6 +428,70 @@ pub const fn folder_cols(w: usize) -> FolderCols {
     }
 }
 
+/// Side row: album at 0, then these. `role` = `SideRole` (Image/Pdf),
+/// `InfoKind` (Info), lyrics flag bits (Lyrics), else 0; `ext` u32 =
+/// `width | height << 16` (Image), page count (Pdf), paired TrackId or
+/// [`NO_TRACK`] (Lyrics), else 0; `fmt` = `ImageFormat` code, 0 = unknown.
+#[derive(Clone, Copy)]
+pub struct SideCols {
+    pub name: usize,
+    pub kind: usize,
+    pub role: usize,
+    pub disc: usize,
+    pub size: usize,
+    pub mtime: usize,
+    pub key: usize,
+    pub ext: usize,
+    pub fmt: usize,
+}
+
+pub const fn side_cols(w: usize) -> SideCols {
+    SideCols {
+        name: w,
+        kind: w + 5,
+        role: w + 6,
+        disc: w + 7,
+        size: w + 8,
+        mtime: w + 13,
+        key: w + 17,
+        ext: w + 25,
+        fmt: w + 29,
+    }
+}
+
+/// Ghost row: uid u32 at 0, key u64 at 4, folder at 12, then these.
+#[derive(Clone, Copy)]
+pub struct GhostCols {
+    pub name: usize,
+    pub last_seen: usize,
+    pub reason: usize,
+    pub title: usize,
+    pub artist: usize,
+    pub album: usize,
+}
+
+pub const fn ghost_cols(w: usize) -> GhostCols {
+    GhostCols {
+        name: 12 + w,
+        last_seen: 17 + w,
+        reason: 21 + w,
+        title: 22 + w,
+        artist: 27 + w,
+        album: 32 + w,
+    }
+}
+
+/// Lyrics side rows store "no paired track" as this `ext` value.
+pub const NO_TRACK: u32 = u32::MAX;
+
+/// The `JOURNAL` section keeps at most this many (newest) moves.
+pub const JOURNAL_CAP: usize = 1024;
+
+const _: () = assert!(side_cols(3).fmt + 1 == side_row(3));
+const _: () = assert!(side_cols(2).fmt + 1 == side_row(2));
+const _: () = assert!(ghost_cols(3).album + 5 == ghost_row(3));
+const _: () = assert!(ghost_cols(2).album + 5 == ghost_row(2));
+
 const _: () = assert!(track_cols(3).flags + 1 == track_row(3));
 const _: () = assert!(track_cols(2).flags + 1 == track_row(2));
 const _: () = assert!(album_cols(3).side_count + 4 == album_row(3));

@@ -116,6 +116,7 @@ fn synth(n: u32) -> CatalogInput {
                 disc_count: 1,
                 mb_album_id: String::new(),
                 folder: a,
+                ..Default::default()
             }
         })
         .collect();

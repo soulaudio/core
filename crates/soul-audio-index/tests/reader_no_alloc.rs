@@ -28,10 +28,12 @@ static GA: Counting = Counting;
 
 #[test]
 fn v9_reader_paths_do_not_allocate() {
-    use soul_audio_catalog::{BrowseAxis, Catalog, NO_FOLDER, PackedDate};
+    use soul_audio_catalog::{BrowseAxis, Catalog, NO_FOLDER, PackedDate, SideKind, SideRole};
     use soul_audio_core::SliceSource;
     use soul_audio_index::IndexReader;
-    use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput, write_index};
+    use soul_audio_index::build::{
+        AlbumMeta, CatalogInput, FolderInput, GhostInput, SideFileInput, TrackInput, write_index,
+    };
 
     let input = CatalogInput {
         tracks: vec![
@@ -42,6 +44,7 @@ fn v9_reader_paths_do_not_allocate() {
                 track_no: 1,
                 file_name: "2-01 - Dawn.flac".into(),
                 disc_subtitle: "Mondstadt".into(),
+                uid: 5,
                 ..Default::default()
             },
             TrackInput {
@@ -50,6 +53,7 @@ fn v9_reader_paths_do_not_allocate() {
                 disc_no: 1,
                 track_no: 1,
                 file_name: "odd name.flac".into(),
+                uid: 6,
                 ..Default::default()
             },
         ],
@@ -72,6 +76,18 @@ fn v9_reader_paths_do_not_allocate() {
                 parent: 0,
             },
         ],
+        side_files: vec![SideFileInput {
+            album: 0,
+            name: "Scans/Back.jpg".into(),
+            kind: SideKind::Image,
+            role: SideRole::Back,
+            ..Default::default()
+        }],
+        ghosts: vec![GhostInput {
+            uid: 9,
+            name: "gone.flac".into(),
+            ..Default::default()
+        }],
         ..Default::default()
     };
     let bytes = write_index(&input).unwrap();
@@ -87,6 +103,9 @@ fn v9_reader_paths_do_not_allocate() {
     let sub = rdr.resolve_str(d.subtitle, &mut buf).unwrap();
     let hit = rdr.resolve_locator("suite/2-01 - dawn.flac");
     let first = rdr.order(BrowseAxis::Title, 0).unwrap();
+    let u = rdr.id_for_uid(6);
+    let sf = rdr.side_file(0, 0).unwrap();
+    let g = rdr.ghost(0).unwrap();
     let after = ALLOCS.with(Cell::get);
 
     assert_eq!(before, after, "the v9 reader path allocated");
@@ -94,4 +113,5 @@ fn v9_reader_paths_do_not_allocate() {
         (templated, literal, p, sub, hit, first),
         (16, 13, 5, 9, Some(1), 1)
     );
+    assert_eq!((u, sf.album, g.uid), (Some(0), 0, 9));
 }

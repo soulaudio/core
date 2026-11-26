@@ -5,8 +5,10 @@ use core::cmp::Ordering;
 
 use embedded_io::SeekFrom;
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, DiscRec, FolderId, FolderRec,
-    GenreId, NO_FOLDER, PackedDate, PlaylistId, StrRef, TrackId, TrackRec,
+    AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, DiscRec,
+    FLAG_HAS_LOUDNESS, FolderId, FolderRec, GenreId, GhostReason, GhostRec, ImageFormat, InfoKind,
+    JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId, SideDetail, SideFileRec,
+    SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
 };
 use soul_audio_core::SeekSource;
 
@@ -40,6 +42,16 @@ struct Sections {
     playlists: Sec,
     literal_names: Sec,
     rates: Sec,
+    uids: Sec,
+    uid_index: Sec,
+    audio_keys: Sec,
+    album_uids: Sec,
+    track_mbids: Sec,
+    album_mbids: Sec,
+    loudness: Sec,
+    side_files: Sec,
+    ghosts: Sec,
+    journal: Sec,
 }
 
 impl Sections {
@@ -60,6 +72,16 @@ impl Sections {
             tag::PLAYLISTS => self.playlists = s,
             tag::LITERAL_NAMES => self.literal_names = s,
             tag::RATES => self.rates = s,
+            tag::UIDS => self.uids = s,
+            tag::UID_INDEX => self.uid_index = s,
+            tag::AUDIO_KEYS => self.audio_keys = s,
+            tag::ALBUM_UIDS => self.album_uids = s,
+            tag::TRACK_MBIDS => self.track_mbids = s,
+            tag::ALBUM_MBIDS => self.album_mbids = s,
+            tag::LOUDNESS => self.loudness = s,
+            tag::SIDE_FILES => self.side_files = s,
+            tag::GHOSTS => self.ghosts = s,
+            tag::JOURNAL => self.journal = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -77,6 +99,16 @@ impl Sections {
             tag::PLAYLISTS => self.playlists,
             tag::LITERAL_NAMES => self.literal_names,
             tag::RATES => self.rates,
+            tag::UIDS => self.uids,
+            tag::UID_INDEX => self.uid_index,
+            tag::AUDIO_KEYS => self.audio_keys,
+            tag::ALBUM_UIDS => self.album_uids,
+            tag::TRACK_MBIDS => self.track_mbids,
+            tag::ALBUM_MBIDS => self.album_mbids,
+            tag::LOUDNESS => self.loudness,
+            tag::SIDE_FILES => self.side_files,
+            tag::GHOSTS => self.ghosts,
+            tag::JOURNAL => self.journal,
             _ => return None,
         };
         s.present().then_some(s)
@@ -143,7 +175,55 @@ fn validate<S: SeekSource>(src: &RefCell<S>, h: &Header, file_len: u64) -> Optio
         } else {
             u64::from(sec.playlists.len) >= u64::from(h.playlist_count) * PLAYLIST_DIR_ROW as u64
         });
-    ok.then_some(sec)
+    if !ok {
+        return None;
+    }
+    optional_sections(&mut sec, h);
+    Some(sec)
+}
+
+/// The optional v9 sections are checked like the required ones (exact
+/// `count × row` sizes; sparse sections hold whole rows, at most one per
+/// entity), but a malformed one is dropped — the feature reads as absent and
+/// the rest of the catalog stays usable. Only O(1) checks run here (the DAP
+/// opens multi-million-track indexes): ordering, which the binary searches
+/// rely on, is verified per lookup instead — a lookup only ever returns the
+/// row whose key it asked for, so a misordered section reads as missing
+/// entries, never as wrong ones, and every search is bounded by its row count.
+fn optional_sections(sec: &mut Sections, h: &Header) {
+    let w = usize::from(h.id_width);
+    let exact = |s: Sec, count: u32, row: usize| u64::from(s.len) == u64::from(count) * row as u64;
+    let rows_at_most = |s: Sec, max: u64, row: usize| {
+        u64::from(s.len) % row as u64 == 0 && u64::from(s.len) / row as u64 <= max
+    };
+    let keep = |s: Sec, ok: bool| if ok { s } else { Sec::default() };
+    // UIDS and UID_INDEX come as a pair.
+    let uids_ok = exact(sec.uids, h.track_count, 4)
+        && exact(sec.uid_index, h.track_count, w)
+        && sec.uids.present();
+    sec.uids = keep(sec.uids, uids_ok);
+    sec.uid_index = keep(sec.uid_index, uids_ok);
+    sec.audio_keys = keep(sec.audio_keys, exact(sec.audio_keys, h.track_count, 8));
+    sec.album_uids = keep(sec.album_uids, exact(sec.album_uids, h.album_count, 4));
+    let (n, na) = (u64::from(h.track_count), u64::from(h.album_count));
+    sec.track_mbids = keep(
+        sec.track_mbids,
+        rows_at_most(sec.track_mbids, n, mbid_row(w)),
+    );
+    sec.album_mbids = keep(
+        sec.album_mbids,
+        rows_at_most(sec.album_mbids, na, mbid_row(w)),
+    );
+    sec.loudness = keep(sec.loudness, rows_at_most(sec.loudness, n, loudness_row(w)));
+    sec.side_files = keep(
+        sec.side_files,
+        rows_at_most(sec.side_files, u64::MAX, side_row(w)),
+    );
+    sec.ghosts = keep(sec.ghosts, rows_at_most(sec.ghosts, u64::MAX, ghost_row(w)));
+    sec.journal = keep(
+        sec.journal,
+        rows_at_most(sec.journal, JOURNAL_CAP as u64, JOURNAL_ROW),
+    );
 }
 
 fn read_exact_at<S: SeekSource>(
@@ -290,6 +370,81 @@ impl<S: SeekSource> IndexReader<S> {
             }
         }
         Ok(false)
+    }
+
+    fn opt_u32(&self, s: Sec, idx: u32) -> Option<u32> {
+        let mut b = [0u8; 4];
+        self.row(s, idx, 4, &mut b).ok()?;
+        Some(u32::from_le_bytes(b)).filter(|&v| v != 0)
+    }
+
+    fn sparse_mbid(&self, s: Sec, id: u32) -> Option<Mbid> {
+        let mut r = [0u8; MAX_ROW];
+        if !self.sparse_find(s, mbid_row(self.w), id, &mut r).ok()? {
+            return None;
+        }
+        let mut m = [0u8; 16];
+        m.copy_from_slice(&r[self.w..self.w + 16]);
+        Some(Mbid(m))
+    }
+
+    /// `(first_side, side_count)` of an album.
+    fn side_range(&self, album: AlbumId) -> Result<(u32, u32), CatalogError> {
+        let c = album_cols(self.w);
+        let mut r = [0u8; MAX_ROW];
+        self.row(self.sec.albums, album, album_row(self.w), &mut r)?;
+        Ok((le_u32(&r, c.first_side), le_u32(&r, c.side_count)))
+    }
+
+    /// Decodes `SIDE_FILES` row `idx` (see [`SideCols`] for the byte meanings).
+    fn side_at(&self, idx: u32) -> Result<SideFileRec, CatalogError> {
+        let (w, c) = (self.w, side_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        self.row(self.sec.side_files, idx, side_row(w), &mut r)?;
+        let kind = SideKind::from_u8(r[c.kind]).ok_or(CatalogError::Corrupt)?;
+        let (role_b, ext, fmt) = (r[c.role], le_u32(&r, c.ext), r[c.fmt]);
+        let shown = || SideRole::from_u8(role_b).ok_or(CatalogError::Corrupt);
+        let (role, detail) = match kind {
+            SideKind::Image => (
+                shown()?,
+                SideDetail::Image {
+                    format: ImageFormat::from_u8(fmt),
+                    width: ext as u16,
+                    height: (ext >> 16) as u16,
+                },
+            ),
+            SideKind::Pdf => (shown()?, SideDetail::Pdf { pages: ext }),
+            SideKind::Info => (
+                SideRole::Other,
+                InfoKind::from_u8(role_b).map_or(SideDetail::None, SideDetail::Info),
+            ),
+            SideKind::Lyrics => {
+                let track = match ext {
+                    NO_TRACK => None,
+                    t if t < self.h.track_count => Some(t),
+                    _ => return Err(CatalogError::Corrupt),
+                };
+                (
+                    SideRole::Other,
+                    SideDetail::Lyrics {
+                        track,
+                        flags: role_b,
+                    },
+                )
+            }
+            SideKind::Other => (SideRole::Other, SideDetail::None),
+        };
+        Ok(SideFileRec {
+            album: get_id(&r, w),
+            name: self.str_ref(&r[c.name..])?,
+            kind,
+            role,
+            disc: r[c.disc],
+            size: get_u40(&r[c.size..]),
+            mtime_s: le_u32(&r, c.mtime),
+            content_key: le_u64(&r, c.key),
+            detail,
+        })
     }
 
     fn folder_first(&self, id: FolderId) -> Result<u32, CatalogError> {
@@ -699,6 +854,138 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             }
         }
         None
+    }
+
+    fn track_uid(&self, id: TrackId) -> Option<Uid> {
+        self.opt_u32(self.sec.uids, id)
+    }
+
+    /// Binary search of `UID_INDEX`; a hit is confirmed against `UIDS`, so a
+    /// damaged index yields `None`, never another track.
+    fn id_for_uid(&self, uid: Uid) -> Option<TrackId> {
+        if !self.sec.uid_index.present() || uid == 0 {
+            return None;
+        }
+        let (mut lo, mut hi) = (0u32, self.h.track_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let tid = self.id_at(self.sec.uid_index, mid).ok()?;
+            match self.track_uid(tid)?.cmp(&uid) {
+                Ordering::Equal => return Some(tid),
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn audio_key(&self, id: TrackId) -> Option<AudioKey> {
+        let mut b = [0u8; 8];
+        self.row(self.sec.audio_keys, id, 8, &mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+            .filter(|&k| k != 0)
+            .map(AudioKey)
+    }
+
+    fn album_uid(&self, album: AlbumId) -> Option<Uid> {
+        self.opt_u32(self.sec.album_uids, album)
+    }
+
+    fn mbid(&self, id: TrackId) -> Option<Mbid> {
+        self.sparse_mbid(self.sec.track_mbids, id)
+    }
+
+    fn album_mbid(&self, album: AlbumId) -> Option<Mbid> {
+        self.sparse_mbid(self.sec.album_mbids, album)
+    }
+
+    fn loudness(&self, id: TrackId) -> Option<LoudnessRec> {
+        if self.track(id).ok()?.flags & FLAG_HAS_LOUDNESS == 0 {
+            return None;
+        }
+        let mut r = [0u8; MAX_ROW];
+        if !self
+            .sparse_find(self.sec.loudness, loudness_row(self.w), id, &mut r)
+            .ok()?
+        {
+            return None;
+        }
+        let v = |k: usize| f32::from(le_u16(&r, self.w + 2 * k) as i16) / 100.0;
+        Some(LoudnessRec {
+            integrated_lufs: v(0),
+            lra: v(1),
+            true_peak_dbtp: v(2),
+            plr: v(3),
+            dr: v(4),
+        })
+    }
+
+    fn side_file_count(&self, album: AlbumId) -> u32 {
+        self.side_range(album).map_or(0, |(_, n)| n)
+    }
+
+    fn side_file(&self, album: AlbumId, i: u32) -> Result<SideFileRec, CatalogError> {
+        let (first, count) = self.side_range(album)?;
+        if i >= count {
+            return Err(CatalogError::OutOfRange);
+        }
+        let rec = self.side_at(first.checked_add(i).ok_or(CatalogError::Corrupt)?)?;
+        if rec.album != album {
+            return Err(CatalogError::Corrupt);
+        }
+        Ok(rec)
+    }
+
+    /// Scans the track's album's side files (bounded by the section's rows).
+    fn lyrics_for(&self, id: TrackId) -> Option<SideFileRec> {
+        let album = self.track(id).ok()?.album;
+        let (first, count) = self.side_range(album).ok()?;
+        let rows = self.sec.side_files.len / side_row(self.w) as u32;
+        let end = first.saturating_add(count).min(rows);
+        (first..end).find_map(|idx| {
+            let rec = self.side_at(idx).ok()?;
+            let ours = rec.album == album
+                && matches!(rec.detail, SideDetail::Lyrics { track: Some(t), .. } if t == id);
+            ours.then_some(rec)
+        })
+    }
+
+    fn ghost_count(&self) -> u32 {
+        self.sec.ghosts.len / ghost_row(self.w) as u32
+    }
+
+    fn ghost(&self, i: u32) -> Result<GhostRec, CatalogError> {
+        let (w, c) = (self.w, ghost_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        self.row(self.sec.ghosts, i, ghost_row(w), &mut r)?;
+        let folder = self.opt_id(get_id(&r[12..], w));
+        if folder != NO_FOLDER && folder >= self.h.folder_count {
+            return Err(CatalogError::Corrupt);
+        }
+        Ok(GhostRec {
+            uid: le_u32(&r, 0),
+            audio_key: AudioKey(le_u64(&r, 4)),
+            folder,
+            name: self.str_ref(&r[c.name..])?,
+            last_seen_s: le_u32(&r, c.last_seen),
+            reason: GhostReason::from_u8(r[c.reason]).ok_or(CatalogError::Corrupt)?,
+            title: self.str_ref(&r[c.title..])?,
+            artist: self.str_ref(&r[c.artist..])?,
+            album: self.str_ref(&r[c.album..])?,
+        })
+    }
+
+    fn journal_len(&self) -> u32 {
+        self.sec.journal.len / JOURNAL_ROW as u32
+    }
+
+    fn journal_entry(&self, i: u32) -> Result<JournalRec, CatalogError> {
+        let mut r = [0u8; JOURNAL_ROW];
+        self.row(self.sec.journal, i, JOURNAL_ROW, &mut r)?;
+        Ok(JournalRec {
+            old: self.str_ref(&r[..5])?,
+            new: self.str_ref(&r[5..])?,
+        })
     }
 
     fn playlist_name(&self, p: PlaylistId, buf: &mut [u8]) -> Result<usize, CatalogError> {

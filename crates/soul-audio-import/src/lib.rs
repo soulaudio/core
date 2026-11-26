@@ -318,6 +318,7 @@ impl Interner {
             folder,
             disc_count: 1,
             mb_album_id: mb_album_id.to_owned(),
+            ..Default::default()
         });
         self.album_dirs.push(dir.to_owned());
         self.album_tracks.push(track_path.to_owned());

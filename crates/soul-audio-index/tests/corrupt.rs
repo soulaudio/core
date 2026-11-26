@@ -3,16 +3,40 @@
 //! contents). The DAP reads whatever is on the card.
 #![cfg(feature = "build")]
 
-use soul_audio_catalog::{BrowseAxis, Catalog, NO_FOLDER, PackedDate, StrRef};
+use soul_audio_catalog::{
+    BrowseAxis, Catalog, ImageFormat, LYRICS_SYNCED, LoudnessRec, Mbid, NO_FOLDER, PackedDate,
+    SideDetail, SideKind, SideRole, StrRef,
+};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::{
-    AlbumMeta, CatalogInput, FolderInput, PlaylistInput, TrackInput, write_index,
+    AlbumMeta, CatalogInput, FolderInput, GhostInput, PlaylistInput, SideFileInput, TrackInput,
+    write_index,
 };
 use soul_audio_index::layout::{DIR_ENTRY_SIZE, tag};
 
-/// Every optional section the baker writes today is present: a literal name,
-/// an exotic rate, a playlist, a disc subtitle, an escaped long string.
+/// The v9 optional sections the fixture carries (besides the 7b ones).
+const OPTIONAL: [u16; 10] = [
+    tag::UIDS,
+    tag::UID_INDEX,
+    tag::AUDIO_KEYS,
+    tag::ALBUM_UIDS,
+    tag::TRACK_MBIDS,
+    tag::ALBUM_MBIDS,
+    tag::LOUDNESS,
+    tag::SIDE_FILES,
+    tag::GHOSTS,
+    tag::JOURNAL,
+];
+
+fn mbid_text(k: u8) -> String {
+    format!("0b1e5b0a-1111-4222-8333-4444555566{k:02x}")
+}
+
+/// Every optional section the baker writes is present: a literal name, an
+/// exotic rate, a playlist, a disc subtitle, an escaped long string, uids +
+/// uid index, audio keys, album uids, both MBID sections, loudness, side files
+/// (with a paired lyrics file), ghosts and the journal.
 fn fixture() -> Vec<u8> {
     let t = |title: &str, album: u32, disc: u16, n: u16, file: &str| TrackInput {
         title: title.into(),
@@ -35,7 +59,16 @@ fn fixture() -> Vec<u8> {
     tracks[1].disc_subtitle = "Second".into();
     tracks[2].title = "L".repeat(300);
     tracks[2].file_name = format!("01 - {}.flac", "L".repeat(300));
-    let input = CatalogInput {
+    for (k, t) in tracks.iter_mut().enumerate() {
+        t.uid = 100 - k as u32; // uid order is the reverse of input order
+        t.audio_key = 0x8000_0000_0000_0000 | k as u64;
+        t.mbid = mbid_text(k as u8);
+        t.loudness = Some(LoudnessRec {
+            integrated_lufs: -10.0 - k as f32,
+            ..Default::default()
+        });
+    }
+    let mut input = CatalogInput {
         tracks,
         artists: vec!["Bach".into()],
         genres: vec!["Classical".into()],
@@ -69,8 +102,49 @@ fn fixture() -> Vec<u8> {
             name: "Mix".into(),
             tracks: vec![2, 0],
         }],
+        side_files: vec![
+            SideFileInput {
+                album: 0,
+                name: "Scans/Back.jpg".into(),
+                kind: SideKind::Image,
+                role: SideRole::Back,
+                size: 1 << 33,
+                detail: SideDetail::Image {
+                    format: Some(ImageFormat::Png),
+                    width: 640,
+                    height: 480,
+                },
+                ..Default::default()
+            },
+            SideFileInput {
+                album: 0,
+                name: "1-01 - Aria.lrc".into(),
+                kind: SideKind::Lyrics,
+                detail: SideDetail::Lyrics {
+                    track: Some(0),
+                    flags: LYRICS_SYNCED,
+                },
+                ..Default::default()
+            },
+            SideFileInput {
+                album: 1,
+                name: "info.txt".into(),
+                kind: SideKind::Info,
+                ..Default::default()
+            },
+        ],
+        ghosts: vec![GhostInput {
+            uid: 7,
+            folder: 1,
+            name: "gone.flac".into(),
+            title: "Gone".into(),
+            ..Default::default()
+        }],
+        journal: vec![("a/x.flac".into(), "b/x.flac".into())],
         ..Default::default()
     };
+    input.albums[0].uid = 50;
+    input.albums[1].mb_album_id = mbid_text(0xA1);
     write_index(&input).unwrap()
 }
 
@@ -108,7 +182,36 @@ fn sweep(rdr: &IndexReader<SliceSource<'_>>) {
         if let Ok(t) = rdr.track(i) {
             let _ = rdr.resolve_str(t.title, &mut buf);
         }
+        let _ = rdr.track_uid(i);
+        let _ = rdr.id_for_uid(i);
+        let _ = rdr.id_for_uid(100 - i);
+        let _ = rdr.audio_key(i);
+        let _ = rdr.album_uid(i);
+        let _ = rdr.mbid(i);
+        let _ = rdr.album_mbid(i);
+        let _ = rdr.loudness(i);
+        let _ = rdr.side_file_count(i);
+        for k in 0..4 {
+            if let Ok(sf) = rdr.side_file(i, k) {
+                let _ = rdr.resolve_str(sf.name, &mut buf);
+            }
+        }
+        let _ = rdr.lyrics_for(i);
+        if let Ok(g) = rdr.ghost(i) {
+            for x in [g.name, g.title, g.artist, g.album] {
+                let _ = rdr.resolve_str(x, &mut buf);
+            }
+        }
+        if let Ok(j) = rdr.journal_entry(i) {
+            let _ = rdr.resolve_str(j.old, &mut buf);
+            let _ = rdr.resolve_str(j.new, &mut buf);
+        }
     }
+    let _ = (
+        rdr.ghost_count(),
+        rdr.journal_len(),
+        rdr.id_for_uid(u32::MAX),
+    );
     let _ = rdr.resolve_str(
         StrRef {
             off: u32::MAX,
@@ -166,6 +269,135 @@ fn the_fixture_itself_reads_back() {
     for t in [tag::LITERAL_NAMES, tag::RATES, tag::PLAYLISTS] {
         assert!(rdr.section_len(t).is_some(), "tag {t:#x}");
     }
+    for t in OPTIONAL {
+        assert!(rdr.section_len(t).is_some(), "tag {t:#x}");
+    }
+    assert_eq!(rdr.id_for_uid(100), Some(0), "input 0 (Aria) is TrackId 0");
+    assert!(rdr.lyrics_for(0).is_some());
+    assert_eq!(
+        (rdr.ghost_count(), rdr.journal_len(), rdr.side_file_count(0)),
+        (1, 1, 2)
+    );
+}
+
+fn set_len(b: &mut [u8], t: u16, len: u32) {
+    let e = dir_entry_offset(b, t);
+    b[e + 8..e + 12].copy_from_slice(&len.to_le_bytes());
+}
+
+fn len_of(b: &[u8], t: u16) -> u32 {
+    let e = dir_entry_offset(b, t);
+    u32::from_le_bytes(b[e + 8..e + 12].try_into().unwrap())
+}
+
+/// Each v9 optional feature's accessor on the fixture: `true` = it answers.
+fn feature_answers(r: &IndexReader<SliceSource<'_>>, t: u16) -> bool {
+    match t {
+        tag::UIDS | tag::UID_INDEX => r.track_uid(0).is_some() || r.id_for_uid(100).is_some(),
+        tag::AUDIO_KEYS => (0..3).any(|i| r.audio_key(i).is_some()),
+        tag::ALBUM_UIDS => r.album_uid(0).is_some(),
+        tag::TRACK_MBIDS => (0..3).any(|i| r.mbid(i).is_some()),
+        tag::ALBUM_MBIDS => r.album_mbid(1).is_some(),
+        tag::LOUDNESS => (0..3).any(|i| r.loudness(i).is_some()),
+        tag::SIDE_FILES => (0..2).any(|a| r.side_file(a, 0).is_ok()),
+        tag::GHOSTS => r.ghost_count() > 0,
+        tag::JOURNAL => r.journal_len() > 0,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn a_malformed_optional_section_reads_as_absent_and_the_catalog_survives() {
+    let b = fixture();
+    for t in OPTIONAL {
+        let l = len_of(&b, t);
+        for bad in [l - 1, l + 1] {
+            let mut c = b.clone();
+            set_len(&mut c, t, bad);
+            let r = open(&c);
+            assert!(
+                r.is_current(),
+                "tag {t:#x} len {bad}: the catalog stays readable"
+            );
+            assert_eq!(r.track_count(), 3, "tag {t:#x} len {bad}");
+            assert_eq!(r.section_len(t), None, "tag {t:#x} len {bad}: dropped");
+            assert!(
+                !feature_answers(&r, t),
+                "tag {t:#x} len {bad}: reads as absent"
+            );
+        }
+    }
+    // The uid pair is all-or-nothing: an index without UIDS (or the reverse) is dropped.
+    for (gone, other) in [(tag::UIDS, tag::UID_INDEX), (tag::UID_INDEX, tag::UIDS)] {
+        let mut c = b.clone();
+        let e = dir_entry_offset(&c, gone);
+        c[e..e + 2].copy_from_slice(&0x7777u16.to_le_bytes());
+        let r = open(&c);
+        assert_eq!(r.section_len(other), None, "{other:#x} without {gone:#x}");
+        assert_eq!((r.track_uid(0), r.id_for_uid(100)), (None, None));
+    }
+    // A sparse section claiming more rows than there are entities.
+    let mut c = b.clone();
+    set_len(&mut c, tag::TRACK_MBIDS, 4 * 18);
+    assert_eq!(
+        open(&c).section_len(tag::TRACK_MBIDS),
+        None,
+        "4 mbid rows for 3 tracks"
+    );
+}
+
+#[test]
+fn misordered_lookup_sections_miss_but_never_return_a_wrong_row() {
+    let b = fixture();
+    let good = open(&b);
+    let w = 2usize;
+    let swap_rows = |c: &mut Vec<u8>, t: u16, row: usize, i: usize, j: usize| {
+        let e = dir_entry_offset(c, t);
+        let off = u32::from_le_bytes(c[e + 4..e + 8].try_into().unwrap()) as usize;
+        for k in 0..row {
+            c.swap(off + i * row + k, off + j * row + k);
+        }
+    };
+    // UID_INDEX out of order: every uid resolves to its own track or to nothing.
+    for (i, j) in [(0, 2), (0, 1), (1, 2)] {
+        let mut c = b.clone();
+        swap_rows(&mut c, tag::UID_INDEX, w, i, j);
+        let r = open(&c);
+        for uid in [98, 99, 100] {
+            let want = good.id_for_uid(uid);
+            let got = r.id_for_uid(uid);
+            assert!(
+                got.is_none() || got == want,
+                "uid {uid}: {got:?} vs {want:?}"
+            );
+        }
+    }
+    // Sparse by-id rows out of order: a hit is always the row for that id.
+    for (t, row) in [(tag::TRACK_MBIDS, w + 16), (tag::LOUDNESS, w + 10)] {
+        let mut c = b.clone();
+        swap_rows(&mut c, t, row, 0, 2);
+        let r = open(&c);
+        for id in 0..3 {
+            if let Some(m) = r.mbid(id) {
+                assert_eq!(Some(m), good.mbid(id));
+            }
+            if let Some(l) = r.loudness(id) {
+                assert_eq!(Some(l), good.loudness(id));
+            }
+        }
+    }
+    // A duplicated key is still bounded and exact.
+    let mut c = b.clone();
+    let e = dir_entry_offset(&c, tag::TRACK_MBIDS);
+    let off = u32::from_le_bytes(c[e + 4..e + 8].try_into().unwrap()) as usize;
+    c[off + (w + 16)..off + (w + 16) + w].copy_from_slice(&[0, 0]);
+    let r = open(&c);
+    assert_eq!(r.mbid(1), None, "TrackId 1's row now claims id 0");
+    assert!(
+        r.mbid(0)
+            .is_some_and(|m| m == Mbid::parse(&mbid_text(0)).unwrap()
+                || m == Mbid::parse(&mbid_text(1)).unwrap())
+    );
 }
 
 #[test]

@@ -35,6 +35,24 @@
 //! PLAYLISTS  (opt) count × {name StrRef, len u32, run_off u32 (section-relative)}, then w-byte runs
 //! LITERAL_NAMES (opt) {TrackId w, name StrRef} by TrackId — rows whose name template is 0
 //! RATES      (opt) {TrackId w, rate u32} by TrackId — rows whose rate code is 255
+//! Optional sections below are written only when non-empty; sparse ones are sorted by id, unique.
+//! UIDS       (opt) track_count × uid u32 (TrackId order); present iff any track has a uid (all
+//!            non-zero, unique)
+//! UID_INDEX  (opt, with UIDS) track_count × w TrackIds sorted by uid
+//! AUDIO_KEYS (opt) track_count × key u64 (0 = none); present iff any key ≠ 0
+//! ALBUM_UIDS (opt) album_count × uid u32 (0 = none); present iff any ≠ 0
+//! TRACK_MBIDS (opt) {TrackId w, MBID 16 B} by TrackId — parseable recording ids only
+//! ALBUM_MBIDS (opt) {AlbumId w, MBID 16 B} by AlbumId — parseable release ids only
+//! LOUDNESS   (opt) {TrackId w, 5 × i16 (0.01 dB/LU, clamped): integrated, LRA, true peak, PLR,
+//!            DR} by TrackId; the track row's flags carry FLAG_HAS_LOUDNESS
+//! SIDE_FILES (opt, 30+w B, grouped by album; album first_side/side_count): album w · name StrRef ·
+//!            kind u8 · role u8 · disc u8 · size u40 · mtime u32 · content key u64 · ext u32 ·
+//!            fmt u8. role = SideRole (Image/Pdf), InfoKind (Info), lyrics flags (Lyrics), else 0;
+//!            ext = width | height<<16 (Image), pages (Pdf), paired TrackId or u32::MAX (Lyrics);
+//!            fmt = ImageFormat code (0 = unknown)
+//! GHOSTS     (opt, 37+w B): uid u32 · audio key u64 · folder w (all-ones = none) · name StrRef ·
+//!            last_seen u32 · reason u8 · title · artist · album StrRef
+//! JOURNAL    (opt, 10 B): old StrRef · new StrRef — the newest JOURNAL_CAP (1024) moves, oldest first
 //! STRING HEAP last; track titles first, in record order
 //! ```
 //! A track's file is `root / folder_path(folder) / file_name(id)`; the name is

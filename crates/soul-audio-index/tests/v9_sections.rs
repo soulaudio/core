@@ -1,0 +1,421 @@
+//! Optional v9 sections: present only when used, exact round trip.
+#![cfg(feature = "build")]
+
+use soul_audio_catalog::{
+    AudioKey, Catalog, CatalogError, GhostReason, ImageFormat, InfoKind, LYRICS_SYNCED,
+    LoudnessRec, Mbid, NO_FOLDER, SideDetail, SideKind, SideRole, StrRef,
+};
+use soul_audio_core::SliceSource;
+use soul_audio_index::IndexReader;
+use soul_audio_index::build::{
+    AlbumMeta, BakeError, CatalogInput, FolderInput, GhostInput, SideFileInput, TrackInput,
+    write_index,
+};
+use soul_audio_index::layout::tag;
+
+const MB: &str = "0b1e5b0a-1111-4222-8333-444455556666";
+
+fn base() -> CatalogInput {
+    let tr = |title: &str, album: u32, n: u16, uid: u32| TrackInput {
+        title: title.into(),
+        album,
+        folder: 1,
+        disc_no: 1,
+        track_no: n,
+        file_name: format!("{n:02} - {title}.flac"),
+        uid,
+        ..Default::default()
+    };
+    CatalogInput {
+        tracks: vec![tr("B", 1, 1, 30), tr("A", 0, 1, 10), tr("C", 0, 2, 20)],
+        artists: vec!["X".into()],
+        genres: vec!["G".into()],
+        albums: vec![
+            AlbumMeta {
+                title: "One".into(),
+                folder: 1,
+                disc_count: 1,
+                ..Default::default()
+            },
+            AlbumMeta {
+                title: "Two".into(),
+                folder: 1,
+                disc_count: 1,
+                ..Default::default()
+            },
+        ],
+        folders: vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "X".into(),
+                parent: 0,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn bake(i: &CatalogInput) -> IndexReader<SliceSource<'static>> {
+    IndexReader::new(SliceSource::new(Box::leak(
+        write_index(i).unwrap().into_boxed_slice(),
+    )))
+}
+
+fn s(r: &impl Catalog, x: StrRef) -> String {
+    let mut b = vec![0u8; usize::from(x.len)];
+    r.resolve_str(x, &mut b).unwrap();
+    String::from_utf8(b).unwrap()
+}
+
+#[test]
+fn absent_features_cost_no_sections() {
+    let mut i = base();
+    for t in &mut i.tracks {
+        t.uid = 0;
+    }
+    let r = bake(&i);
+    for t in [
+        tag::UIDS,
+        tag::UID_INDEX,
+        tag::AUDIO_KEYS,
+        tag::ALBUM_UIDS,
+        tag::TRACK_MBIDS,
+        tag::LOUDNESS,
+        tag::SIDE_FILES,
+        tag::GHOSTS,
+        tag::JOURNAL,
+    ] {
+        assert_eq!(r.section_len(t), None, "tag {t:#06x}");
+    }
+    assert_eq!(r.track_uid(0), None);
+    assert_eq!(r.id_for_uid(10), None);
+}
+
+#[test]
+fn uids_and_audio_keys_round_trip_and_index() {
+    let mut i = base();
+    i.tracks[0].audio_key = 0x8000_0000_0000_0007;
+    i.albums[1].uid = 99;
+    let r = bake(&i);
+    // Record order: album One (A, C) then Two (B).
+    assert_eq!(
+        (r.track_uid(0), r.track_uid(1), r.track_uid(2)),
+        (Some(10), Some(20), Some(30))
+    );
+    for uid in [10, 20, 30] {
+        assert_eq!(r.track_uid(r.id_for_uid(uid).unwrap()), Some(uid));
+    }
+    assert_eq!(r.id_for_uid(15), None);
+    assert_eq!(r.audio_key(2), Some(AudioKey(0x8000_0000_0000_0007)));
+    assert_eq!(r.audio_key(0), None);
+    assert_eq!((r.album_uid(0), r.album_uid(1)), (None, Some(99)));
+    let mut dup = base();
+    dup.tracks[1].uid = 30;
+    assert!(matches!(
+        write_index(&dup),
+        Err(BakeError::DuplicateUid { uid: 30 })
+    ));
+}
+
+#[test]
+fn mbids_and_loudness_are_sparse() {
+    let mut i = base();
+    i.tracks[1].mbid = MB.into();
+    i.tracks[2].mbid = "not an mbid".into();
+    i.albums[0].mb_album_id = MB.to_uppercase();
+    i.tracks[0].loudness = Some(LoudnessRec {
+        integrated_lufs: -9.51,
+        lra: 6.1,
+        true_peak_dbtp: -0.3,
+        plr: 9.2,
+        dr: 8.0,
+    });
+    let r = bake(&i);
+    assert_eq!(r.mbid(0), Mbid::parse(MB));
+    assert_eq!(r.mbid(1), None, "unparseable text is dropped");
+    assert_eq!(r.album_mbid(0), Mbid::parse(MB));
+    assert_eq!(r.album_mbid(1), None);
+    let l = r.loudness(2).unwrap();
+    assert!((l.integrated_lufs + 9.51).abs() < 0.006 && (l.dr - 8.0).abs() < 0.006);
+    assert_eq!(r.loudness(0), None);
+    assert_ne!(
+        r.track(2).unwrap().flags & soul_audio_catalog::FLAG_HAS_LOUDNESS,
+        0
+    );
+}
+
+#[test]
+fn side_files_attach_to_albums_and_lyrics_to_tracks() {
+    let mut i = base();
+    let side = |album: u32, name: &str, kind, role, detail| SideFileInput {
+        album,
+        name: name.into(),
+        kind,
+        role,
+        size: 1 << 33,
+        mtime_s: 1_700_000_000,
+        detail,
+        ..Default::default()
+    };
+    i.side_files = vec![
+        side(
+            1,
+            "cover.jpg",
+            SideKind::Image,
+            SideRole::Front,
+            SideDetail::Image {
+                format: Some(ImageFormat::Jpeg),
+                width: 600,
+                height: 600,
+            },
+        ),
+        side(
+            0,
+            "Scans/Back.jpg",
+            SideKind::Image,
+            SideRole::Back,
+            SideDetail::Image {
+                format: Some(ImageFormat::Jpeg),
+                width: 1200,
+                height: 1190,
+            },
+        ),
+        side(
+            0,
+            "01 - A.lrc",
+            SideKind::Lyrics,
+            SideRole::Other,
+            SideDetail::Lyrics {
+                track: Some(1),
+                flags: LYRICS_SYNCED,
+            },
+        ),
+        side(
+            0,
+            "Album.log",
+            SideKind::Info,
+            SideRole::Other,
+            SideDetail::Info(InfoKind::EacLog),
+        ),
+        side(
+            0,
+            "booklet.pdf",
+            SideKind::Pdf,
+            SideRole::Booklet,
+            SideDetail::Pdf { pages: 12 },
+        ),
+    ];
+    let r = bake(&i);
+    assert_eq!((r.side_file_count(0), r.side_file_count(1)), (4, 1));
+    assert_eq!(r.album(0).unwrap().side_count, 4);
+    let back = r.side_file(0, 0).unwrap();
+    assert_eq!(
+        (
+            s(&r, back.name).as_str(),
+            back.role,
+            back.size,
+            back.mtime_s
+        ),
+        ("Scans/Back.jpg", SideRole::Back, 1 << 33, 1_700_000_000)
+    );
+    assert_eq!(
+        back.detail,
+        SideDetail::Image {
+            format: Some(ImageFormat::Jpeg),
+            width: 1200,
+            height: 1190
+        }
+    );
+    // Lyrics: input track 1 ("A") is TrackId 0.
+    let lrc = r.lyrics_for(0).unwrap();
+    assert_eq!(
+        (s(&r, lrc.name).as_str(), lrc.detail),
+        (
+            "01 - A.lrc",
+            SideDetail::Lyrics {
+                track: Some(0),
+                flags: LYRICS_SYNCED
+            }
+        )
+    );
+    assert_eq!(r.lyrics_for(1), None);
+    assert_eq!(
+        r.side_file(0, 2).unwrap().detail,
+        SideDetail::Info(InfoKind::EacLog)
+    );
+    assert_eq!(
+        r.side_file(0, 3).unwrap().detail,
+        SideDetail::Pdf { pages: 12 }
+    );
+    assert_eq!(r.side_file(1, 0).unwrap().album, 1);
+    assert_eq!(r.side_file(0, 4), Err(CatalogError::OutOfRange));
+}
+
+#[test]
+fn ghosts_and_the_journal() {
+    let mut i = base();
+    i.ghosts = vec![
+        GhostInput {
+            uid: 7,
+            audio_key: 5,
+            folder: 1,
+            name: "gone.flac".into(),
+            last_seen_s: 42,
+            title: "Gone".into(),
+            ..Default::default()
+        },
+        GhostInput {
+            uid: 8,
+            name: "Old/Dir/x.flac".into(),
+            reason: GhostReason::Unreadable,
+            ..Default::default()
+        },
+    ];
+    i.journal = (0..1100)
+        .map(|k| (format!("a/{k}.flac"), format!("b/{k}.flac")))
+        .collect();
+    let r = bake(&i);
+    assert_eq!(r.track_count(), 3, "ghosts are not tracks");
+    assert_eq!(r.ghost_count(), 2);
+    let g = r.ghost(0).unwrap();
+    assert_eq!(
+        (g.uid, g.audio_key, g.folder, g.last_seen_s, g.reason),
+        (7, AudioKey(5), 1, 42, GhostReason::Missing)
+    );
+    assert_eq!(
+        (s(&r, g.name).as_str(), s(&r, g.title).as_str()),
+        ("gone.flac", "Gone")
+    );
+    let g = r.ghost(1).unwrap();
+    assert_eq!(
+        (g.folder, g.reason, s(&r, g.name).as_str()),
+        (NO_FOLDER, GhostReason::Unreadable, "Old/Dir/x.flac")
+    );
+    assert_eq!(r.journal_len(), 1024, "only the last 1024 moves are kept");
+    let first = r.journal_entry(0).unwrap();
+    assert_eq!(
+        (s(&r, first.old).as_str(), s(&r, first.new).as_str()),
+        ("a/76.flac", "b/76.flac")
+    );
+}
+
+#[test]
+fn bad_optional_inputs_are_bake_errors() {
+    let refused = |what: &str, edit: &dyn Fn(&mut CatalogInput)| {
+        let mut i = base();
+        edit(&mut i);
+        let e = write_index(&i).expect_err(what);
+        assert!(
+            matches!(
+                e,
+                BakeError::BadRef { .. } | BakeError::FieldOverflow { .. }
+            ),
+            "{what}: {e}"
+        );
+        assert!(e.to_string().contains(what), "{what}: {e}");
+    };
+    let side = |album: u32| SideFileInput {
+        album,
+        name: "x.jpg".into(),
+        kind: SideKind::Image,
+        ..Default::default()
+    };
+    refused("side.album", &|i| i.side_files = vec![side(2)]);
+    refused("side.size", &|i| {
+        i.side_files = vec![SideFileInput {
+            size: 1 << 40,
+            ..side(0)
+        }]
+    });
+    refused("side.lyrics_track", &|i| {
+        i.side_files = vec![SideFileInput {
+            kind: SideKind::Lyrics,
+            detail: SideDetail::Lyrics {
+                track: Some(3),
+                flags: 0,
+            },
+            ..side(0)
+        }]
+    });
+    refused("side.detail", &|i| {
+        i.side_files = vec![SideFileInput {
+            detail: SideDetail::Pdf { pages: 1 },
+            ..side(0)
+        }]
+    });
+    refused("ghost.folder", &|i| {
+        i.ghosts = vec![GhostInput {
+            folder: 2,
+            ..Default::default()
+        }]
+    });
+    refused("track.uid", &|i| i.tracks[2].uid = 0);
+    assert_eq!(
+        BakeError::DuplicateUid { uid: 4 }.to_string(),
+        "uid 4 is used by two tracks"
+    );
+}
+
+#[test]
+fn side_rows_decode_by_kind() {
+    let mut i = base();
+    i.side_files = vec![
+        // Detail-less rows of each kind read back with an empty detail.
+        SideFileInput {
+            album: 0,
+            name: "a.png".into(),
+            kind: SideKind::Image,
+            role: SideRole::Obi,
+            ..Default::default()
+        },
+        SideFileInput {
+            album: 0,
+            name: "b.lrc".into(),
+            kind: SideKind::Lyrics,
+            ..Default::default()
+        },
+        SideFileInput {
+            album: 0,
+            name: "c.txt".into(),
+            kind: SideKind::Info,
+            ..Default::default()
+        },
+        SideFileInput {
+            album: 0,
+            name: "d.bin".into(),
+            disc: 2,
+            content_key: 9,
+            ..Default::default()
+        },
+    ];
+    let r = bake(&i);
+    let got: Vec<_> = (0..4).map(|k| r.side_file(0, k).unwrap()).collect();
+    assert_eq!(
+        (got[0].role, got[0].detail),
+        (
+            SideRole::Obi,
+            SideDetail::Image {
+                format: None,
+                width: 0,
+                height: 0
+            }
+        )
+    );
+    assert_eq!(
+        got[1].detail,
+        SideDetail::Lyrics {
+            track: None,
+            flags: 0
+        }
+    );
+    assert_eq!(got[2].detail, SideDetail::None);
+    assert_eq!(
+        (got[3].kind, got[3].role, got[3].disc, got[3].content_key),
+        (SideKind::Other, SideRole::Other, 2, 9)
+    );
+    assert_eq!(
+        r.lyrics_for(0),
+        None,
+        "an unpaired lyrics file belongs to no track"
+    );
+}
