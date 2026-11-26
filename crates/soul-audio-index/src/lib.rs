@@ -131,7 +131,7 @@ use core::cell::RefCell;
 use embedded_io::SeekFrom;
 use soul_audio_catalog::{
     AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, FLAG_HAS_LOUDNESS, FolderId,
-    FolderRec, GenreId, LoudnessRec, PackedDate, PlaylistId, StrRef, TrackId, TrackRec,
+    FolderRec, GenreId, LoudnessRec, Mbid, PackedDate, PlaylistId, StrRef, TrackId, TrackRec,
 };
 use soul_audio_core::SeekSource;
 
@@ -373,6 +373,16 @@ impl<S: SeekSource> IndexReader<S> {
             len: le_u16(&b, 4),
         };
         Ok((name, le_u32(&b, 6), le_u32(&b, 10)))
+    }
+}
+
+impl<S: SeekSource> IndexReader<S> {
+    /// Resolve a heap MBID string and parse it; `None` when empty, unreadable or
+    /// not a canonical UUID (anything longer than 36 bytes cannot be one).
+    fn parse_mbid(&self, s: StrRef) -> Option<Mbid> {
+        let mut b = [0u8; 36];
+        let n = self.resolve_str(s, &mut b).ok()?;
+        Mbid::parse(core::str::from_utf8(&b[..n]).ok()?)
     }
 }
 
@@ -629,6 +639,25 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     fn folder_path(&self, id: FolderId, buf: &mut [u8]) -> Result<usize, CatalogError> {
         let rec = self.folder(id)?;
         self.resolve_str(rec.path, buf)
+    }
+
+    fn file_name(&self, id: TrackId, buf: &mut [u8]) -> Result<usize, CatalogError> {
+        let t = self.track(id)?;
+        self.resolve_str(t.file_name, buf)
+    }
+
+    fn mbid(&self, id: TrackId) -> Option<Mbid> {
+        let t = self.track(id).ok()?;
+        self.parse_mbid(t.mbid)
+    }
+
+    fn album_mbid(&self, album: AlbumId) -> Option<Mbid> {
+        let a = self.album(album).ok()?;
+        self.parse_mbid(a.mb_album_id)
+    }
+
+    fn loudness(&self, id: TrackId) -> Option<LoudnessRec> {
+        self.track(id).ok()?.loudness
     }
 
     fn playlist_count(&self) -> u32 {

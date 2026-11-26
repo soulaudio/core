@@ -61,12 +61,14 @@ fn owned(rdr: &impl Catalog, s: StrRef) -> String {
 }
 
 /// Reconstruct a track's physical path the way the DAP does:
-/// `card_root / folder(track.folder).path / track.file_name`.
+/// `card_root / folder_path(track.folder) / file_name(track)`.
 fn physical_path(rdr: &impl Catalog, card: &Path, track_id: u32) -> PathBuf {
     let t = rdr.track(track_id).expect("track");
-    let folder = rdr.folder(t.folder).expect("folder");
-    let rel = owned(rdr, folder.path);
-    let name = owned(rdr, t.file_name);
+    let mut buf = vec![0u8; 4096];
+    let n = rdr.folder_path(t.folder, &mut buf).expect("folder_path");
+    let rel = String::from_utf8(buf[..n].to_vec()).expect("utf8");
+    let n = rdr.file_name(track_id, &mut buf).expect("file_name");
+    let name = String::from_utf8(buf[..n].to_vec()).expect("utf8");
     let mut p = card.to_path_buf();
     if !rel.is_empty() {
         p.push(&rel);

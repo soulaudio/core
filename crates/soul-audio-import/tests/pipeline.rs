@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use soul_audio_catalog::{BrowseAxis, Catalog};
+use soul_audio_catalog::{BrowseAxis, Catalog, Mbid};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
 
@@ -243,19 +243,12 @@ fn scan_bakes_the_musicbrainz_recording_id_from_tags() {
 
     let bytes = soul_audio_import::bake(&root).expect("bake");
     let rdr = IndexReader::new(SliceSource::new(&bytes));
-    let mut buf = [0u8; 128];
-    let t0 = rdr.track(0).unwrap();
-    let n = rdr.resolve_str(t0.mbid, &mut buf).unwrap();
     assert_eq!(
-        &buf[..n],
-        mbid.as_bytes(),
-        "the tagged recording MBID flows tags → importer → baked index (v4)"
+        rdr.mbid(0),
+        Some(Mbid::parse(mbid).expect("a valid MBID")),
+        "the tagged recording MBID flows tags → importer → baked index"
     );
-    assert_eq!(
-        rdr.track(1).unwrap().mbid.len,
-        0,
-        "the untagged track bakes an empty MBID"
-    );
+    assert_eq!(rdr.mbid(1), None, "the untagged track bakes no MBID");
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -584,11 +577,7 @@ fn two_musicbrainz_releases_in_one_folder_are_two_albums() {
     assert_eq!(input.albums[0].mb_album_id, a);
     let bytes = soul_audio_index::build::write_index(&input);
     let rdr = IndexReader::new(SliceSource::new(&bytes));
-    let mut buf = [0u8; 128];
-    assert_eq!(
-        resolve(&rdr, rdr.album(1).unwrap().mb_album_id, &mut buf),
-        b
-    );
+    assert_eq!(rdr.album_mbid(1), Mbid::parse(b));
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use soul_audio_catalog::{
     AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, FolderId, FolderRec, GenreId,
-    NO_FOLDER, PlaylistId, StrRef, TrackId, TrackRec,
+    LoudnessRec, Mbid, NO_FOLDER, PlaylistId, StrRef, TrackId, TrackRec,
 };
 use soul_audio_index::collation::key;
 
@@ -457,6 +457,26 @@ impl Catalog for MultiCatalog {
     fn folder_path(&self, id: FolderId, buf: &mut [u8]) -> Result<usize, CatalogError> {
         let (s, local) = unpack(id);
         self.member(s)?.folder_path(local, buf)
+    }
+
+    fn file_name(&self, id: TrackId, buf: &mut [u8]) -> Result<usize, CatalogError> {
+        let (s, local) = unpack(id);
+        self.member(s)?.file_name(local, buf)
+    }
+
+    fn mbid(&self, id: TrackId) -> Option<Mbid> {
+        let (s, local) = unpack(id);
+        self.member(s).ok()?.mbid(local)
+    }
+
+    fn album_mbid(&self, album: AlbumId) -> Option<Mbid> {
+        let (s, local) = unpack(album);
+        self.member(s).ok()?.album_mbid(local)
+    }
+
+    fn loudness(&self, id: TrackId) -> Option<LoudnessRec> {
+        let (s, local) = unpack(id);
+        self.member(s).ok()?.loudness(local)
     }
 
     fn playlist_count(&self) -> u32 {

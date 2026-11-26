@@ -274,7 +274,7 @@ fn open_track(r: &Reader, tid: u32) {
     let mut f = [0u8; 128];
     let rec = r.track(tid).unwrap();
     let _ = r.folder_path(rec.folder, &mut p);
-    let _ = r.resolve_str(rec.file_name, &mut f);
+    let _ = r.file_name(tid, &mut f);
 }
 
 /// Binary-search the Title order for `target`, resolving titles per probe.

@@ -50,6 +50,18 @@ fn owned(rdr: &impl Catalog, s: StrRef) -> String {
     core::str::from_utf8(&buf[..n]).expect("utf8").to_owned()
 }
 
+fn file_name(rdr: &impl Catalog, id: u32) -> String {
+    let mut buf = [0u8; 256];
+    let n = rdr.file_name(id, &mut buf).expect("file_name");
+    core::str::from_utf8(&buf[..n]).expect("utf8").to_owned()
+}
+
+fn folder_path(rdr: &impl Catalog, id: u32) -> String {
+    let mut buf = [0u8; 256];
+    let n = rdr.folder_path(id, &mut buf).expect("folder_path");
+    core::str::from_utf8(&buf[..n]).expect("utf8").to_owned()
+}
+
 fn artist(rdr: &impl Catalog, id: u32) -> String {
     let mut buf = [0u8; 256];
     let n = rdr.artist_name(id, &mut buf).expect("artist_name");
@@ -57,12 +69,14 @@ fn artist(rdr: &impl Catalog, id: u32) -> String {
 }
 
 /// Reconstruct a track's physical path the way the DAP does:
-/// `card_root / folder(track.folder).path / track.file_name`.
+/// `card_root / folder_path(track.folder) / file_name(track)`.
 fn physical_path(rdr: &impl Catalog, card: &Path, track_id: u32) -> PathBuf {
     let t = rdr.track(track_id).expect("track");
-    let folder = rdr.folder(t.folder).expect("folder");
-    let rel = owned(rdr, folder.path);
-    let name = owned(rdr, t.file_name);
+    let mut buf = vec![0u8; 4096];
+    let n = rdr.folder_path(t.folder, &mut buf).expect("folder_path");
+    let rel = String::from_utf8(buf[..n].to_vec()).expect("utf8");
+    let n = rdr.file_name(track_id, &mut buf).expect("file_name");
+    let name = String::from_utf8(buf[..n].to_vec()).expect("utf8");
     let mut p = card.to_path_buf();
     if !rel.is_empty() {
         p.push(&rel);
@@ -91,7 +105,7 @@ fn export_writes_disk_and_tracks_are_locatable() {
     // Track 0 = Classical/Bach/01 - Aria.flac (tagged fixture).
     let t0 = rdr.track(0).unwrap();
     assert_eq!(owned(&rdr, t0.title), "Soul Test Track");
-    assert_eq!(owned(&rdr, t0.file_name), "01 - Aria.flac");
+    assert_eq!(file_name(&rdr, 0), "01 - Aria.flac");
     assert_eq!(artist(&rdr, t0.artist), "Test Artist");
     assert_eq!(
         owned(&rdr, rdr.album(t0.album).unwrap().title),
@@ -101,7 +115,7 @@ fn export_writes_disk_and_tracks_are_locatable() {
     // Track 1 = Jazz/01 - Monk.flac (arted fixture: no artist/album tags).
     let t1 = rdr.track(1).unwrap();
     assert_eq!(owned(&rdr, t1.title), "Arted Track");
-    assert_eq!(owned(&rdr, t1.file_name), "01 - Monk.flac");
+    assert_eq!(file_name(&rdr, 1), "01 - Monk.flac");
     assert_eq!(artist(&rdr, t1.artist), "Unknown Artist");
 
     // THE POINT: folder path + file name reconstruct the real file, for BOTH
@@ -122,17 +136,14 @@ fn export_writes_disk_and_tracks_are_locatable() {
         assert_eq!(
             std::fs::canonicalize(&reconstructed).unwrap(),
             std::fs::canonicalize(&real).unwrap(),
-            "root / folder.path / file_name must equal the real file path"
+            "root / folder_path / file_name must equal the real file path"
         );
     }
 
     // Folder table: nested paths are relative to the card root, `/`-separated,
     // and form a tree (each track's folder has a valid parent chain to root).
-    assert_eq!(
-        owned(&rdr, rdr.folder(t0.folder).unwrap().path),
-        "Classical/Bach"
-    );
-    assert_eq!(owned(&rdr, rdr.folder(t1.folder).unwrap().path), "Jazz");
+    assert_eq!(folder_path(&rdr, t0.folder), "Classical/Bach");
+    assert_eq!(folder_path(&rdr, t1.folder), "Jazz");
     // Walk t0's folder up to the root (empty path); the chain must terminate.
     let mut cur = t0.folder;
     let mut hops = 0;
@@ -140,7 +151,7 @@ fn export_writes_disk_and_tracks_are_locatable() {
         let f = rdr.folder(cur).unwrap();
         if f.parent == soul_audio_catalog::NO_FOLDER {
             assert_eq!(
-                owned(&rdr, f.path),
+                folder_path(&rdr, cur),
                 "",
                 "chain terminates at the root folder"
             );

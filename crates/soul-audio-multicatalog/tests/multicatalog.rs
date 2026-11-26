@@ -1344,3 +1344,21 @@ fn multi_disc_v8_fields_route_per_source() {
         );
     }
 }
+
+#[test]
+fn file_name_and_mbid_route_to_the_owning_source() {
+    let ms = dataset();
+    let members: Vec<Box<dyn Catalog + Send>> =
+        ms.iter().map(|m| boxed_member(&to_input(m))).collect();
+    let multi = MultiCatalog::new(members);
+    for (s, m) in ms.iter().enumerate() {
+        let local = reader(&to_input(m));
+        let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+        for id in 0..local.track_count() {
+            let n = multi.file_name(pack(s as u32, id), &mut a).unwrap();
+            let k = local.file_name(id, &mut b).unwrap();
+            assert_eq!(&a[..n], &b[..k]);
+            assert_eq!(multi.mbid(pack(s as u32, id)), local.mbid(id));
+        }
+    }
+}

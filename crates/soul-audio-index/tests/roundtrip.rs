@@ -801,3 +801,26 @@ fn format_version_tells_a_stale_index_from_an_empty_library() {
     assert_eq!(rdr.format_version(), None);
     assert!(!rdr.is_current());
 }
+
+#[test]
+fn v9_accessors_on_the_v8_reader() {
+    use soul_audio_catalog::{CatalogError, Mbid};
+    let mut input = fixture();
+    input.tracks[0].mbid = "0b1e5b0a-1111-4222-8333-444455556666".into();
+    let bytes = write_index(&input);
+    let rdr = IndexReader::new(SliceSource::new(&bytes));
+    let mut buf = [0u8; 64];
+    let n = rdr.file_name(0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"01 - Aria.flac");
+    assert_eq!(
+        rdr.mbid(0),
+        Mbid::parse("0b1e5b0a-1111-4222-8333-444455556666")
+    );
+    assert_eq!(rdr.mbid(1), None);
+    assert_eq!(rdr.loudness(0), None);
+    assert_eq!(
+        rdr.file_name(0, &mut [0u8; 3]),
+        Err(CatalogError::Truncated)
+    );
+    assert_eq!(rdr.file_name(99, &mut buf), Err(CatalogError::OutOfRange));
+}

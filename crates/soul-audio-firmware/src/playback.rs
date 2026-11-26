@@ -65,7 +65,6 @@ pub fn locate<S: SeekSource>(reader: &IndexReader<S>, id: u32) -> Option<Located
         return None;
     }
     let rec = reader.track(id).ok()?;
-    let folder = reader.folder(rec.folder).ok()?;
 
     let mut out = Located {
         folder: [0; MAX_FOLDER],
@@ -75,8 +74,8 @@ pub fn locate<S: SeekSource>(reader: &IndexReader<S>, id: u32) -> Option<Located
         sample_rate: rec.sample_rate,
         channels: rec.channels,
     };
-    out.folder_len = reader.resolve_str(folder.path, &mut out.folder).ok()?;
-    out.file_len = reader.resolve_str(rec.file_name, &mut out.file).ok()?;
+    out.folder_len = reader.folder_path(rec.folder, &mut out.folder).ok()?;
+    out.file_len = reader.file_name(id, &mut out.file).ok()?;
     Some(out)
 }
 

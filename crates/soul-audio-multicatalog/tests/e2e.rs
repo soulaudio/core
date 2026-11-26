@@ -67,13 +67,15 @@ fn album_title_of(cat: &dyn Catalog, id: u32) -> String {
 
 /// Reconstruct a track's physical path the way the desktop must for an aggregate:
 /// the compound id's **source** selects the physical root, then the member's
-/// `folder.path` + `file_name` (both resolved through the routing `MultiCatalog`).
+/// `folder_path` + `file_name` (both resolved through the routing `MultiCatalog`).
 fn physical_path(cat: &dyn Catalog, roots: &[PathBuf], id: u32) -> PathBuf {
     let (src, _) = unpack(id);
     let t = cat.track(id).expect("track");
-    let folder = cat.folder(t.folder).expect("folder");
-    let rel = resolve(cat, folder.path);
-    let name = resolve(cat, t.file_name);
+    let mut buf = vec![0u8; 4096];
+    let n = cat.folder_path(t.folder, &mut buf).expect("folder_path");
+    let rel = String::from_utf8(buf[..n].to_vec()).expect("utf8");
+    let n = cat.file_name(id, &mut buf).expect("file_name");
+    let name = String::from_utf8(buf[..n].to_vec()).expect("utf8");
     let mut p = roots[src as usize].clone();
     if !rel.is_empty() {
         for seg in rel.split('/') {

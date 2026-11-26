@@ -62,6 +62,166 @@ pub struct LoudnessRec {
     pub dr: f32,
 }
 
+/// Stable per-source identity of a track or album, minted by the importer and
+/// never reused. `(Catalog::source_uid, uid)` is global. `0` = none.
+pub type Uid = u32;
+/// "No uid".
+pub const NO_UID: Uid = 0;
+
+/// 8-byte content identity of a track's audio. Bit 63: 1 = first 8 bytes of the
+/// FLAC STREAMINFO MD5, 0 = XXH3-64 of the audio payload. `0` = unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AudioKey(pub u64);
+
+/// A MusicBrainz id (UUID) in binary form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Mbid(pub [u8; 16]);
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Mbid {
+    /// Parse the canonical 36-char hyphenated form, case-insensitively
+    /// (surrounding whitespace ignored). `None` for anything else.
+    pub fn parse(s: &str) -> Option<Mbid> {
+        let b = s.trim().as_bytes();
+        if b.len() != 36 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < 36 {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                if b[i] != b'-' {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            out[j] = (hex_val(b[i])? << 4) | hex_val(b[i + 1])?;
+            j += 1;
+            i += 2;
+        }
+        Some(Mbid(out))
+    }
+
+    /// Write the lower-case hyphenated text form.
+    pub fn write_text(&self, out: &mut [u8; 36]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut o = 0;
+        for (k, byte) in self.0.iter().enumerate() {
+            if matches!(k, 4 | 6 | 8 | 10) {
+                out[o] = b'-';
+                o += 1;
+            }
+            out[o] = HEX[usize::from(byte >> 4)];
+            out[o + 1] = HEX[usize::from(byte & 0xF)];
+            o += 2;
+        }
+    }
+}
+
+/// One disc of an album (`disc_no` 1-based).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DiscRec {
+    pub album: AlbumId,
+    pub disc_no: u16,
+    /// Disc subtitle ("Mondstadt"); `len == 0` = none.
+    pub subtitle: StrRef,
+}
+
+/// Kind-specific facts of a side file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SideDetail {
+    None,
+    Image {
+        format: Option<ImageFormat>,
+        width: u16,
+        height: u16,
+    },
+    /// `pages == 0` = unknown.
+    Pdf {
+        pages: u32,
+    },
+    Info(InfoKind),
+    /// The paired track (same folder + stem) if any; [`LYRICS_SYNCED`] /
+    /// [`LYRICS_WORD_SYNC`] bits.
+    Lyrics {
+        track: Option<TrackId>,
+        flags: u8,
+    },
+}
+
+/// A non-audio file attributed to an album.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SideFileRec {
+    pub album: AlbumId,
+    /// Path relative to the album root, `/`-separated.
+    pub name: StrRef,
+    pub kind: SideKind,
+    pub role: SideRole,
+    /// 0 = whole album.
+    pub disc: u8,
+    pub size: u64,
+    /// Modification time, seconds since the Unix epoch.
+    pub mtime_s: u32,
+    /// XXH3-64 of the bytes, `0` = not computed yet.
+    pub content_key: u64,
+    pub detail: SideDetail,
+}
+
+/// Why a track became a ghost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum GhostReason {
+    Missing = 1,
+    Unreadable = 2,
+}
+
+impl GhostReason {
+    /// The reason for an on-disk code; `None` for an unknown one.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(GhostReason::Missing),
+            2 => Some(GhostReason::Unreadable),
+            _ => None,
+        }
+    }
+}
+
+/// A track that vanished and was not matched to a new path. Kept (never
+/// auto-purged) so user data keyed on its uid survives until it reappears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GhostRec {
+    pub uid: Uid,
+    pub audio_key: AudioKey,
+    /// Its last folder, or [`NO_FOLDER`] when that folder is gone too (then
+    /// `name` is the full root-relative path).
+    pub folder: FolderId,
+    pub name: StrRef,
+    pub last_seen_s: u32,
+    pub reason: GhostReason,
+    pub title: StrRef,
+    pub artist: StrRef,
+    pub album: StrRef,
+}
+
+/// One applied move (normalized root-relative locators), newest last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct JournalRec {
+    pub old: StrRef,
+    pub new: StrRef,
+}
+
 /// Tier-1 track record (the browse set). `Copy`; string fields are heap refs
 /// resolved via [`Catalog::resolve_str`]. Not `Eq` since [`Self::loudness`] holds `f32`.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -284,6 +444,78 @@ pub trait Catalog {
         None
     }
 
+    /// Resolve track `id`'s file name (leaf, with extension) into `buf`; returns
+    /// bytes written. The physical file is `root / folder_path(track.folder) /
+    /// file_name`. Same buffer contract as [`resolve_str`](Self::resolve_str).
+    fn file_name(&self, id: TrackId, buf: &mut [u8]) -> Result<usize, CatalogError>;
+
+    /// Random per-library-root id; `(source_uid, track_uid)` is a global
+    /// identity. `0` = ephemeral (no stable source identity).
+    fn source_uid(&self) -> u64 {
+        0
+    }
+    /// The track's stable uid (survives moves/retags; TrackIds do not survive a
+    /// re-bake). `None` when the source mints no uids.
+    fn track_uid(&self, _id: TrackId) -> Option<Uid> {
+        None
+    }
+    /// The track's audio content key; `None` when unknown.
+    fn audio_key(&self, _id: TrackId) -> Option<AudioKey> {
+        None
+    }
+    /// The current TrackId of a uid.
+    fn id_for_uid(&self, _uid: Uid) -> Option<TrackId> {
+        None
+    }
+    /// MusicBrainz recording id.
+    fn mbid(&self, _id: TrackId) -> Option<Mbid> {
+        None
+    }
+    /// The album's stable uid.
+    fn album_uid(&self, _album: AlbumId) -> Option<Uid> {
+        None
+    }
+    /// MusicBrainz release id.
+    fn album_mbid(&self, _album: AlbumId) -> Option<Mbid> {
+        None
+    }
+    /// Baked R128 loudness, `None` when not analyzed.
+    fn loudness(&self, _id: TrackId) -> Option<LoudnessRec> {
+        None
+    }
+    /// Disc `n` (1-based) of `album`; [`CatalogError::OutOfRange`] when absent.
+    fn disc(&self, _album: AlbumId, _n: u16) -> Result<DiscRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// Number of side files attributed to `album`.
+    fn side_file_count(&self, _album: AlbumId) -> u32 {
+        0
+    }
+    /// The `i`-th side file of `album` (`i < side_file_count(album)`).
+    fn side_file(&self, _album: AlbumId, _i: u32) -> Result<SideFileRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// The lyrics side file paired with track `id`, if any.
+    fn lyrics_for(&self, _id: TrackId) -> Option<SideFileRec> {
+        None
+    }
+    /// Number of ghosts. Ghosts are excluded from every count and order.
+    fn ghost_count(&self) -> u32 {
+        0
+    }
+    /// The `i`-th ghost (`i < ghost_count()`).
+    fn ghost(&self, _i: u32) -> Result<GhostRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// Number of applied-move journal entries.
+    fn journal_len(&self) -> u32 {
+        0
+    }
+    /// The `i`-th journal entry, oldest first (`i < journal_len()`).
+    fn journal_entry(&self, _i: u32) -> Result<JournalRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+
     // --- playlists live in the index (decision §8) ---
     fn playlist_count(&self) -> u32;
     fn playlist_name(&self, p: PlaylistId, buf: &mut [u8]) -> Result<usize, CatalogError>;
@@ -375,5 +607,33 @@ mod packed_date_serde_tests {
 
         let back: PackedDate = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, d);
+    }
+}
+
+#[cfg(test)]
+mod v9_model_tests {
+    use super::*;
+
+    #[test]
+    fn mbid_parses_case_insensitively_and_prints_lowercase() {
+        let m = Mbid::parse(" 0B1E5B0A-1111-4222-8333-444455556666 ").unwrap();
+        let mut out = [0u8; 36];
+        m.write_text(&mut out);
+        assert_eq!(&out, b"0b1e5b0a-1111-4222-8333-444455556666");
+        assert_eq!(m.0[0], 0x0b);
+        assert_eq!(Mbid::parse("not-a-uuid"), None);
+        assert_eq!(
+            Mbid::parse("0b1e5b0a111142228333444455556666abcd"),
+            None,
+            "hyphens are required"
+        );
+        assert_eq!(Mbid::parse("zz1e5b0a-1111-4222-8333-444455556666"), None);
+    }
+
+    #[test]
+    fn ghost_reason_codes_are_stable() {
+        assert_eq!(GhostReason::from_u8(1), Some(GhostReason::Missing));
+        assert_eq!(GhostReason::from_u8(2), Some(GhostReason::Unreadable));
+        assert_eq!(GhostReason::from_u8(0), None);
     }
 }
