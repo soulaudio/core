@@ -291,3 +291,44 @@ pub fn write_index_with_art(
     plan.write_to(&mut out).map_err(BakeError::Io)?;
     Ok(out)
 }
+
+/// Result of a [`write_index_to`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BakeStats {
+    /// Bytes written (the index file's length).
+    pub bytes: u64,
+    pub tracks: u32,
+}
+
+/// Bake straight to `path`, atomically: write `<path>.tmp` through a 1 MiB
+/// buffered writer, `fsync`, then rename over `path` — the bytes are exactly
+/// [`write_index_with_art`]'s, without holding the whole file in memory. On any
+/// error the temp file is removed and `path` keeps its previous content.
+pub fn write_index_to(
+    input: &CatalogInput,
+    album_art_id: &[u32],
+    path: &std::path::Path,
+) -> Result<BakeStats, BakeError> {
+    use std::io::Write as _;
+    let plan = emit::Plan::new(input, album_art_id)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let result = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        plan.write_to(&mut w)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        drop(w);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(BakeError::Io(e));
+    }
+    Ok(BakeStats {
+        bytes: plan.file_len(),
+        tracks: input.tracks.len() as u32,
+    })
+}

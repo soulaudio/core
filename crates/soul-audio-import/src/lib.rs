@@ -1062,10 +1062,10 @@ pub fn export(root: &Path, out_dir: &Path) -> std::io::Result<()> {
         soul_audio_index::build::ART_W,
         soul_audio_index::build::ART_H,
     );
-    let bytes = soul_audio_index::build::write_index_with_art(&input, &album_art_id)?;
     let dir = out_dir.join(INDEX_DIR);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(INDEX_FILE), &bytes)?;
+    // Streamed + atomic: a failed bake leaves the previous index in place.
+    soul_audio_index::build::write_index_to(&input, &album_art_id, &dir.join(INDEX_FILE))?;
     std::fs::write(dir.join(ART_FILE), &art_blob)
 }
 

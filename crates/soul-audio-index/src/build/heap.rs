@@ -16,6 +16,13 @@ pub(crate) struct Heap {
 }
 
 impl Heap {
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            memo: HashMap::new(),
+        }
+    }
+
     pub(crate) fn add(&mut self, s: &str) -> Result<(u32, u8), BakeError> {
         if s.is_empty() {
             return Ok((0, 0));

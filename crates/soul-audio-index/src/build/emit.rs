@@ -209,14 +209,76 @@ fn u32_of(v: u64) -> Result<u32, BakeError> {
     u32::try_from(v).map_err(|_| BakeError::FileTooLarge { len: v })
 }
 
+/// An upper bound of the heap's length: every string the plan adds (with its
+/// escape prefix), shared ones counted once per use.
+fn heap_bound(input: &CatalogInput, aat: &[u32], codes: &[(NameTemplate, u8)]) -> usize {
+    let sz = |s: &str| s.len() + 2;
+    let tracks: usize = input
+        .tracks
+        .iter()
+        .map(|t| sz(&t.title) + sz(&t.disc_subtitle))
+        .sum();
+    let literals: usize = aat
+        .iter()
+        .zip(codes)
+        .filter(|(_, c)| c.0 == NameTemplate::Literal)
+        .map(|(&i, _)| sz(&input.tracks[i as usize].file_name))
+        .sum();
+    let albums: usize = input.albums.iter().map(|a| sz(&a.title)).sum();
+    let artists: usize = (0..input.artists.len())
+        .map(|i| sz(&input.artists[i]) + sz(sort_of(input, i)))
+        .sum();
+    let genres: usize = input.genres.iter().map(|g| sz(g)).sum();
+    let folders: usize = input.folders.iter().map(|f| sz(&f.path)).sum();
+    let playlists: usize = input.playlists.iter().map(|p| sz(&p.name)).sum();
+    let sides: usize = input.side_files.iter().map(|f| sz(&f.name)).sum();
+    let ghosts: usize = input
+        .ghosts
+        .iter()
+        .map(|g| sz(&g.name) + sz(&g.title) + sz(&g.artist) + sz(&g.album))
+        .sum();
+    let journal: usize = input.journal.iter().map(|(a, b)| sz(a) + sz(b)).sum();
+    tracks + literals + albums + artists + genres + folders + playlists + sides + ghosts + journal
+}
+
+/// Each track's `(template, extension code)` in TrackId order. Matching is
+/// pure, so it runs on worker threads (one scratch buffer each); the caller
+/// adds the literal names to the heap in order.
+fn name_codes(input: &CatalogInput, aat: &[u32]) -> Vec<(NameTemplate, u8)> {
+    let mut codes = vec![(NameTemplate::Literal, 0u8); aat.len()];
+    let chunk = aat.len().div_ceil(order::workers()).max(1);
+    std::thread::scope(|s| {
+        for (part, ids) in codes.chunks_mut(chunk).zip(aat.chunks(chunk)) {
+            s.spawn(move || {
+                let mut scratch = Vec::new();
+                for (slot, &i) in part.iter_mut().zip(ids) {
+                    let t = &input.tracks[i as usize];
+                    let dc = input.albums[t.album as usize].disc_count.max(1);
+                    *slot = names::choose_template_with(
+                        &t.file_name,
+                        t.disc_no,
+                        dc,
+                        t.track_no,
+                        &t.title,
+                        &mut scratch,
+                    );
+                }
+            });
+        }
+    });
+    codes
+}
+
 pub(crate) struct Plan<'a> {
     input: &'a CatalogInput,
     art: &'a [u32],
     w: usize,
     o: Orders,
-    heap: Heap,
+    /// The string heap's bytes (its dedupe memo is dropped once planned).
+    heap: Vec<u8>,
     titles: Vec<Ref>,
-    name_tpl: Vec<(u8, u8)>,
+    /// `(template, extension code)` per TrackId.
+    name_tpl: Vec<(NameTemplate, u8)>,
     literals: Vec<(u32, Ref)>,
     rates: Vec<(u32, u32)>,
     album_titles: Vec<Ref>,
@@ -264,7 +326,10 @@ impl<'a> Plan<'a> {
             },
         )?;
         let o = order::compute(input);
-        let mut heap = Heap::default();
+        let codes = name_codes(input, &o.aat);
+        // One heap allocation, sized to an upper bound (shared strings counted
+        // without dedupe): no doubling slack and no realloc copy at 1M tracks.
+        let mut heap = Heap::with_capacity(heap_bound(input, &o.aat, &codes));
         // Titles first, in record order: a screen of rows reads one heap span.
         let mut titles = Vec::with_capacity(n);
         for &i in &o.aat {
@@ -292,17 +357,16 @@ impl<'a> Plan<'a> {
         for f in 0..input.folders.len() {
             leaves.push(heap.add_shared(leaf(input, f)?)?);
         }
-        let (mut name_tpl, mut literals, mut rates) =
-            (Vec::with_capacity(n), Vec::new(), Vec::new());
-        for (tid, &i) in o.aat.iter().enumerate() {
+        let n_literal = codes
+            .iter()
+            .filter(|c| c.0 == NameTemplate::Literal)
+            .count();
+        let (mut literals, mut rates) = (Vec::with_capacity(n_literal), Vec::new());
+        for (tid, (&i, &(tpl, _))) in o.aat.iter().zip(&codes).enumerate() {
             let t = &input.tracks[i as usize];
-            let dc = input.albums[t.album as usize].disc_count.max(1);
-            let (tpl, codec) =
-                names::choose_template(&t.file_name, t.disc_no, dc, t.track_no, &t.title);
             if tpl == NameTemplate::Literal {
                 literals.push((tid as u32, heap.add(&t.file_name)?));
             }
-            name_tpl.push((tpl as u8, codec));
             if rate_code(t.sample_rate) == RATE_EXOTIC {
                 rates.push((tid as u32, t.sample_rate));
             }
@@ -474,9 +538,9 @@ impl<'a> Plan<'a> {
             art,
             w,
             o,
-            heap,
+            heap: heap.bytes,
             titles,
-            name_tpl,
+            name_tpl: codes,
             literals,
             rates,
             album_titles,
@@ -525,7 +589,7 @@ impl<'a> Plan<'a> {
             playlist_count: self.input.playlists.len() as u32,
             source_uid: self.input.source_uid,
             heap_off: self.heap_off,
-            heap_len: self.heap.bytes.len() as u32,
+            heap_len: self.heap.len() as u32,
             dir_off: HEADER_SIZE as u32,
             dir_count: self.dir.len() as u32,
             disc_count: self.discs.len() as u32,
@@ -630,7 +694,7 @@ impl<'a> Plan<'a> {
                 _ => unreachable!("only planned sections are in the directory"),
             }
         }
-        out.write_all(&self.heap.bytes)
+        out.write_all(&self.heap)
     }
 
     fn ids<W: Write>(&self, out: &mut W, ids: &[u32]) -> io::Result<()> {
@@ -652,7 +716,7 @@ impl<'a> Plan<'a> {
             let (off, l) = self.titles[tid];
             put_str5(&mut row[..5], off, l);
             let (tpl, codec) = self.name_tpl[tid];
-            row[c.name_tpl] = tpl;
+            row[c.name_tpl] = tpl as u8;
             put_id(&mut row[c.album..], w, t.album);
             put_id(&mut row[c.artist..], w, t.artist);
             put_id(&mut row[c.folder..], w, t.folder);

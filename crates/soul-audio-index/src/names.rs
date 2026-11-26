@@ -228,6 +228,7 @@ mod owned {
     };
     use alloc::string::String;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     fn run(s: &str, f: fn(&mut [u8], usize) -> Option<usize>) -> String {
         let mut v = vec![0u8; s.len() + 2];
@@ -264,6 +265,32 @@ mod owned {
         String::from_utf8(buf).ok()
     }
 
+    /// Whether template `t` renders `file_name` exactly, rendering into
+    /// `scratch` (cleared, grown only when needed) — the baker's hot path.
+    pub fn template_matches(
+        t: NameTemplate,
+        disc: u16,
+        disc_count: u16,
+        track_no: u16,
+        title: &str,
+        file_name: &str,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        let Some((_, ext)) = file_name.rsplit_once('.') else {
+            return false;
+        };
+        scratch.clear();
+        scratch.resize(24 + title.len() + ext.len(), 0);
+        let Some(p) = write_prefix(t, disc, disc_count, track_no, scratch) else {
+            return false;
+        };
+        scratch[p..p + title.len()].copy_from_slice(title.as_bytes());
+        match finish(scratch, p + title.len(), ext) {
+            Some(n) => &scratch[..n] == file_name.as_bytes(),
+            None => false,
+        }
+    }
+
     /// The first template that renders `file_name` byte-exactly, with the
     /// extension code; `(Literal, code)` when none does.
     pub fn choose_template(
@@ -273,6 +300,26 @@ mod owned {
         track_no: u16,
         title: &str,
     ) -> (NameTemplate, u8) {
+        choose_template_with(
+            file_name,
+            disc,
+            disc_count,
+            track_no,
+            title,
+            &mut Vec::new(),
+        )
+    }
+
+    /// [`choose_template`] rendering into a caller-owned `scratch`, so a bake
+    /// reuses one buffer for every track.
+    pub fn choose_template_with(
+        file_name: &str,
+        disc: u16,
+        disc_count: u16,
+        track_no: u16,
+        title: &str,
+        scratch: &mut Vec<u8>,
+    ) -> (NameTemplate, u8) {
         let Some((_, ext)) = file_name.rsplit_once('.') else {
             return (NameTemplate::Literal, 0);
         };
@@ -281,7 +328,7 @@ mod owned {
             return (NameTemplate::Literal, 0);
         }
         for t in NameTemplate::ALL {
-            if render(t, disc, disc_count, track_no, title, ext).as_deref() == Some(file_name) {
+            if template_matches(t, disc, disc_count, track_no, title, file_name, scratch) {
                 return (t, code);
             }
         }
@@ -289,7 +336,10 @@ mod owned {
     }
 }
 #[cfg(feature = "alloc")]
-pub use owned::{choose_template, render, sanitize_file_name, sanitize_segment};
+pub use owned::{
+    choose_template, choose_template_with, render, sanitize_file_name, sanitize_segment,
+    template_matches,
+};
 
 #[cfg(test)]
 mod tests {
@@ -459,5 +509,63 @@ mod tests {
         assert_eq!(choose_template("noext", 1, 1, 1, "noext"), (Literal, 0));
         assert_eq!(sanitize_segment("a:b"), "a_b");
         assert_eq!(sanitize_file_name("con.txt"), "con_.txt");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn template_matches_reuses_its_scratch() {
+        let mut scratch = std::vec::Vec::new();
+        assert!(template_matches(
+            NameTemplate::NnDashTitle,
+            1,
+            1,
+            1,
+            "Aria",
+            "01 - Aria.flac",
+            &mut scratch
+        ));
+        assert!(!template_matches(
+            NameTemplate::NnDotTitle,
+            1,
+            1,
+            1,
+            "Aria",
+            "01 - Aria.flac",
+            &mut scratch
+        ));
+        let cap = scratch.capacity();
+        assert!(template_matches(
+            NameTemplate::NnDashTitle,
+            1,
+            1,
+            2,
+            "B",
+            "02 - B.flac",
+            &mut scratch
+        ));
+        assert_eq!(scratch.capacity(), cap, "no regrowth for a shorter name");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn choose_template_with_agrees_with_choose_template() {
+        let mut scratch = std::vec::Vec::new();
+        for (f, d, dc, n, t) in [
+            ("01 - Aria.flac", 1, 1, 1, "Aria"),
+            ("1-01 - Intro.flac", 1, 2, 1, "Intro"),
+            ("01. Aria.flac", 1, 1, 1, "Aria"),
+            ("01 Aria.mp3", 1, 1, 1, "Aria"),
+            ("02-07 X.wv", 2, 12, 7, "X"),
+            ("01 - Re_ Zero.flac", 1, 1, 1, "Re: Zero"),
+            ("01 - Aria.FLAC", 1, 1, 1, "Aria"),
+            ("noext", 1, 1, 1, "noext"),
+            ("01 - 夜に駆ける.flac", 1, 1, 1, "夜に駆ける"),
+        ] {
+            assert_eq!(
+                choose_template_with(f, d, dc, n, t, &mut scratch),
+                choose_template(f, d, dc, n, t),
+                "{f}"
+            );
+        }
     }
 }
