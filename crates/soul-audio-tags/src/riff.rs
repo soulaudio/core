@@ -99,7 +99,7 @@ pub fn read_wav<S: SeekSource>(
         sample_rate,
         channels,
         total_frames,
-        bits_per_sample: bits.and_then(|b| u8::try_from(b).ok()),
+        bits_per_sample: bits.and_then(|b| u8::try_from(b).ok()).filter(|&b| b != 0),
         flac_md5: None,
     })
 }
@@ -286,6 +286,20 @@ mod tests {
                 .iter()
                 .any(|(f, _, v)| *f == Some(Field::Title) && v == "Song X")
         );
+    }
+
+    #[test]
+    fn wav_zero_bit_depth_is_unknown() {
+        let mut body = b"WAVE".to_vec();
+        body.extend_from_slice(&fmt_chunk(2, 44_100, 0));
+        body.extend_from_slice(&chunk(b"data", &[0u8; 8]));
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(&body);
+        let mut c = Collect::default();
+        let facts = super::read_wav(&mut SliceSource::new(&v), &mut [0u8; 64], &mut c).unwrap();
+        assert_eq!(facts.sample_rate, Some(44_100));
+        assert_eq!(facts.bits_per_sample, None);
     }
 
     #[test]

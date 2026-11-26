@@ -53,7 +53,9 @@ pub fn read_aiff<S: SeekSource>(
                 facts.total_frames = Some(u64::from(u32::from_be_bytes([
                     comm[2], comm[3], comm[4], comm[5],
                 ])));
-                facts.bits_per_sample = u8::try_from(u16::from_be_bytes([comm[6], comm[7]])).ok();
+                facts.bits_per_sample = u8::try_from(u16::from_be_bytes([comm[6], comm[7]]))
+                    .ok()
+                    .filter(|&b| b != 0);
                 let ext: [u8; 10] = comm[8..18].try_into().unwrap();
                 if let Some(rate) = extended_to_u32(&ext) {
                     facts.sample_rate = Some(rate);
@@ -180,6 +182,17 @@ mod tests {
         c.extend_from_slice(&16u16.to_be_bytes()); // sample size
         c.extend_from_slice(&extended(rate));
         c
+    }
+
+    #[test]
+    fn aiff_zero_sample_size_is_unknown() {
+        let mut c0 = comm(2, 10, 44_100);
+        c0[6..8].copy_from_slice(&0u16.to_be_bytes());
+        let bytes = aiff(&[(b"COMM", c0), (b"SSND", alloc::vec![0u8; 8])]);
+        let mut c = Collect::default();
+        let facts = read_aiff(&mut SliceSource::new(&bytes), &mut [0u8; 64], &mut c).unwrap();
+        assert_eq!(facts.sample_rate, Some(44_100));
+        assert_eq!(facts.bits_per_sample, None);
     }
 
     #[test]

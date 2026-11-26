@@ -612,7 +612,9 @@ mod tests {
             3,
             "backward walk over `>>>>`"
         );
-        let trailing = b"2 0 obj<</Type/Pages/Count 3/Resources<</Font<</F1 5 0 R>>>>>>endobj";
+        // `/Type` after the nested `>>>>`: a forward scan that closes the outer
+        // dictionary early never sees it.
+        let trailing = b"2 0 obj<</Count 3/Resources<</Font<</F1 5 0 R>>>>/Type/Pages>>endobj";
         assert_eq!(
             pdf_page_count(
                 &mut SliceSource::new(trailing),
@@ -620,7 +622,7 @@ mod tests {
                 &mut scratch
             ),
             3,
-            "forward scan over `>>>>>>`"
+            "forward scan over `>>>>` to a later `/Type`"
         );
         let cut = b"<< /Type /Pages /Count 12";
         assert_eq!(
