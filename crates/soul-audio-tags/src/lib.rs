@@ -137,6 +137,10 @@ pub struct StreamFacts {
     pub total_frames: Option<u64>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    /// Bits per sample (PCM depth; `1` for DSD), `None` when the container does not say.
+    pub bits_per_sample: Option<u8>,
+    /// FLAC STREAMINFO MD5 of the decoded audio, `None` when absent or all zero.
+    pub flac_md5: Option<[u8; 16]>,
 }
 
 /// Streaming visitor. `value`/`raw_key` borrow internal scratch — copy what you keep.

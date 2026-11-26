@@ -43,6 +43,11 @@ pub struct Tags {
     pub genre: Option<String>,
     pub composer: Option<String>,
     pub pictures: Vec<Picture>,
+    /// An embedded lyrics tag is present (Vorbis `LYRICS` / `UNSYNCEDLYRICS`;
+    /// ID3 `USLT` and MP4 `©lyr` are not read yet).
+    pub has_lyrics: bool,
+    /// The embedded lyrics carry `[mm:ss` line timestamps.
+    pub lyrics_synced: bool,
     /// ReplayGain/R128 track gain, in dB. `None` if untagged.
     pub track_gain_db: Option<f32>,
     /// ReplayGain/R128 album gain, in dB. `None` if untagged.
@@ -81,7 +86,16 @@ impl TagSink for OwnedTags {
     /// matching `lofty`'s `Tag::get` (`items().find(...)`, first match wins)
     /// and general tagging convention (the first value is the canonical
     /// single one; later repeats are considered supplementary).
-    fn text(&mut self, field: Option<Field>, _raw_key: &str, value: &str) {
+    fn text(&mut self, field: Option<Field>, raw_key: &str, value: &str) {
+        if field.is_none()
+            && (raw_key.eq_ignore_ascii_case("LYRICS")
+                || raw_key.eq_ignore_ascii_case("UNSYNCEDLYRICS"))
+        {
+            self.tags.has_lyrics = true;
+            self.tags.lyrics_synced |= crate::side::lyrics_flags(value.as_bytes())
+                & soul_audio_catalog::LYRICS_SYNCED
+                != 0;
+        }
         let Some(field) = field else { return };
         match field {
             Field::Title => {
@@ -507,5 +521,19 @@ mod tests {
             tags.musicbrainz_album_id.as_deref(),
             Some("0b1e5b0a-1111-4222-8333-444455556666")
         );
+    }
+
+    #[test]
+    fn vorbis_lyrics_keys_set_the_lyrics_flags() {
+        let (t, _) = read_owned(&mut SliceSource::new(&flac_fixture(&["TITLE=x"]))).unwrap();
+        assert!(!t.has_lyrics && !t.lyrics_synced);
+        let (t, _) =
+            read_owned(&mut SliceSource::new(&flac_fixture(&["LYRICS=just words"]))).unwrap();
+        assert!(t.has_lyrics && !t.lyrics_synced);
+        let (t, _) = read_owned(&mut SliceSource::new(&flac_fixture(&[
+            "UNSYNCEDLYRICS=[00:01.00]hi",
+        ])))
+        .unwrap();
+        assert!(t.has_lyrics && t.lyrics_synced);
     }
 }

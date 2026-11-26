@@ -149,6 +149,7 @@ pub fn read_adts<S: SeekSource>(
         sample_rate: Some(rate),
         channels: Some(channels),
         total_frames: Some(frames * 1024),
+        ..StreamFacts::default()
     })
 }
 

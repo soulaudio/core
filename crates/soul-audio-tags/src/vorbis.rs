@@ -136,13 +136,13 @@ pub fn read_comment_vector<S: embedded_io::Read>(
 }
 
 /// Read the 34-byte STREAMINFO body's sample rate / channels / total sample
-/// count into `facts`. Cursor must be at the start of the STREAMINFO body;
+/// count / bit depth / MD5 into `facts`. Cursor must be at the start of the STREAMINFO body;
 /// the caller re-syncs to the declared block length afterward regardless of
 /// how much this reads.
 fn read_streaminfo<S: SeekSource>(src: &mut S, facts: &mut StreamFacts) -> Result<(), TagError> {
     // min/max block size (2+2) + min/max frame size (3+3) = 10 bytes, skipped.
     src.seek(SeekFrom::Current(10)).map_err(|_| TagError::Io)?;
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 24];
     read_exact(src, &mut buf)?;
 
     let sample_rate =
@@ -154,6 +154,9 @@ fn read_streaminfo<S: SeekSource>(src: &mut S, facts: &mut StreamFacts) -> Resul
     facts.sample_rate = Some(sample_rate);
     facts.channels = Some(u16::from(channels));
     facts.total_frames = Some(total_samples);
+    facts.bits_per_sample = Some((((buf[2] & 1) << 4) | (buf[3] >> 4)) + 1);
+    let md5: [u8; 16] = buf[8..24].try_into().expect("16 bytes");
+    facts.flac_md5 = (md5 != [0u8; 16]).then_some(md5);
     Ok(())
 }
 
@@ -678,5 +681,34 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    struct Quiet;
+    impl crate::TagSink for Quiet {
+        fn text(&mut self, _: Option<crate::Field>, _: &str, _: &str) {}
+        fn picture(&mut self, _: &crate::Picture) {}
+    }
+
+    #[test]
+    fn streaminfo_reports_bit_depth_and_a_nonzero_md5_only() {
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x80, 0, 0, 34]); // STREAMINFO, last block
+        let mut si = [0u8; 34];
+        let (sr, ch, bps, total): (u32, u32, u32, u64) = (96_000, 2, 24, 1000);
+        si[10] = (sr >> 12) as u8;
+        si[11] = (sr >> 4) as u8;
+        si[12] =
+            (((sr & 0xF) as u8) << 4) | ((((ch - 1) & 7) as u8) << 1) | (((bps - 1) >> 4) as u8);
+        si[13] = ((((bps - 1) & 0xF) as u8) << 4) | (((total >> 32) & 0xF) as u8);
+        si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
+        si[18..34].copy_from_slice(&[7u8; 16]);
+        v.extend_from_slice(&si);
+        let facts = crate::read(&mut SliceSource::new(&v), &mut [0u8; 64], &mut Quiet).unwrap();
+        assert_eq!(facts.bits_per_sample, Some(24));
+        assert_eq!(facts.sample_rate, Some(96_000));
+        assert_eq!(facts.flac_md5, Some([7u8; 16]));
+        v[8 + 18..8 + 34].copy_from_slice(&[0u8; 16]);
+        let facts = crate::read(&mut SliceSource::new(&v), &mut [0u8; 64], &mut Quiet).unwrap();
+        assert_eq!(facts.flac_md5, None, "an all-zero MD5 means 'not computed'");
     }
 }

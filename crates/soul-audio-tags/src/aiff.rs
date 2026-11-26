@@ -53,6 +53,7 @@ pub fn read_aiff<S: SeekSource>(
                 facts.total_frames = Some(u64::from(u32::from_be_bytes([
                     comm[2], comm[3], comm[4], comm[5],
                 ])));
+                facts.bits_per_sample = u8::try_from(u16::from_be_bytes([comm[6], comm[7]])).ok();
                 let ext: [u8; 10] = comm[8..18].try_into().unwrap();
                 if let Some(rate) = extended_to_u32(&ext) {
                     facts.sample_rate = Some(rate);
@@ -203,6 +204,7 @@ mod tests {
         let facts = read_aiff(&mut src, &mut scratch, &mut c).unwrap();
 
         assert_eq!(facts.channels, Some(2));
+        assert_eq!(facts.bits_per_sample, Some(16));
         assert_eq!(facts.sample_rate, Some(44_100));
         assert_eq!(facts.total_frames, Some(132_300));
         assert!(

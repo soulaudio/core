@@ -49,6 +49,7 @@ pub fn read_caf<S: SeekSource>(
                 facts.sample_rate = Some(rate as u32);
             }
             facts.channels = Some(be_u32(&d[24..28]) as u16);
+            facts.bits_per_sample = u8::try_from(be_u32(&d[28..32])).ok().filter(|&b| b != 0);
         } else if &ctype == b"pakt" && size >= 16 {
             // mNumberPackets(i64)@0, mNumberValidFrames(i64)@8 — the real length.
             let mut d = [0u8; 16];
@@ -237,6 +238,7 @@ mod tests {
 
         assert_eq!(facts.sample_rate, Some(44_100));
         assert_eq!(facts.channels, Some(2));
+        assert_eq!(facts.bits_per_sample, Some(16));
         assert_eq!(facts.total_frames, Some(132_300));
         assert!(
             c.fields

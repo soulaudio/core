@@ -47,6 +47,7 @@ pub fn read_dff<S: SeekSource>(
                 let (sr, ch) = read_prop(src, size)?;
                 facts.sample_rate = Some(sr);
                 facts.channels = Some(ch);
+                facts.bits_per_sample = Some(1);
                 channels = u64::from(ch);
             }
             b"DSD " => {
@@ -276,6 +277,7 @@ mod tests {
         let facts = super::read_dff(&mut src, &mut scratch, &mut c).unwrap();
         assert_eq!(facts.sample_rate, Some(2_822_400));
         assert_eq!(facts.channels, Some(2));
+        assert_eq!(facts.bits_per_sample, Some(1));
         assert_eq!(facts.total_frames, Some(2_822_400));
     }
 

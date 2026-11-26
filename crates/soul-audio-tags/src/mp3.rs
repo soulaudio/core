@@ -282,6 +282,7 @@ fn try_read_facts<S: SeekSource>(src: &mut S) -> Option<StreamFacts> {
         total_frames: Some(total_frames),
         sample_rate: Some(header.sample_rate),
         channels: Some(header.channels),
+        ..StreamFacts::default()
     })
 }
 
