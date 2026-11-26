@@ -55,6 +55,7 @@ on `:`/`?`/`*`/fullwidth/CJK/trailing-dot names. Expected: ~42 B/track saved.
 | side files | 33 B rows sorted by album, + name StrRef | §4 |
 | ghosts | ~30 B + name StrRef | §3.4 |
 | journal | old/new locator pairs (bounded, last 1,024) | §3.3, informational after apply |
+| segments | ~16 B per virtual track, sparse by track id: start_sample u40, end_sample u40 (0 = end of file), cue side-file id (w), flags u8 (pregap-in-previous, htoa, data-track-skipped) | cue images (§4.1); present only when the library has image+cue albums |
 | delta (reserved) | — | tag reserved; no reader/writer in v9 |
 
 Projected size (synthetic distribution, E): 10k 1.16 MiB · 100k 11.6 MiB · **1M 116 MiB** (all sections) · device core 88 MiB.
@@ -118,6 +119,34 @@ artist/album snapshot StrRefs. Ghosts are excluded from every order/axis and fro
 - **Cover choice** (existing `cover.rs`) becomes a query over side-file rows (role front, then name priority list), so the
   importer no longer rescans folders for covers.
 
+### 4.1 Cue images (single-file albums, core issue #57): index support in v9, feature in Phase 0c
+Survey: of ~2,500 Soulseek folders with a `.cue`, ~2,225 are per-track rips (cue = informational side file), 90 are
+single-file images (69 flac, 18 wav, 2 ape, 1 tta), 174 have 2–3 audio files (often one image per disc).
+v9 makes the **format and identity** cue-ready so Phase 0c (parser, encodings, embedded CUESHEET, engine gapless segment
+playback, organizer image handling) needs no new format version:
+- **Virtual tracks** are ordinary track rows (title/artist/track_no/disc from the cue, duration = segment length) whose
+  file is the shared image; a `segments` row gives the sample range. A track without a segments row plays the whole file.
+  CD frames are 1/75 s → exact integer sample offsets at 44.1/48/88.2/96/176.4/192 kHz.
+- **Locators** become (folder, name, segment): `resolve_locator` accepts an optional segment number (the cue TRACK
+  number); the locator order sorts by (normalized path, segment). All virtual tracks share one literal name StrRef
+  (stored once). The image file itself is never also listed as a whole-file track.
+- **Identity**: a virtual track's audio key = xxh3(image audio key ‖ start_sample); its uid is minted like any track.
+  Reconciliation matches a moved image by the image key, then carries each segment's uid by (image key, start_sample),
+  so moving/renaming image+cue keeps every virtual track's identity. Editing the cue so that a start_sample changes makes
+  that segment a new identity unless matched by (image key, cue TRACK number) as a fallback.
+- **Side files**: the `.cue` row gets subtype `cue-image` (drives tracks; the row's union holds the first virtual track
+  id and the count) vs `cue-info` (rip record). Embedded CUESHEET (FLAC block / tag) produces the same segments with no
+  cue side file (cue side-file id = none).
+- **Scan cache / journal**: cache entries are per file; an image entry stores its parsed segment table (start/end/title
+  per segment) and the segment uids, so an unchanged image+cue (both stamps unchanged) is not re-parsed. The journal
+  records file moves only; segments follow their file.
+- **v9 deliverables (0a)**: segments section writer/reader, segment-aware locators and `resolve_locator`, segment identity
+  in reconciliation, cue side-file subtypes, cache fields, and `Catalog::segment(track) -> Option<Segment>`; tested with a
+  hand-built segment table (no cue parser yet). **0c deliverables**: cue parsing (TRACK/INDEX 00/01/PERFORMER/TITLE/
+  REM GENRE/DATE/ISRC/multiple FILE), text-encoding detection (Shift-JIS/GBK/CP1252), embedded CUESHEET, gapless segment
+  playback without decoder reopen, pregap policy (INDEX 00 gap belongs to the previous track; optional HTOA), organizer
+  treats image+cue as one unit (album-template name, FILE rewritten by the existing rewriter).
+
 ## 5. Build performance
 - Sort keys as `(u64 collation prefix, id)` with a tie-break compare, instead of `Vec<Vec<u8>>` per track; parallel sort of
   the 4 axes; streamed writer (sections written as produced, temp file + atomic rename).
@@ -128,7 +157,7 @@ artist/album snapshot StrRefs. Ghosts are excluded from every order/axis and fro
   screen ≤ 8 blocks, random track 1 block; index size per track ≤ 125 B at 1M synthetic.
 
 ## 6. API changes (consumers: ng in Phase 0b, firmware)
-- `Catalog`: `track_uid(id)`, `audio_key(id)`, `id_for_uid(uid)` (binary search over a uid→id permutation section),
+- `Catalog`: `track_uid(id)`, `audio_key(id)`, `segment(id)`, `id_for_uid(uid)` (binary search over a uid→id permutation section),
   `mbid(id)`, `disc(album, n)`, `side_files(album)`, `lyrics_for(track)`, `ghosts()`; `track_count()` excludes ghosts.
   TrackIds remain dense positions (AAT order) and are **not stable across bakes**: persistent references must use uids.
 - Importer: `ScanOutcome` gains `moves`, `ghosts`, `relinked`; `journal::record`; `purge_ghosts`, `relink`.
