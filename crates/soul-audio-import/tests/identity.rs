@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use soul_audio_catalog::Catalog;
 use soul_audio_core::SliceSource;
-use soul_audio_import::{MatchRule, ScanCache, ScanOutcome, scan_incremental};
+use soul_audio_import::{
+    MatchRule, RelinkError, ScanCache, ScanOutcome, journal, purge_ghosts, relink, scan_incremental,
+};
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::write_index;
 
@@ -405,4 +407,207 @@ fn the_baked_index_carries_uids_and_ghosts() {
     assert_eq!(rdr.track_uid(rdr.id_for_uid(kept).unwrap()), Some(kept));
     assert_eq!(rdr.source_uid(), s1.cache.source_uid());
     assert_ne!(rdr.album_uid(0), None);
+}
+
+#[test]
+fn journal_moves_win_over_ambiguous_keys_and_are_consumed() {
+    let r = root("journal");
+    put(&r, "A/x.flac", &flac("Same", "A", 7, 3));
+    put(&r, "A/y.flac", &flac("Same", "A", 7, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    // The organizer renamed them crosswise; keys alone cannot tell.
+    mv(&r, "A/x.flac", "B/2.flac");
+    mv(&r, "A/y.flac", "B/1.flac");
+    journal::record(&r, &[("A/x.flac", "B/2.flac"), ("A/y.flac", "B/1.flac")]).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "B/2.flac"), uid(&s1, &r, "B/1.flac")),
+        (ux, uy)
+    );
+    assert!(s1.moves.iter().all(|m| m.rule == MatchRule::Journal));
+    assert!(s1.journal_ignored.is_empty());
+    // Scanning only reads; truncating is the head's step after persisting.
+    assert!(journal::path(&r).exists());
+    assert!(journal::truncate(&r, &s1.journal_mark).unwrap());
+    assert!(!journal::path(&r).exists());
+    let bytes = write_index(&s1.input).unwrap();
+    let rdr = IndexReader::new(SliceSource::new(&bytes));
+    assert_eq!(rdr.journal_len(), 2);
+    let e = rdr.journal_entry(0).unwrap();
+    let mut b = [0u8; 64];
+    let n = rdr.resolve_str(e.old, &mut b).unwrap();
+    assert_eq!(
+        &b[..n],
+        b"a/y.flac",
+        "moves are sorted by new path; keys are normalized"
+    );
+    assert!(journal::record(&r, &[("a\tb", "c")]).is_err());
+    assert!(
+        !journal::path(&r).exists(),
+        "an invalid record writes nothing"
+    );
+}
+
+#[test]
+fn the_journal_wins_even_when_the_content_changed_too() {
+    let r = root("journal-edit");
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    put(&r, "A/y.flac", &flac("Y", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    // x moved and its audio was re-mastered (new key, other duration); the
+    // journal is the only link. y moves with no journal: the key rule.
+    fs::remove_file(r.join("A/x.flac")).unwrap();
+    put(&r, "B/new-x.flac", &flac("X", "A", 50, 5));
+    mv(&r, "A/y.flac", "C/zzz.flac");
+    journal::record(&r, &[("A/x.flac", "B/new-x.flac")]).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(uid(&s1, &r, "B/new-x.flac"), ux);
+    assert_eq!(
+        uid(&s1, &r, "C/zzz.flac"),
+        uy,
+        "the key rule still handles the rest"
+    );
+    assert_eq!(
+        s1.moves
+            .iter()
+            .filter(|m| m.rule == MatchRule::Journal)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unusable_journal_entries_are_reported_never_fatal() {
+    let r = root("journal-bad");
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let ux = uid(&s0, &r, "A/x.flac");
+    mv(&r, "A/x.flac", "B/x.flac");
+    journal::record(
+        &r,
+        &[
+            ("Nope/q.flac", "B/x.flac"),    // old path unknown
+            ("A/x.flac", "Missing/x.flac"), // new path absent
+        ],
+    )
+    .unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(s1.journal_ignored.len(), 2);
+    assert_eq!(uid(&s1, &r, "B/x.flac"), ux, "the key rule still found it");
+    assert_eq!(s1.moves[0].rule, MatchRule::AudioKey);
+}
+
+#[test]
+fn a_torn_journal_line_is_ignored_and_cut_before_the_next_append() {
+    let r = root("journal-torn");
+    put(&r, "A/x.flac", &flac("Same", "A", 7, 3));
+    put(&r, "A/y.flac", &flac("Same", "A", 7, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    mv(&r, "A/x.flac", "B/2.flac");
+    mv(&r, "A/y.flac", "B/1.flac");
+    journal::record(&r, &[("A/x.flac", "B/2.flac")]).unwrap();
+    // Power loss mid-line: no LF, and the text would even look valid.
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(journal::path(&r))
+        .unwrap();
+    std::io::Write::write_all(&mut f, b"A/y.flac\tB/1.fl").unwrap();
+    drop(f);
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(uid(&s1, &r, "B/2.flac"), ux);
+    assert!(
+        s1.journal_ignored.is_empty(),
+        "a torn line is not even an entry"
+    );
+    // The next record starts on a clean line (the torn bytes are gone).
+    journal::record(&r, &[("A/y.flac", "B/1.flac")]).unwrap();
+    let text = fs::read_to_string(journal::path(&r)).unwrap();
+    assert_eq!(text, "A/x.flac\tB/2.flac\nA/y.flac\tB/1.flac\n");
+    let s2 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s2, &r, "B/2.flac"), uid(&s2, &r, "B/1.flac")),
+        (ux, uy)
+    );
+}
+
+#[test]
+fn truncate_keeps_lines_appended_after_the_scan_read_them() {
+    let r = root("journal-trunc");
+    journal::record(&r, &[("A/x.flac", "B/x.flac")]).unwrap();
+    let mark = scan(&r, &ScanCache::default()).journal_mark;
+    journal::record(&r, &[("C/y.flac", "D/y.flac")]).unwrap();
+    assert!(journal::truncate(&r, &mark).unwrap());
+    assert_eq!(
+        fs::read_to_string(journal::path(&r)).unwrap(),
+        "C/y.flac\tD/y.flac\n"
+    );
+    // A journal someone rewrote is left alone.
+    assert!(!journal::truncate(&r, &mark).unwrap());
+    assert!(journal::path(&r).exists());
+}
+
+#[test]
+fn purge_and_manual_relink() {
+    let r = root("purge");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let u1 = uid(&s0, &r, "A/01.flac");
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    let mut purged = s1.cache.clone();
+    assert_eq!(purge_ghosts(&mut purged, &[u1, 999]), 1);
+    assert!(purged.ghosts().is_empty());
+    assert!(scan(&r, &purged).input.ghosts.is_empty());
+    // A purged uid is never handed out again.
+    put(&r, "A/03.flac", &flac("Three", "A", 3, 3));
+    let s_new = scan(&r, &purged);
+    assert!(uid(&s_new, &r, "A/03.flac") > u1);
+    // A re-rip (different audio) the user says is the same track.
+    put(&r, "A/01 (re-rip).flac", &flac("One", "A", 99, 3));
+    let s2 = scan(&r, &s1.cache);
+    let rerip = r.join("A/01 (re-rip).flac");
+    let displaced = s2.cache.uid_of(&rerip).unwrap();
+    let mut c = s2.cache.clone();
+    relink(&mut c, u1, &rerip).unwrap();
+    assert_eq!(c.uid_of(&rerip), Some(u1));
+    assert!(c.ghosts().is_empty());
+    assert_eq!(
+        relink(&mut c, 12_345, &r.join("A/02.flac")),
+        Err(RelinkError::UnknownGhost(12_345))
+    );
+    let s3 = scan(&r, &c);
+    assert_eq!(uid(&s3, &r, "A/01 (re-rip).flac"), u1);
+    // The displaced uid is retired, not reissued.
+    put(&r, "A/04.flac", &flac("Four", "A", 4, 3));
+    let s4 = scan(&r, &s3.cache);
+    assert!(uid(&s4, &r, "A/04.flac") > displaced);
+}
+
+#[test]
+fn relink_refuses_unknown_paths_and_consumes_the_ghost() {
+    let r = root("relink-bad");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let u1 = uid(&s0, &r, "A/01.flac");
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    let mut c = s1.cache.clone();
+    let nowhere = r.join("A/nowhere.flac");
+    assert_eq!(
+        relink(&mut c, u1, &nowhere),
+        Err(RelinkError::UnknownPath(nowhere))
+    );
+    assert_eq!(c.ghosts().len(), 1, "a refused relink changes nothing");
+    // A ghost relinks once: afterwards its uid is live and the ghost gone, so
+    // a second relink cannot give the uid to another path.
+    relink(&mut c, u1, &r.join("A/02.flac")).unwrap();
+    assert_eq!(
+        relink(&mut c, u1, &r.join("A/02.flac")),
+        Err(RelinkError::UnknownGhost(u1))
+    );
 }

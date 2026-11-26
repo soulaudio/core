@@ -106,7 +106,7 @@ fn other_extension(a: &Path, b: &Path) -> bool {
 }
 
 /// `old → new` pairs with chains (`a→b`, `b→c`) collapsed to `a→c`; linear.
-fn collapse(j: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+pub(crate) fn collapse(j: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut tail: HashMap<&Path, usize> = HashMap::new();
     for (old, new) in j {
@@ -352,7 +352,7 @@ pub(crate) fn reconcile_counted(
     let by_old: HashMap<&Path, usize> = gone
         .iter()
         .enumerate()
-        .filter(|(_, g)| !g.ghost)
+        .rev() // a live track wins over a ghost at the same path
         .map(|(i, g)| (g.path, i))
         .collect();
     let by_new: HashMap<&Path, usize> = arrived

@@ -24,6 +24,7 @@ use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
 mod identity;
+pub mod journal;
 mod keys;
 
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
@@ -806,6 +807,11 @@ pub struct Identity {
     tracks: HashMap<PathBuf, TrackIdentity>,
     #[cfg_attr(feature = "serde", serde(default))]
     ghosts: Vec<Ghost>,
+    /// The last [`soul_audio_index::build::JOURNAL_CAP`] applied or inferred
+    /// moves (normalized root-relative locator keys), newest last; baked as
+    /// the index's move journal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    moves_log: std::collections::VecDeque<(String, String)>,
 }
 
 impl Identity {
@@ -1051,6 +1057,12 @@ pub struct ScanOutcome {
     pub ghosts: Vec<u32>,
     /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
     pub relinked: Vec<(u32, PathBuf)>,
+    /// Move-journal entries that could not be applied (old path unknown, new
+    /// path absent, or already claimed), chains collapsed. Never fatal.
+    pub journal_ignored: Vec<(PathBuf, PathBuf)>,
+    /// The journal lines this scan read. After persisting `cache.identity()`,
+    /// pass it to [`journal::truncate`] — never before (see [`journal`]).
+    pub journal_mark: journal::Mark,
     /// Audio files the scan walked past without importing, grouped by extension
     /// with the reason. Empty for a library this build can fully decode.
     ///
@@ -1312,6 +1324,7 @@ fn scan_incremental_inner(
     let mut id = Identity {
         source_uid: pid.source_uid,
         next_uid: pid.next_uid.max(pid.max_uid().saturating_add(1)),
+        moves_log: pid.moves_log.clone(),
         ..Identity::default()
     };
     if id.source_uid == 0 && !prior.ephemeral {
@@ -1365,8 +1378,17 @@ fn scan_incremental_inner(
             mbid: &raw[i].mbid,
         })
         .collect();
-    let journal: Vec<(PathBuf, PathBuf)> = Vec::new(); // Task 11
+    let (journal, journal_mark) = journal::read(root);
     let matched = identity::reconcile(&gone, &arrived, &journal);
+    let applied: HashSet<(&Path, &Path)> = matched
+        .iter()
+        .filter(|m| m.rule == MatchRule::Journal)
+        .map(|m| (gone[m.gone].path, arrived[m.arrived].path))
+        .collect();
+    let journal_ignored: Vec<(PathBuf, PathBuf)> = identity::collapse(&journal)
+        .into_iter()
+        .filter(|(o, n)| !applied.contains(&(o.as_path(), n.as_path())))
+        .collect();
 
     let mut inherited: Vec<Option<(u32, u32)>> = vec![None; current.len()];
     let (mut moves, mut relinked) = (Vec::new(), Vec::new());
@@ -1541,6 +1563,14 @@ fn scan_incremental_inner(
     input.ghosts = ghost_inputs(&id.ghosts, &input, root);
     moves.sort_by(|a, b| a.new.cmp(&b.new));
     relinked.sort();
+    for m in &moves {
+        id.moves_log
+            .push_back((locator_key(root, &m.old), locator_key(root, &m.new)));
+    }
+    while id.moves_log.len() > soul_audio_index::build::JOURNAL_CAP {
+        id.moves_log.pop_front();
+    }
+    input.journal = id.moves_log.iter().cloned().collect();
 
     Ok(ScanOutcome {
         input,
@@ -1556,7 +1586,74 @@ fn scan_incremental_inner(
         moves,
         ghosts: ghosted,
         relinked,
+        journal_ignored,
+        journal_mark,
     })
+}
+
+/// A root-relative path as a normalized locator key (`/`-separated, ASCII
+/// case-folded like the baked folder locator).
+fn locator_key(root: &Path, p: &Path) -> String {
+    let rel = normalize_rel(p.strip_prefix(root).unwrap_or(p));
+    // Per-byte ASCII folding never touches UTF-8 continuation bytes, so the
+    // result stays valid UTF-8.
+    String::from_utf8(
+        rel.bytes()
+            .map(soul_audio_index::norm_locator_byte)
+            .collect(),
+    )
+    .unwrap_or(rel)
+}
+
+/// Forget ghosts for good (an explicit user action); returns how many were
+/// dropped. Uids are never reused: the counter is untouched.
+pub fn purge_ghosts(cache: &mut ScanCache, uids: &[u32]) -> usize {
+    let before = cache.identity.ghosts.len();
+    cache.identity.ghosts.retain(|g| !uids.contains(&g.uid));
+    before - cache.identity.ghosts.len()
+}
+
+/// Why a [`relink`] was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RelinkError {
+    /// No ghost has this uid.
+    UnknownGhost(u32),
+    /// The cache holds no live track at this path.
+    UnknownPath(PathBuf),
+    /// A live track already carries the ghost's uid (relinking would
+    /// duplicate it): the path of that track.
+    UidInUse(PathBuf),
+}
+
+/// Give the live track at `path` the identity of ghost `ghost_uid` (the user
+/// says they are the same recording). The uid the path held before is retired
+/// (the counter never reissues it); the ghost is consumed. Uids stay unique:
+/// a ghost whose uid some live track already carries is refused.
+///
+/// # Errors
+/// See [`RelinkError`]; the cache is unchanged on error.
+pub fn relink(cache: &mut ScanCache, ghost_uid: u32, path: &Path) -> Result<(), RelinkError> {
+    let id = &mut cache.identity;
+    let gi = id
+        .ghosts
+        .iter()
+        .position(|g| g.uid == ghost_uid)
+        .ok_or(RelinkError::UnknownGhost(ghost_uid))?;
+    if !id.tracks.contains_key(path) {
+        return Err(RelinkError::UnknownPath(path.to_path_buf()));
+    }
+    if let Some((p, _)) = id
+        .tracks
+        .iter()
+        .find(|(p, t)| t.uid == ghost_uid && p.as_path() != path)
+    {
+        return Err(RelinkError::UidInUse(p.clone()));
+    }
+    let g = id.ghosts.remove(gi);
+    let t = id.tracks.get_mut(path).expect("checked above");
+    t.uid = g.uid;
+    t.album_uid = g.album_uid;
+    Ok(())
 }
 
 /// Album uids by majority: every prior album uid goes to the new album holding
