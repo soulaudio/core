@@ -41,13 +41,19 @@ pub struct StrRef {
     pub len: u16,
 }
 
-/// `TrackRec.flags` bit: this track carries baked [`LoudnessRec`] metrics (it has been
-/// analyzed). When clear, [`TrackRec::loudness`] reads back `None`.
-pub const FLAG_HAS_LOUDNESS: u16 = 0x0001;
+/// `TrackRec.flags`: the file carries an embedded picture.
+pub const FLAG_HAS_EMBEDDED_ART: u8 = 0x01;
+/// `TrackRec.flags`: the file carries embedded lyrics.
+pub const FLAG_HAS_EMBEDDED_LYRICS: u8 = 0x02;
+/// `TrackRec.flags`: the embedded lyrics are time-synced.
+pub const FLAG_EMBEDDED_LYRICS_SYNCED: u8 = 0x04;
+/// `TrackRec.flags`: R128 loudness is baked ([`Catalog::loudness`]).
+pub const FLAG_HAS_LOUDNESS: u8 = 0x08;
 
 /// Per-track R128 loudness, baked into the index as Tier-2 analysis data (the on-disk form of
-/// the loudness/DR library column; the DAP reads the same bytes). Present on a [`TrackRec`] iff
-/// the track has been analyzed ([`FLAG_HAS_LOUDNESS`]); `f32`, so not `Eq`.
+/// the loudness/DR library column; the DAP reads the same bytes). Returned by
+/// [`Catalog::loudness`] iff the track has been analyzed ([`FLAG_HAS_LOUDNESS`]);
+/// `f32`, so not `Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct LoudnessRec {
     /// Gated BS.1770-4 integrated loudness (LUFS); a large negative sentinel if below the gate.
@@ -222,15 +228,18 @@ pub struct JournalRec {
     pub new: StrRef,
 }
 
-/// Tier-1 track record (the browse set). `Copy`; string fields are heap refs
-/// resolved via [`Catalog::resolve_str`]. Not `Eq` since [`Self::loudness`] holds `f32`.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+/// Tier-1 track record (a list row). Strings are heap refs
+/// ([`Catalog::resolve_str`]); the file name, MusicBrainz id, loudness and disc
+/// subtitle are accessors ([`Catalog::file_name`], [`Catalog::mbid`],
+/// [`Catalog::loudness`], [`Catalog::disc`]). **`id` is a dense position in
+/// ArtistAlbumTrack order and is not stable across bakes** — persist
+/// [`Catalog::track_uid`] instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct TrackRec {
     pub id: TrackId,
     pub title: StrRef,
     pub artist: ArtistId,
     pub album: AlbumId,
-    pub album_artist: ArtistId,
     /// Genre entity referenced by this track; resolves to a display name via
     /// [`Catalog::genre_name`] and keys the [`BrowseAxis::Genre`] order.
     pub genre: GenreId,
@@ -238,48 +247,37 @@ pub struct TrackRec {
     pub track_no: u16,
     pub disc_no: u16,
     pub duration_ms: u32,
+    /// Hz, `0` = unknown.
     pub sample_rate: u32,
+    /// `0` = unknown (or a depth outside the stored code table).
+    pub bits_per_sample: u8,
+    /// `0` = unknown; clamped at 15.
     pub channels: u8,
-    pub art_id: u32,
-    pub flags: u16,
-    /// Byte offset of this track's Tier-2/Tier-3 TLV in `extended.blob`, or 0.
-    pub extended_off: u32,
-    /// Leaf file name (e.g. `01 - Aria.flac`), a heap ref. The physical file is
-    /// `card_root / folder(self.folder).path / file_name` — this is what makes a
-    /// track locatable and playable.
-    pub file_name: StrRef,
-    /// MusicBrainz **recording** MBID, a heap ref (empty `StrRef` when the file
-    /// carried none). The stable identity key an enrichment pass joins on. (New in
-    /// format v4.)
-    pub mbid: StrRef,
-    /// Baked R128 loudness, `Some` iff the track was analyzed ([`FLAG_HAS_LOUDNESS`] in
-    /// [`Self::flags`]); `None` otherwise. (New in format v6.)
-    pub loudness: Option<LoudnessRec>,
-    /// Per-disc subtitle ("Mondstadt"), a heap ref — the tag, else the
-    /// `Disc N - Subtitle` folder's text; empty when neither. Tracks of one disc
-    /// share one heap string. Test emptiness with `len == 0`, never `off == 0`
-    /// (a `MultiCatalog` re-packs the offset with the source, so an empty ref
-    /// from source >= 1 has a non-zero `off`). (New in format v8.)
-    pub disc_subtitle: StrRef,
+    /// File-extension code (`soul_audio_index::names::ext_of`), `0` = other.
+    pub codec: u8,
+    /// `FLAG_*` bits.
+    pub flags: u8,
 }
 
-/// Tier-1 folder record. `path` is the folder's location **relative to the card
-/// root** (e.g. `Music/Bach/Goldberg`, `/`-separated), which doubles as the
-/// playback locator and the browse-by-folder grouping. `parent` is the enclosing
+/// Tier-1 folder record. `name` is the folder's **leaf** name; the full
+/// root-relative path is [`Catalog::folder_path`]. `parent` is the enclosing
 /// folder's id, or [`NO_FOLDER`] for a top-level folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FolderRec {
     pub id: FolderId,
-    pub path: StrRef,
+    pub name: StrRef,
     pub parent: FolderId,
+    /// Tracks directly in this folder.
+    pub track_count: u32,
 }
 
 impl Default for FolderRec {
     fn default() -> Self {
         Self {
             id: 0,
-            path: StrRef::default(),
+            name: StrRef::default(),
             parent: NO_FOLDER,
+            track_count: 0,
         }
     }
 }
@@ -344,21 +342,23 @@ pub struct AlbumRec {
     pub album_artist: ArtistId,
     /// Original-release date (e.g. the first pressing) — the chronological sort
     /// key within an artist (the audiophile default). `PackedDate::UNKNOWN` when
-    /// untagged. Baked at offset 14 of the album record (format v5).
+    /// untagged.
     pub original_date: PackedDate,
     /// Release date of this particular edition (e.g. a reissue), if tagged, else
-    /// `PackedDate::UNKNOWN`. Baked at offset 18 of the album record (format v5).
+    /// `PackedDate::UNKNOWN`.
     pub release_date: PackedDate,
     pub folder: FolderId,
     pub art_id: u32,
     /// Number of discs: `max(max disc-total tag, max disc number seen, 1)`.
-    /// `0` only in a `Default` value; a baked album is always ≥ 1. (New in
-    /// format v8.)
+    /// `0` only in a `Default` value; a baked album is always ≥ 1.
     pub disc_count: u16,
-    /// MusicBrainz **release** MBID, a heap ref (empty when untagged) — part of
-    /// the album identity key. Test emptiness with `len == 0`, never `off == 0`
-    /// (re-packed per source through a `MultiCatalog`). (New in format v8.)
-    pub mb_album_id: StrRef,
+    /// The first of the album's tracks: its tracks are `first_track ..
+    /// first_track + track_count` in record (ArtistAlbumTrack) order.
+    pub first_track: TrackId,
+    /// Number of tracks in the album.
+    pub track_count: u32,
+    /// Number of side files attributed to the album ([`Catalog::side_file`]).
+    pub side_count: u32,
 }
 
 /// Browse axes the desktop pre-sorts into order tables. The DAP (and desktop
@@ -428,16 +428,16 @@ pub trait Catalog {
 
     // --- folders: browse-by-folder grouping + the playback locator ---
     fn folder_count(&self) -> u32;
-    /// The folder record for `id` (its relative path ref + parent).
+    /// The folder record for `id` (its leaf name ref, parent and track count).
     fn folder(&self, id: FolderId) -> Result<FolderRec, CatalogError>;
-    /// Resolve a folder's root-relative path into `buf`; returns bytes written.
-    /// Convenience over `resolve_str(folder(id)?.path, buf)`.
+    /// Resolve a folder's root-relative path (`/`-separated) into `buf`;
+    /// returns bytes written.
     fn folder_path(&self, id: FolderId, buf: &mut [u8]) -> Result<usize, CatalogError>;
 
     /// Resolve a durable locator KEY to its current track id, or `None`. `key` is a
     /// NORMALIZED card-relative path (the caller lower-cases + folds `\`→`/` and
-    /// strips the card root, matching what the baker stored). Backed by the v7
-    /// locator-order section for an O(log n) binary search off SD; the default
+    /// strips the card root, matching what the baker stored). Backed by the
+    /// folder-locator section for an O(log n) binary search off SD; the default
     /// returns `None` (a source without the index offers no locator resolution and
     /// the caller resolves another way).
     fn resolve_locator(&self, _key: &str) -> Option<TrackId> {

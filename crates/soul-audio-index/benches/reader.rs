@@ -126,7 +126,6 @@ fn synth(n: u32) -> CatalogInput {
                 title: format!("Track {i:06} - a representative title"),
                 artist: album % artists,
                 album,
-                album_artist: album % artists,
                 genre: 0,
                 folder: album,
                 track_no: (i % 12 + 1) as u16,
@@ -138,6 +137,7 @@ fn synth(n: u32) -> CatalogInput {
                 mbid: String::new(),
                 disc_subtitle: String::new(),
                 loudness: None,
+                ..Default::default()
             }
         })
         .collect();
@@ -146,11 +146,12 @@ fn synth(n: u32) -> CatalogInput {
         tracks,
         artists: artist_names,
         artist_sorts: Vec::new(),
-        genres: Vec::new(),
+        genres: vec!["Genre".into()],
         albums: album_metas,
         folders,
         playlists: Vec::new(),
         covers: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -307,7 +308,7 @@ fn report(label: &str, m: &Meter, over: u64) {
 
 fn dap_io_model(n: u32) {
     const ROWS: u32 = 20; // a typical e-ink list screen
-    let bytes = write_index(&synth(n));
+    let bytes = write_index(&synth(n)).unwrap();
 
     let m = Rc::new(Meter::default());
     m.reset(0);
@@ -357,7 +358,7 @@ fn dap_io_model(n: u32) {
 fn main() {
     println!("\n.soulidx reader — ns/op by catalog scale (best of {REPEAT}, in-memory source)\n");
     for &n in &[1_000u32, 10_000, 100_000] {
-        let bytes = write_index(&synth(n));
+        let bytes = write_index(&synth(n)).unwrap();
         let reader = IndexReader::new(SliceSource::new(&bytes));
         let album_count = reader.album_count();
         let order_len = reader.order_len(BrowseAxis::Title);

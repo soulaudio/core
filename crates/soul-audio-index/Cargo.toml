@@ -35,7 +35,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 name = "roundtrip"
 required-features = ["build"]
 
-# Counting-allocator probe over real baked v8 bytes (needs the baker).
+# Counting-allocator probe over real baked v9 bytes (needs the baker).
 [[test]]
 name = "reader_no_alloc"
 required-features = ["build"]

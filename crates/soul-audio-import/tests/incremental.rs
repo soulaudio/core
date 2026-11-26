@@ -90,7 +90,7 @@ fn incremental_bakes_identical_index_to_full_scan() {
     std::fs::copy(testdata("complex.flac"), root.join("03.flac")).unwrap();
 
     let incremental = scan_incremental(&root, &ScanCache::default(), 8, &mut noop).unwrap();
-    let from_incremental = write_index(&incremental.input);
+    let from_incremental = write_index(&incremental.input).unwrap();
     let from_full = bake(&root).unwrap();
     assert_eq!(
         from_incremental, from_full,
@@ -107,8 +107,8 @@ fn thread_count_does_not_change_the_result() {
     let one = scan_incremental(&root, &ScanCache::default(), 1, &mut noop).unwrap();
     let many = scan_incremental(&root, &ScanCache::default(), 16, &mut noop).unwrap();
     assert_eq!(
-        write_index(&one.input),
-        write_index(&many.input),
+        write_index(&one.input).unwrap(),
+        write_index(&many.input).unwrap(),
         "parallel extraction must be deterministic (results placed in walk order)"
     );
 }
@@ -133,7 +133,7 @@ fn throttled_scan_bakes_identical_index_under_a_changing_target() {
         let out = scan_incremental_throttled(&root, &ScanCache::default(), 16, &target, &mut noop)
             .unwrap();
         assert_eq!(
-            write_index(&out.input),
+            write_index(&out.input).unwrap(),
             bake(&root).unwrap(),
             "a throttled scan whose target moves mid-run still bakes a byte-identical index"
         );

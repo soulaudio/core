@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use soul_audio_catalog::NO_FOLDER;
+use soul_audio_catalog::{
+    FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, NO_FOLDER,
+};
 use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput};
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
@@ -324,10 +326,11 @@ impl Interner {
     }
 
     /// Fold one track's disc facts into its album:
-    /// `disc_count = max(max disc_total tag, max disc_no seen, 1)`.
+    /// `disc_count = max(max disc_total tag, max disc_no seen, 1)`, clamped to
+    /// 255 (the index's per-album disc limit).
     fn note_disc(&mut self, album: u32, disc_no: u16, disc_total: u16) {
         let a = &mut self.albums[album as usize];
-        a.disc_count = a.disc_count.max(disc_no).max(disc_total).max(1);
+        a.disc_count = a.disc_count.max(disc_no).max(disc_total).clamp(1, 255);
     }
 }
 
@@ -605,7 +608,9 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         let disc_no = r
             .disc_no
             .or(disc_dir.map(|d| d.number).filter(|&n| n > 0))
-            .unwrap_or(1);
+            .unwrap_or(1)
+            // The index stores one byte per disc number; a > 255 tag is noise.
+            .min(255);
         let disc_subtitle = if r.disc_subtitle.is_empty() {
             disc_dir.and_then(|d| d.subtitle).unwrap_or("").to_owned()
         } else {
@@ -613,23 +618,35 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         };
         interner.note_disc(album, disc_no, r.disc_total);
         let genre = interner.genre(&r.genre_name);
+        let flags = (if r.has_art { FLAG_HAS_EMBEDDED_ART } else { 0 })
+            | (if r.has_lyrics {
+                FLAG_HAS_EMBEDDED_LYRICS
+            } else {
+                0
+            })
+            | (if r.lyrics_synced {
+                FLAG_EMBEDDED_LYRICS_SYNCED
+            } else {
+                0
+            });
         tracks.push(TrackInput {
             title: r.title.clone(),
             artist,
             album,
-            album_artist,
             genre,
             folder,
             track_no: r.track_no,
             disc_no,
             duration_ms: r.duration_ms,
             sample_rate: r.sample_rate,
+            bits_per_sample: r.bits_per_sample,
             channels: r.channels,
             file_name: r.file_name.clone(),
             mbid: r.mbid.clone(),
             disc_subtitle,
+            flags,
             // Loudness is a deferred Tier-2 analysis pass (full decode), not the metadata scan.
-            loudness: None,
+            ..Default::default()
         });
     }
     let covers: Vec<Option<Vec<u8>>> = interner
@@ -645,8 +662,8 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         genres: interner.genres,
         albums: interner.albums,
         folders: interner.folders,
-        playlists: Vec::new(),
         covers,
+        ..Default::default()
     }
 }
 
@@ -667,7 +684,7 @@ pub fn scan(root: &Path) -> std::io::Result<CatalogInput> {
 
 /// Scan `root` and bake the `.soulidx` `index.sidx` bytes.
 pub fn bake(root: &Path) -> std::io::Result<Vec<u8>> {
-    Ok(soul_audio_index::build::write_index(&scan(root)?))
+    Ok(soul_audio_index::build::write_index(&scan(root)?)?)
 }
 
 // ── Incremental, parallel scan ───────────────────────────────────────────────
@@ -1044,7 +1061,7 @@ pub fn export(root: &Path, out_dir: &Path) -> std::io::Result<()> {
         soul_audio_index::build::ART_W,
         soul_audio_index::build::ART_H,
     );
-    let bytes = soul_audio_index::build::write_index_with_art(&input, &album_art_id);
+    let bytes = soul_audio_index::build::write_index_with_art(&input, &album_art_id)?;
     let dir = out_dir.join(INDEX_DIR);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(INDEX_FILE), &bytes)?;

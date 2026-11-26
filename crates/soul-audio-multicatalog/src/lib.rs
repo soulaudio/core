@@ -35,8 +35,8 @@ use std::collections::BinaryHeap;
 use std::sync::Mutex;
 
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, FolderId, FolderRec, GenreId,
-    LoudnessRec, Mbid, NO_FOLDER, PlaylistId, StrRef, TrackId, TrackRec,
+    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, DiscRec, FolderId, FolderRec,
+    GenreId, LoudnessRec, Mbid, NO_FOLDER, PlaylistId, StrRef, TrackId, TrackRec,
 };
 use soul_audio_index::collation::key;
 
@@ -178,7 +178,7 @@ impl MultiCatalog {
         // `ArtistAlbumTrack` (album key + album id under the album-artist).
         // `original_sort` orders albums chronologically within an artist on the
         // ArtistAlbumTrack axis by their ORIGINAL-release date (unknown → `u32::MAX`,
-        // i.e. last, matching the baker's `year_at` which keys on
+        // i.e. last, matching the baker's album order, which keys on
         // `original_date.sort_key()`); it is inert (0) on the other axes.
         let (primary, group0, original_sort, secondary, group1, disc, track) = match axis {
             BrowseAxis::Title => {
@@ -186,17 +186,18 @@ impl MultiCatalog {
                 (key(&title), local, 0u32, Vec::new(), 0u32, 0u16, 0u16)
             }
             BrowseAxis::ArtistAlbumTrack => {
-                // Primary key is the album-artist's SORT-name (the baker keys the
-                // order table on it too — see `sort_of` in soul-audio-index).
-                let album_artist_sort =
-                    resolve_name(|buf| m.artist_sort_name(rec.album_artist, buf))?;
+                // Primary key is the ALBUM's album-artist SORT-name: the baker
+                // keys its record (ArtistAlbumTrack) order on it (`sort_of` in
+                // soul-audio-index).
                 let album = m.album(rec.album)?;
+                let album_artist_sort =
+                    resolve_name(|buf| m.artist_sort_name(album.album_artist, buf))?;
                 let album_title = resolve_ref(m, album.title)?;
-                // Same key the baker's `year_at` uses: original date, unknown last.
+                // Same key the baker uses: original date, unknown last.
                 let original_sort = album.original_date.sort_key();
                 (
                     key(&album_artist_sort),
-                    rec.album_artist,
+                    album.album_artist,
                     original_sort,
                     key(&album_title),
                     rec.album,
@@ -280,7 +281,7 @@ struct Head {
     /// Album ORIGINAL-release date sort key (`PackedDate::sort_key()`), between the
     /// grouping entity and the 2nd collation key, so the ArtistAlbumTrack axis orders
     /// albums chronologically within an artist (unknown = `u32::MAX`, last — matching
-    /// the baker's `year_at`). Inert (0) on other axes.
+    /// the baker's album order). Inert (0) on other axes.
     original_sort: u32,
     secondary: Vec<u8>,
     group1: u32,
@@ -359,21 +360,9 @@ impl Catalog for MultiCatalog {
         r.id = pack(s, r.id);
         r.artist = pack(s, r.artist);
         r.album = pack(s, r.album);
-        r.album_artist = pack(s, r.album_artist);
         r.genre = pack(s, r.genre);
         r.folder = pack(s, r.folder);
         r.title.off = pack(s, r.title.off);
-        r.file_name.off = pack(s, r.file_name.off);
-        r.mbid.off = pack(s, r.mbid.off);
-        r.disc_subtitle.off = pack(s, r.disc_subtitle.off); // v8
-        // `art_id` / `extended_off` are per-source refs (into art.blob / extended.blob);
-        // re-pack with the source, but keep the 0 sentinel (no art / no extended) as 0.
-        if r.art_id != 0 {
-            r.art_id = pack(s, r.art_id);
-        }
-        if r.extended_off != 0 {
-            r.extended_off = pack(s, r.extended_off);
-        }
         Ok(r)
     }
 
@@ -384,7 +373,9 @@ impl Catalog for MultiCatalog {
         r.album_artist = pack(s, r.album_artist);
         r.folder = pack(s, r.folder);
         r.title.off = pack(s, r.title.off);
-        r.mb_album_id.off = pack(s, r.mb_album_id.off); // v8
+        r.first_track = pack(s, r.first_track);
+        // `art_id` is a per-source ref into that source's art.blob: re-pack it
+        // with the source, but keep the 0 sentinel (no art) as 0.
         if r.art_id != 0 {
             r.art_id = pack(s, r.art_id);
         }
@@ -446,7 +437,7 @@ impl Catalog for MultiCatalog {
         let (s, local) = unpack(id);
         let mut r = self.member(s)?.folder(local)?;
         r.id = pack(s, r.id);
-        r.path.off = pack(s, r.path.off);
+        r.name.off = pack(s, r.name.off);
         // Leave the "no parent" sentinel intact; only re-pack a real parent id.
         if r.parent != NO_FOLDER {
             r.parent = pack(s, r.parent);
@@ -462,6 +453,14 @@ impl Catalog for MultiCatalog {
     fn file_name(&self, id: TrackId, buf: &mut [u8]) -> Result<usize, CatalogError> {
         let (s, local) = unpack(id);
         self.member(s)?.file_name(local, buf)
+    }
+
+    fn disc(&self, album: AlbumId, n: u16) -> Result<DiscRec, CatalogError> {
+        let (s, local) = unpack(album);
+        let mut d = self.member(s)?.disc(local, n)?;
+        d.album = pack(s, d.album);
+        d.subtitle.off = pack(s, d.subtitle.off);
+        Ok(d)
     }
 
     fn mbid(&self, id: TrackId) -> Option<Mbid> {

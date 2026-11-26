@@ -250,8 +250,9 @@ pub fn width_for(max_count: u32) -> Option<usize> {
     }
 }
 
-/// The all-ones "none" sentinel of a `w`-byte id.
+/// The all-ones "none" sentinel of a `w`-byte id (`w` ∈ {2, 3}).
 pub const fn id_none(w: usize) -> u32 {
+    debug_assert!(w == 2 || w == 3, "id width must be 2 or 3");
     if w == 2 { 0xFFFF } else { 0xFF_FFFF }
 }
 
@@ -345,9 +346,138 @@ pub fn depth_ch_of(code: u8) -> (u8, u8) {
     (bits, code & 0x0F)
 }
 
+/// Byte offsets inside a track row (title at 0).
+#[derive(Clone, Copy)]
+pub struct TrackCols {
+    pub name_tpl: usize,
+    pub album: usize,
+    pub artist: usize,
+    pub folder: usize,
+    pub genre: usize,
+    pub disc: usize,
+    pub track_no: usize,
+    pub duration: usize,
+    pub rate: usize,
+    pub depth_ch: usize,
+    pub codec: usize,
+    pub flags: usize,
+}
+
+pub const fn track_cols(w: usize) -> TrackCols {
+    TrackCols {
+        name_tpl: 5,
+        album: 6,
+        artist: 6 + w,
+        folder: 6 + 2 * w,
+        genre: 6 + 3 * w,
+        disc: 8 + 3 * w,
+        track_no: 9 + 3 * w,
+        duration: 11 + 3 * w,
+        rate: 15 + 3 * w,
+        depth_ch: 16 + 3 * w,
+        codec: 17 + 3 * w,
+        flags: 18 + 3 * w,
+    }
+}
+
+/// Byte offsets inside an album row (title at 0).
+#[derive(Clone, Copy)]
+pub struct AlbumCols {
+    pub album_artist: usize,
+    pub original: usize,
+    pub release: usize,
+    pub folder: usize,
+    pub art_id: usize,
+    pub first_track: usize,
+    pub track_count: usize,
+    pub disc_count: usize,
+    pub first_disc: usize,
+    pub first_side: usize,
+    pub side_count: usize,
+}
+
+pub const fn album_cols(w: usize) -> AlbumCols {
+    AlbumCols {
+        album_artist: 5,
+        original: 5 + w,
+        release: 9 + w,
+        folder: 13 + w,
+        art_id: 13 + 2 * w,
+        first_track: 17 + 2 * w,
+        track_count: 17 + 3 * w,
+        disc_count: 21 + 3 * w,
+        first_disc: 22 + 3 * w,
+        first_side: 26 + 3 * w,
+        side_count: 30 + 3 * w,
+    }
+}
+
+/// Folder row: parent at 0, then these.
+#[derive(Clone, Copy)]
+pub struct FolderCols {
+    pub leaf: usize,
+    pub first: usize,
+    pub count: usize,
+}
+
+pub const fn folder_cols(w: usize) -> FolderCols {
+    FolderCols {
+        leaf: w,
+        first: w + 5,
+        count: w + 9,
+    }
+}
+
+const _: () = assert!(track_cols(3).flags + 1 == track_row(3));
+const _: () = assert!(track_cols(2).flags + 1 == track_row(2));
+const _: () = assert!(album_cols(3).side_count + 4 == album_row(3));
+const _: () = assert!(album_cols(2).side_count + 4 == album_row(2));
+const _: () = assert!(folder_cols(3).count + 4 == folder_row(3));
+const _: () = assert!(folder_cols(2).count + 4 == folder_row(2));
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every row helper at both id widths, against the v9 byte values.
+    #[test]
+    fn row_size_table() {
+        type Row = (&'static str, fn(usize) -> usize, usize, usize);
+        let table: [Row; 9] = [
+            ("track", track_row, 25, 28),
+            ("album", album_row, 40, 43),
+            ("folder", folder_row, 15, 16),
+            ("side", side_row, 32, 33),
+            ("ghost", ghost_row, 39, 40),
+            ("literal", literal_row, 7, 8),
+            ("rate", rate_row, 6, 7),
+            ("mbid", mbid_row, 18, 19),
+            ("loudness", loudness_row, 12, 13),
+        ];
+        for (name, f, w2, w3) in table {
+            assert_eq!((f(2), f(3)), (w2, w3), "{name} row");
+            assert!(f(3) <= MAX_ROW, "{name} row fits MAX_ROW");
+        }
+        assert_eq!((segment_row(2), segment_row(3)), (16, 18), "segment row");
+        assert_eq!(
+            (
+                DISC_ROW,
+                ARTIST_ROW,
+                GENRE_ROW,
+                JOURNAL_ROW,
+                PLAYLIST_DIR_ROW
+            ),
+            (6, 10, 5, 10, 13)
+        );
+        assert_eq!((HEADER_SIZE, DIR_ENTRY_SIZE), (64, 12));
+    }
+
+    #[test]
+    #[should_panic(expected = "id width must be 2 or 3")]
+    #[cfg(debug_assertions)]
+    fn id_none_rejects_other_widths_in_debug() {
+        let _ = id_none(4);
+    }
 
     #[test]
     fn row_sizes_match_the_spec() {

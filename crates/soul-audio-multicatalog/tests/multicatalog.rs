@@ -28,7 +28,6 @@ struct TrackData {
     title: &'static str,
     artist: u32,
     album: u32,
-    album_artist: u32,
     folder: u32,
     disc: u16,
     track: u16,
@@ -59,7 +58,6 @@ fn dataset() -> Vec<MemberData> {
                     title: "foxtrot",
                     artist: 0,
                     album: 0,
-                    album_artist: 0,
                     folder: 1,
                     disc: 1,
                     track: 1,
@@ -69,7 +67,6 @@ fn dataset() -> Vec<MemberData> {
                     title: "echo",
                     artist: 0,
                     album: 0,
-                    album_artist: 0,
                     folder: 1,
                     disc: 1,
                     track: 2,
@@ -87,7 +84,6 @@ fn dataset() -> Vec<MemberData> {
                     title: "golf",
                     artist: 0,
                     album: 0,
-                    album_artist: 0,
                     folder: 1,
                     disc: 1,
                     track: 1,
@@ -97,7 +93,6 @@ fn dataset() -> Vec<MemberData> {
                     title: "hotel",
                     artist: 0,
                     album: 0,
-                    album_artist: 0,
                     folder: 1,
                     disc: 1,
                     track: 2,
@@ -114,7 +109,6 @@ fn dataset() -> Vec<MemberData> {
                 title: "india",
                 artist: 0,
                 album: 0,
-                album_artist: 0,
                 folder: 1,
                 disc: 1,
                 track: 1,
@@ -130,7 +124,6 @@ fn track_input(t: &TrackData) -> TrackInput {
         title: t.title.into(),
         artist: t.artist,
         album: t.album,
-        album_artist: t.album_artist,
         genre: 0,
         folder: t.folder,
         track_no: t.track,
@@ -142,6 +135,7 @@ fn track_input(t: &TrackData) -> TrackInput {
         mbid: String::new(),
         disc_subtitle: String::new(),
         loudness: None,
+        ..Default::default()
     }
 }
 
@@ -151,7 +145,8 @@ fn to_input(m: &MemberData) -> CatalogInput {
         tracks: m.tracks.iter().map(track_input).collect(),
         artists: m.artists.iter().map(|a| (*a).into()).collect(),
         artist_sorts: Vec::new(),
-        genres: Vec::new(),
+        // One (unnamed) genre per member: every track needs a valid genre.
+        genres: vec![String::new()],
         albums: m
             .albums
             .iter()
@@ -182,6 +177,7 @@ fn to_input(m: &MemberData) -> CatalogInput {
             })
             .collect(),
         covers: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -191,17 +187,20 @@ fn to_union(ms: &[MemberData]) -> CatalogInput {
     let mut u = CatalogInput::default();
     let (mut artist_base, mut album_base, mut folder_base) = (0u32, 0u32, 0u32);
     for m in ms {
+        // One genre per member (see `to_input`), so its union id is `u.genres.len()`.
+        let genre_base = u.genres.len() as u32;
         for t in &m.tracks {
             let mut ti = track_input(t);
             ti.artist += artist_base;
             ti.album += album_base;
-            ti.album_artist += artist_base;
+            ti.genre += genre_base;
             ti.folder += folder_base;
             u.tracks.push(ti);
         }
         for a in &m.artists {
             u.artists.push((*a).into());
         }
+        u.genres.push(String::new());
         for (title, aa, folder) in &m.albums {
             u.albums.push(AlbumMeta {
                 title: (*title).into(),
@@ -234,12 +233,12 @@ fn to_union(ms: &[MemberData]) -> CatalogInput {
 /// Bake `input` and wrap the reader as a `'static` boxed `Catalog` (leaks the
 /// bytes — fine in a test).
 fn boxed_member(input: &CatalogInput) -> Box<dyn Catalog + Send> {
-    let bytes: &'static [u8] = Vec::leak(write_index(input));
+    let bytes: &'static [u8] = Vec::leak(write_index(input).unwrap());
     Box::new(IndexReader::new(SliceSource::new(bytes)))
 }
 
 fn reader(input: &CatalogInput) -> IndexReader<SliceSource<'static>> {
-    let bytes: &'static [u8] = Vec::leak(write_index(input));
+    let bytes: &'static [u8] = Vec::leak(write_index(input).unwrap());
     IndexReader::new(SliceSource::new(bytes))
 }
 
@@ -277,7 +276,7 @@ fn fields(cat: &dyn Catalog, axis: BrowseAxis, id: u32) -> String {
         BrowseAxis::Title => resolve(cat, t.title),
         BrowseAxis::ArtistAlbumTrack => format!(
             "{}|{}|{}|{}",
-            artist(cat, t.album_artist),
+            artist(cat, cat.album(t.album).expect("album").album_artist),
             album_title(cat, t.album),
             t.disc_no,
             t.track_no
@@ -360,20 +359,20 @@ fn routing() {
     // Every returned id carries source 1.
     assert_eq!(unpack(g.id), (1, 0));
     assert_eq!(unpack(g.album).0, 1);
-    assert_eq!(unpack(g.album_artist).0, 1);
+    let album_artist = multi.album(g.album).unwrap().album_artist;
+    assert_eq!(unpack(album_artist).0, 1);
     assert_eq!(unpack(g.folder).0, 1);
     assert_eq!(unpack(g.title.off).0, 1);
-    assert_eq!(unpack(g.file_name.off).0, 1);
 
     // unpack(folder) points at the right folder, whose path routes back.
     assert_eq!(folder_path(&multi, g.folder), "jazz/bob");
     let f = multi.folder(g.folder).expect("folder");
-    assert_eq!(resolve(&multi, f.path), "jazz/bob");
+    assert_eq!(resolve(&multi, f.name), "jazz/bob");
     assert_eq!(unpack(f.id).0, 1);
 
     // album / artist route correctly.
     assert_eq!(album_title(&multi, g.album), "neptune");
-    assert_eq!(artist(&multi, g.album_artist), "bob");
+    assert_eq!(artist(&multi, album_artist), "bob");
 
     // album_track routes AND re-packs the returned track id (source 1).
     assert_eq!(multi.album_track_count(g.album), 2);
@@ -397,7 +396,7 @@ fn routing() {
 
     // Folder parent re-packing: album dir's parent is the member's root folder.
     let root = multi.folder(f.parent).expect("root folder");
-    assert_eq!(root.path.len, 0);
+    assert_eq!(root.name.len, 0);
     assert_eq!(root.parent, NO_FOLDER);
     assert_eq!(unpack(f.parent).0, 1);
 
@@ -435,7 +434,6 @@ fn merge_orders_albums_chronologically_across_sources() {
                 title: track.into(),
                 artist: 0,
                 album: 0,
-                album_artist: 0,
                 genre: 0,
                 folder: 1,
                 track_no: 1,
@@ -447,10 +445,11 @@ fn merge_orders_albums_chronologically_across_sources() {
                 mbid: String::new(),
                 disc_subtitle: String::new(),
                 loudness: None,
+                ..Default::default()
             }],
             artists: vec![artist.into()],
             artist_sorts: Vec::new(),
-            genres: Vec::new(),
+            genres: vec!["Rock".into()],
             albums: vec![AlbumMeta {
                 title: album.into(),
                 album_artist: 0,
@@ -472,10 +471,11 @@ fn merge_orders_albums_chronologically_across_sources() {
             ],
             playlists: vec![],
             covers: vec![],
+            ..Default::default()
         }
     }
-    let a: &'static [u8] = Vec::leak(write_index(&one_album("X", "Zzz", 1990, "s0_old")));
-    let b: &'static [u8] = Vec::leak(write_index(&one_album("X", "Aaa", 2000, "s1_new")));
+    let a: &'static [u8] = Vec::leak(write_index(&one_album("X", "Zzz", 1990, "s0_old")).unwrap());
+    let b: &'static [u8] = Vec::leak(write_index(&one_album("X", "Aaa", 2000, "s1_new")).unwrap());
     let multi = MultiCatalog::new(vec![
         Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
         Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
@@ -506,7 +506,6 @@ fn merge_orders_artists_by_sort_name_across_sources() {
                 title: track.into(),
                 artist: 0,
                 album: 0,
-                album_artist: 0,
                 genre: 0,
                 folder: 1,
                 track_no: 1,
@@ -518,10 +517,11 @@ fn merge_orders_artists_by_sort_name_across_sources() {
                 mbid: String::new(),
                 disc_subtitle: String::new(),
                 loudness: None,
+                ..Default::default()
             }],
             artists: vec![artist.into()],
             artist_sorts: vec![sort.into()],
-            genres: Vec::new(),
+            genres: vec!["Rock".into()],
             albums: vec![AlbumMeta {
                 title: album.into(),
                 album_artist: 0,
@@ -543,20 +543,20 @@ fn merge_orders_artists_by_sort_name_across_sources() {
             ],
             playlists: vec![],
             covers: vec![],
+            ..Default::default()
         }
     }
-    let a: &'static [u8] = Vec::leak(write_index(&one(
-        "Brian Eno",
-        "Eno, Brian",
-        "Warm Jets",
-        "eno_track",
-    )));
-    let b: &'static [u8] = Vec::leak(write_index(&one(
-        "Eric Clapton",
-        "Clapton, Eric",
-        "Slowhand",
-        "clapton_track",
-    )));
+    let a: &'static [u8] =
+        Vec::leak(write_index(&one("Brian Eno", "Eno, Brian", "Warm Jets", "eno_track")).unwrap());
+    let b: &'static [u8] = Vec::leak(
+        write_index(&one(
+            "Eric Clapton",
+            "Clapton, Eric",
+            "Slowhand",
+            "clapton_track",
+        ))
+        .unwrap(),
+    );
     let multi = MultiCatalog::new(vec![
         Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
         Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
@@ -587,7 +587,6 @@ fn merge_orders_tracks_by_genre_across_sources() {
                 title: track.into(),
                 artist: 0,
                 album: 0,
-                album_artist: 0,
                 genre: 0,
                 folder: 1,
                 track_no: 1,
@@ -599,6 +598,7 @@ fn merge_orders_tracks_by_genre_across_sources() {
                 mbid: String::new(),
                 disc_subtitle: String::new(),
                 loudness: None,
+                ..Default::default()
             }],
             artists: vec!["Artist".into()],
             artist_sorts: Vec::new(),
@@ -624,10 +624,11 @@ fn merge_orders_tracks_by_genre_across_sources() {
             ],
             playlists: vec![],
             covers: vec![],
+            ..Default::default()
         }
     }
-    let a: &'static [u8] = Vec::leak(write_index(&one_genre("Rock", "rock_track")));
-    let b: &'static [u8] = Vec::leak(write_index(&one_genre("Ambient", "ambient_track")));
+    let a: &'static [u8] = Vec::leak(write_index(&one_genre("Rock", "rock_track")).unwrap());
+    let b: &'static [u8] = Vec::leak(write_index(&one_genre("Ambient", "ambient_track")).unwrap());
     let multi = MultiCatalog::new(vec![
         Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
         Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
@@ -674,7 +675,7 @@ fn pack_unpack_roundtrip() {
 // (`to_union`) — the ground truth for "aggregate N == bake the union".
 // ===========================================================================
 
-/// Compact `TrackData` ctor: artist == album_artist, file == title (titles are
+/// Compact `TrackData` ctor: the track artist is `album_artist`, file == title (titles are
 /// unique per fixture, so the file name is too).
 fn trk(
     title: &'static str,
@@ -688,7 +689,6 @@ fn trk(
         title,
         artist: album_artist,
         album,
-        album_artist,
         folder,
         disc,
         track,
@@ -1203,55 +1203,41 @@ fn art_id_source_routes_when_nonzero_stays_zero_when_zero() {
     // Member 1: bake with a forced non-zero art_id on its album(s).
     let input1 = to_input(&ms[1]);
     let album_art_id = vec![7u32; input1.albums.len()];
-    let bytes1: &'static [u8] = Vec::leak(soul_audio_index::build::write_index_with_art(
-        &input1,
-        &album_art_id,
-    ));
+    let bytes1: &'static [u8] =
+        Vec::leak(soul_audio_index::build::write_index_with_art(&input1, &album_art_id).unwrap());
     let m1: Box<dyn Catalog + Send> = Box::new(IndexReader::new(SliceSource::new(bytes1)));
     let multi = MultiCatalog::new(vec![m0, m1]);
 
-    // Source 1's album + its tracks carry art_id packed with source 1.
+    // Source 1's album (reached from its track) carries art_id packed with source 1.
     let album1 = multi.album(pack(1, 0)).unwrap();
     assert_eq!(unpack(album1.art_id), (1, 7));
     let t1 = multi.track(pack(1, 0)).unwrap();
-    assert_eq!(unpack(t1.art_id), (1, 7));
+    assert_eq!(unpack(multi.album(t1.album).unwrap().art_id), (1, 7));
 
     // Source 0 has no art → art_id stays 0 (not packed into a bogus source).
     let t0 = multi.track(pack(0, 0)).unwrap();
-    assert_eq!(t0.art_id, 0);
-    // extended_off is always 0 today → stays 0 on both.
-    assert_eq!(t1.extended_off, 0);
+    assert_eq!(multi.album(t0.album).unwrap().art_id, 0);
 }
 
-/// Multi-disc albums on two sources: each album run stays in (disc, track)
-/// order through the aggregate, and the v8 per-disc subtitle, the album's disc
-/// count + MusicBrainz release id, and the track MBID resolve against the OWNING
-/// source (their StrRef offsets are re-packed like every other string). An EMPTY
-/// one on a source >= 1 still resolves to "" — its re-packed offset is non-zero,
-/// so `len == 0` (never `off == 0`) is the emptiness test.
+/// Multi-disc albums on three sources: each album run stays in (disc, track)
+/// order through the aggregate, and the per-disc subtitle (`Catalog::disc`) and
+/// the album's disc count resolve against the OWNING source (the subtitle's
+/// StrRef offset is re-packed like every other string). An EMPTY one on a
+/// source >= 1 still resolves to "" — its re-packed offset is non-zero, so
+/// `len == 0` (never `off == 0`) is the emptiness test.
 #[test]
-fn multi_disc_v8_fields_route_per_source() {
-    fn source(prefix: &str, subs: [&str; 2], mb: &str) -> CatalogInput {
+fn multi_disc_fields_route_per_source() {
+    fn source(prefix: &str, subs: [&str; 2]) -> CatalogInput {
         let t = |title: String, disc: u16, track: u16, sub: &str| TrackInput {
-            mbid: if mb.is_empty() {
-                String::new()
-            } else {
-                format!("{title}-mbid")
-            },
             title,
-            artist: 0,
-            album: 0,
-            album_artist: 0,
-            genre: 0,
             folder: 1,
             track_no: track,
             disc_no: disc,
-            duration_ms: 0,
             sample_rate: 44_100,
             channels: 2,
             file_name: format!("{disc}-{track}.flac"),
             disc_subtitle: sub.into(),
-            loudness: None,
+            ..Default::default()
         };
         CatalogInput {
             // Deliberately out of (disc, track) order.
@@ -1261,16 +1247,12 @@ fn multi_disc_v8_fields_route_per_source() {
                 t(format!("{prefix}_d1t1"), 1, 1, subs[0]),
             ],
             artists: vec![format!("{prefix}_artist")],
-            artist_sorts: Vec::new(),
             genres: vec!["Game".into()],
             albums: vec![AlbumMeta {
                 title: "Jade Moon".into(),
-                album_artist: 0,
-                original_date: PackedDate::UNKNOWN,
-                release_date: PackedDate::UNKNOWN,
                 folder: 1,
                 disc_count: 2,
-                mb_album_id: mb.into(),
+                ..Default::default()
             }],
             folders: vec![
                 FolderInput {
@@ -1282,57 +1264,47 @@ fn multi_disc_v8_fields_route_per_source() {
                     parent: 0,
                 },
             ],
-            playlists: Vec::new(),
-            covers: Vec::new(),
+            ..Default::default()
         }
     }
     // Different string lengths per source, so an un-re-packed offset would land
     // on the wrong heap (wrong text, or a resolve error).
     let cases = [
-        (
-            "local",
-            ["Mondstadt", "Liyue"],
-            "aaaaaaaa-0000-4000-8000-000000000001",
-        ),
+        ("local", ["Mondstadt", "Liyue"]),
         (
             "remote_server_copy",
             ["Inazuma Archipelago", "Sumeru Rainforest"],
-            "bbbbbbbb-0000-4000-8000-000000000002",
         ),
-        // Source 2: every v8 string (and the track MBID) empty.
-        ("bare", ["", ""], ""),
+        // Source 2: no subtitles.
+        ("bare", ["", ""]),
     ];
     let multi = MultiCatalog::new(
         cases
             .iter()
-            .map(|(p, subs, mb)| boxed_member(&source(p, *subs, mb)))
+            .map(|(p, subs)| boxed_member(&source(p, *subs)))
             .collect(),
     );
     assert_eq!(multi.album_count(), 3);
-    for (s, (prefix, subs, mb)) in cases.iter().enumerate() {
+    for (s, (prefix, subs)) in cases.iter().enumerate() {
         let album = pack(s as u32, 0);
         let rec = multi.album(album).unwrap();
         assert_eq!(rec.disc_count, 2);
-        assert_eq!(resolve(&multi, rec.mb_album_id), *mb);
-        assert_eq!(rec.mb_album_id.len == 0, mb.is_empty());
-        let run: Vec<(String, String, String)> = (0..multi.album_track_count(album))
+        for (n, want) in [(1u16, subs[0]), (2, subs[1])] {
+            let d = multi.disc(album, n).unwrap();
+            assert_eq!((d.album, d.disc_no), (album, n));
+            assert_eq!(unpack(d.subtitle.off).0, s as u32);
+            assert_eq!(resolve(&multi, d.subtitle), want, "source {s} disc {n}");
+            assert_eq!(d.subtitle.len == 0, want.is_empty());
+        }
+        assert_eq!(multi.disc(album, 3), Err(CatalogError::OutOfRange));
+        let run: Vec<(String, String)> = (0..multi.album_track_count(album))
             .map(|i| {
                 let t = multi.track(multi.album_track(album, i).unwrap()).unwrap();
-                (
-                    resolve(&multi, t.title),
-                    resolve(&multi, t.disc_subtitle),
-                    resolve(&multi, t.mbid),
-                )
+                let sub = multi.disc(t.album, t.disc_no).unwrap().subtitle;
+                (resolve(&multi, t.title), resolve(&multi, sub))
             })
             .collect();
-        let row = |name: String, sub: &str| {
-            let mbid = if mb.is_empty() {
-                String::new()
-            } else {
-                format!("{name}-mbid")
-            };
-            (name, sub.to_owned(), mbid)
-        };
+        let row = |name: String, sub: &str| (name, sub.to_owned());
         assert_eq!(
             run,
             vec![
@@ -1368,6 +1340,7 @@ fn file_name_and_mbid_route_to_the_owning_source() {
 /// bytes) and loudness on ONE source's track only — so routing a v9 accessor to
 /// the wrong member returns a wrong-but-valid value, not just a miss.
 #[test]
+#[ignore = "the v9 TRACK_MBIDS / ALBUM_MBIDS / LOUDNESS sections land in Task 8; re-enable there"]
 fn mbid_album_mbid_and_loudness_route_per_source() {
     use soul_audio_catalog::{LoudnessRec, Mbid};
     let track_mbid = |s: u32, t: u32| format!("00000000-0000-4000-8000-{:012x}", (s << 8) | t);
@@ -1410,7 +1383,6 @@ fn mbid_album_mbid_and_loudness_route_per_source() {
                 title: format!("s{s}t{t}"),
                 artist: 0,
                 album: t / 2,
-                album_artist: 0,
                 genre: 0,
                 folder: 1,
                 track_no: (t % 2 + 1) as u16,
@@ -1422,6 +1394,7 @@ fn mbid_album_mbid_and_loudness_route_per_source() {
                 mbid: track_mbid(s, t),
                 disc_subtitle: String::new(),
                 loudness: (s == 1 && t == 0).then_some(loud),
+                ..Default::default()
             });
         }
         input

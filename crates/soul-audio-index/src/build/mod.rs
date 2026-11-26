@@ -1,0 +1,206 @@
+//! The baker (desktop, `build` feature): validates a [`CatalogInput`], orders
+//! it, and writes `.soulidx` v9 bytes. Limits fail loudly ([`BakeError`]).
+
+// The crate is `no_std` outside tests; the baker is std-only.
+use std::prelude::rust_2024::*;
+use std::vec;
+
+use soul_audio_catalog::{LoudnessRec, NO_FOLDER, PackedDate};
+
+mod emit;
+mod heap;
+mod order;
+
+/// One track. `artist`/`album`/`genre`/`folder` are dense ids into the
+/// [`CatalogInput`] tables; `file_name` is the leaf (`01 - Aria.flac`).
+#[derive(Clone, Debug, Default)]
+pub struct TrackInput {
+    pub title: String,
+    pub artist: u32,
+    pub album: u32,
+    pub genre: u32,
+    pub folder: u32,
+    pub track_no: u16,
+    /// 1-based; > 255 is a bake error.
+    pub disc_no: u16,
+    pub duration_ms: u32,
+    pub sample_rate: u32,
+    pub bits_per_sample: u8,
+    pub channels: u8,
+    pub file_name: String,
+    /// `soul_audio_catalog::FLAG_HAS_EMBEDDED_ART | FLAG_HAS_EMBEDDED_LYRICS | FLAG_EMBEDDED_LYRICS_SYNCED`.
+    pub flags: u8,
+    /// MusicBrainz recording id (text), empty when untagged.
+    pub mbid: String,
+    /// Disc subtitle; the first non-empty one per (album, disc) is baked.
+    pub disc_subtitle: String,
+    pub loudness: Option<LoudnessRec>,
+}
+
+/// One album (folder-isolated by the importer).
+#[derive(Clone, Debug, Default)]
+pub struct AlbumMeta {
+    pub title: String,
+    pub album_artist: u32,
+    pub original_date: PackedDate,
+    pub release_date: PackedDate,
+    /// The album ROOT folder.
+    pub folder: u32,
+    /// `0` is stored as 1; > 255 is a bake error.
+    pub disc_count: u16,
+    /// MusicBrainz release id (text), empty when untagged.
+    pub mb_album_id: String,
+}
+
+/// One folder: `path` is root-relative and `/`-separated; `parent` is the
+/// enclosing folder or `NO_FOLDER`. `path` must extend its parent's path
+/// (`parent/leaf`); a top-level folder stores its whole path as its leaf.
+#[derive(Clone, Debug)]
+pub struct FolderInput {
+    pub path: String,
+    pub parent: u32,
+}
+
+impl Default for FolderInput {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            parent: NO_FOLDER,
+        }
+    }
+}
+
+/// One playlist; `tracks` are indices into [`CatalogInput::tracks`].
+#[derive(Clone, Debug, Default)]
+pub struct PlaylistInput {
+    pub name: String,
+    pub tracks: Vec<u32>,
+}
+
+/// The desktop-built catalog handed to the baker.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogInput {
+    pub tracks: Vec<TrackInput>,
+    pub artists: Vec<String>,
+    /// Aligned to `artists`; empty entries fall back to the display name.
+    pub artist_sorts: Vec<String>,
+    pub genres: Vec<String>,
+    pub albums: Vec<AlbumMeta>,
+    pub folders: Vec<FolderInput>,
+    pub playlists: Vec<PlaylistInput>,
+    /// Per-album cover bytes for [`bake_art`], aligned to `albums`.
+    pub covers: Vec<Option<Vec<u8>>>,
+    /// Random per-library-root id (0 = ephemeral bake).
+    pub source_uid: u64,
+}
+
+/// Why a bake was refused. Nothing is ever silently truncated or masked.
+#[derive(Debug)]
+pub enum BakeError {
+    TooManyEntities {
+        what: &'static str,
+        count: usize,
+    },
+    StringTooLong {
+        len: usize,
+    },
+    HeapOverflow {
+        len: u64,
+    },
+    FileTooLarge {
+        len: u64,
+    },
+    BadRef {
+        what: &'static str,
+        index: usize,
+        value: u32,
+    },
+    FieldOverflow {
+        what: &'static str,
+        index: usize,
+        value: u64,
+    },
+    Io(std::io::Error),
+}
+
+impl core::fmt::Display for BakeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            BakeError::TooManyEntities { what, count } => write!(f, "too many {what}: {count}"),
+            BakeError::StringTooLong { len } => write!(f, "string of {len} bytes exceeds 65535"),
+            BakeError::HeapOverflow { len } => {
+                write!(f, "string heap of {len} bytes exceeds 4 GiB")
+            }
+            BakeError::FileTooLarge { len } => write!(f, "index of {len} bytes exceeds 4 GiB"),
+            BakeError::BadRef { what, index, value } => {
+                write!(f, "{what} #{index} refers to missing id {value}")
+            }
+            BakeError::FieldOverflow { what, index, value } => {
+                write!(f, "{what} #{index} = {value} does not fit")
+            }
+            BakeError::Io(e) => write!(f, "writing the index: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BakeError {}
+
+impl From<BakeError> for std::io::Error {
+    fn from(e: BakeError) -> Self {
+        match e {
+            BakeError::Io(io) => io,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+        }
+    }
+}
+
+/// Artist `i`'s sort name: the tag when non-empty, else the display name.
+pub(crate) fn sort_of(input: &CatalogInput, i: usize) -> &str {
+    input
+        .artist_sorts
+        .get(i)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&input.artists[i])
+}
+
+/// Default cover art size baked into `art.blob` (see [`bake_art`]).
+pub const ART_W: u16 = 200;
+pub const ART_H: u16 = 200;
+
+/// Encodes each album's cover (via [`soul_audio_artbake::build::encode_cover`])
+/// into an `art.blob`, deduping identical bitmaps with
+/// [`soul_audio_artbake::build::ArtBlobWriter`]. Returns the blob bytes and
+/// the per-album `art_id` (aligned to `input.albums`; `0` = no art). An
+/// album with no cover (`None`/missing index) or an unsupported/corrupt
+/// cover (`encode_cover` error) gets `art_id = 0` — best-effort, never
+/// panics.
+#[must_use]
+pub fn bake_art(input: &CatalogInput, width: u16, height: u16) -> (Vec<u8>, Vec<u32>) {
+    let mut writer = soul_audio_artbake::build::ArtBlobWriter::new(width, height);
+    let mut album_art_id = vec![0u32; input.albums.len()];
+    for (i, id) in album_art_id.iter_mut().enumerate() {
+        if let Some(Some(bytes)) = input.covers.get(i) {
+            if let Ok(bitmap) = soul_audio_artbake::build::encode_cover(bytes, width, height) {
+                *id = writer.add(bitmap);
+            }
+        }
+    }
+    (writer.finish(), album_art_id)
+}
+
+/// Bake with `art_id = 0` everywhere.
+pub fn write_index(input: &CatalogInput) -> Result<Vec<u8>, BakeError> {
+    write_index_with_art(input, &[])
+}
+
+/// Bake, threading `album_art_id` (aligned to `input.albums`, from [`bake_art`]) into album rows.
+pub fn write_index_with_art(
+    input: &CatalogInput,
+    album_art_id: &[u32],
+) -> Result<Vec<u8>, BakeError> {
+    let plan = emit::Plan::new(input, album_art_id)?;
+    let mut out = Vec::with_capacity(plan.file_len() as usize);
+    plan.write_to(&mut out).map_err(BakeError::Io)?;
+    Ok(out)
+}

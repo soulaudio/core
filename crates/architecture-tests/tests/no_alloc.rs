@@ -77,7 +77,7 @@ fn index_reader_does_not_allocate() {
     use soul_audio_core::SliceSource;
     use soul_audio_index::IndexReader;
 
-    let bytes = *b"SIDX\x08\x00"; // magic + format version (v8), truncated -> empty catalog
+    let bytes = *b"SIDX\x09\x00"; // magic + format version (v9), truncated -> empty catalog
     let reader = IndexReader::new(SliceSource::new(&bytes));
     let mut buf = [0u8; 64];
 
@@ -100,6 +100,8 @@ fn index_reader_does_not_allocate() {
     let _ = reader.folder_path(0, &mut buf);
     let _ = reader.playlist_track(0, 0);
     let _ = reader.playlist_name(0, &mut buf);
+    let _ = reader.file_name(0, &mut buf);
+    let _ = reader.disc(0, 1);
 
     let after = ALLOCS.with(Cell::get);
 
