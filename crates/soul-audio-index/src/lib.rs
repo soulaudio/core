@@ -126,6 +126,10 @@ pub mod collation;
 /// extension codes). no_std, no-alloc; owned helpers behind `alloc`.
 pub mod names;
 
+/// Byte-level primitives of the v9 layout (header, section directory, string
+/// refs, w-byte ids, row sizes, value codes). no_std, no-alloc.
+pub mod layout;
+
 use core::cell::RefCell;
 
 use embedded_io::SeekFrom;
