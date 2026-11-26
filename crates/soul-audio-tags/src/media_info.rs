@@ -270,7 +270,8 @@ fn jxl_container<S: SeekSource>(src: &mut S) -> Option<(u32, u32)> {
 /// Best-effort page count: the largest `/Count N` that sits in a dictionary
 /// declaring `/Type /Pages` (so an outline's `/Count` never counts), scanning
 /// the first and last `scratch.len()` bytes. `0` = unknown (e.g. page tree in
-/// object streams).
+/// object streams). The largest page-tree count wins: an incremental update may
+/// leave a stale tree in the file; we do not resolve which is live.
 pub fn pdf_page_count<S: SeekSource>(src: &mut S, len: u64, scratch: &mut [u8]) -> u32 {
     let window = scratch.len() as u64;
     let mut best = 0u32;
@@ -300,24 +301,40 @@ fn enclosing_dict(b: &[u8], key: usize) -> Option<(usize, usize)> {
             return None;
         }
         match &b[i - 2..i] {
-            b">>" => depth += 1,
+            b">>" => {
+                depth += 1;
+                i -= 2;
+                continue;
+            }
             b"<<" if depth == 0 => break i,
-            b"<<" => depth -= 1,
+            b"<<" => {
+                depth -= 1;
+                i -= 2;
+                continue;
+            }
             _ => {}
         }
         i -= 1;
     };
     let mut depth = 0u32;
     let mut end = b.len();
-    for (k, w) in b.windows(2).enumerate().skip(key) {
-        match w {
-            b"<<" => depth += 1,
+    let mut k = key;
+    // Step two bytes past each delimiter so `>>>>` / `<<<<` pair up exactly once.
+    while k + 2 <= b.len() {
+        match &b[k..k + 2] {
+            b"<<" => {
+                depth += 1;
+                k += 2;
+            }
             b">>" if depth == 0 => {
                 end = k;
                 break;
             }
-            b">>" => depth -= 1,
-            _ => {}
+            b">>" => {
+                depth -= 1;
+                k += 2;
+            }
+            _ => k += 1,
         }
     }
     Some((start, end))
@@ -582,6 +599,28 @@ mod tests {
                 &mut scratch
             ),
             0
+        );
+        // Compact nested dictionaries: `>>>>` / `<<<<` must pair up exactly once.
+        let compact =
+            b"2 0 obj<</Type/Pages/Resources<</Font<</F1 5 0 R>>>>/Count 3/Kids[3 0 R]>>endobj";
+        assert_eq!(
+            pdf_page_count(
+                &mut SliceSource::new(compact),
+                compact.len() as u64,
+                &mut scratch
+            ),
+            3,
+            "backward walk over `>>>>`"
+        );
+        let trailing = b"2 0 obj<</Type/Pages/Count 3/Resources<</Font<</F1 5 0 R>>>>>>endobj";
+        assert_eq!(
+            pdf_page_count(
+                &mut SliceSource::new(trailing),
+                trailing.len() as u64,
+                &mut scratch
+            ),
+            3,
+            "forward scan over `>>>>>>`"
         );
         let cut = b"<< /Type /Pages /Count 12";
         assert_eq!(
