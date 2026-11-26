@@ -212,11 +212,24 @@ fn is_generic(tok: &str) -> bool {
     GENERIC_FRONT.iter().any(|g| g.eq_ignore_ascii_case(tok))
 }
 
-/// The role named in one name: the first specific role word wins; a generic
-/// cover word alone means Front. Tokens are ASCII-alphanumeric runs with
-/// trailing digits dropped (`page03` -> `page`); a plural `s` is tolerated.
+/// The role named in one name: the first specific role word wins, a medium
+/// word (`cd`, `disc`, …) only when no other one appears; a generic cover word
+/// alone means Front. A leading disc-shaped prefix (`Disc 1 - booklet`) only
+/// scopes the file to a disc: the rest of the name is matched first. Tokens
+/// are ASCII-alphanumeric runs with trailing digits dropped (`page03` ->
+/// `page`); a plural `s` is tolerated.
 fn role_in(text: &str) -> Option<SideRole> {
+    if let Some(rest) = disc_folder::parse(text).and_then(|d| d.subtitle)
+        && let Some(r) = role_words(rest)
+    {
+        return Some(r);
+    }
+    role_words(text)
+}
+
+fn role_words(text: &str) -> Option<SideRole> {
     let mut generic = false;
+    let mut medium = false;
     for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         let tok = raw.trim_end_matches(|c: char| c.is_ascii_digit());
         if tok.is_empty() {
@@ -226,12 +239,18 @@ fn role_in(text: &str) -> Option<SideRole> {
             .strip_suffix('s')
             .or_else(|| tok.strip_suffix('S'))
             .filter(|s| !s.is_empty());
-        if let Some(r) = lookup(tok).or_else(|| singular.and_then(lookup)) {
-            return Some(r);
+        match lookup(tok).or_else(|| singular.and_then(lookup)) {
+            Some(SideRole::Medium) => medium = true,
+            Some(r) => return Some(r),
+            None => {}
         }
         generic |= is_generic(tok) || singular.is_some_and(is_generic);
     }
-    generic.then_some(SideRole::Front)
+    if medium {
+        Some(SideRole::Medium)
+    } else {
+        generic.then_some(SideRole::Front)
+    }
 }
 
 /// Role of an image/PDF at `rel` (relative to the album root): from the file
@@ -257,7 +276,8 @@ fn clamp_disc(n: u16) -> u8 {
 }
 
 /// Disc a side file belongs to: the innermost disc folder on its path, else a
-/// disc-folder-shaped stem (`CD3.jpg`), else `0` (whole album).
+/// disc-folder-shaped stem (`CD3.jpg`), else a disc word anywhere in the stem
+/// (`Album - Disc 2.log`, `11 Disc 1.jpg`), else `0` (whole album).
 pub fn disc_of(rel: &str) -> u8 {
     let (dirs, file) = split_rel(rel);
     for comp in dirs.rsplit('/') {
@@ -265,7 +285,40 @@ pub fn disc_of(rel: &str) -> u8 {
             return clamp_disc(d.number);
         }
     }
-    disc_folder::parse(stem_of(file)).map_or(0, |d| clamp_disc(d.number))
+    let stem = stem_of(file);
+    disc_folder::parse(stem)
+        .map(|d| d.number)
+        .or_else(|| disc_word(stem))
+        .map_or(0, clamp_disc)
+}
+
+/// A `disc|disk|cd|dvd` word followed by a 1-3 digit number (`[\s._-]*`
+/// between them), on word boundaries: `Disc 2`, `CD3`. Not `Discography 2`,
+/// `abcd 1`, `CD 2024`.
+fn disc_word(stem: &str) -> Option<u16> {
+    const WORDS: [&str; 4] = ["disc", "disk", "dvd", "cd"];
+    let b = stem.as_bytes();
+    for i in 0..b.len() {
+        if i > 0 && b[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let Some(w) = WORDS.iter().find(|w| {
+            b.len() >= i + w.len() && b[i..i + w.len()].eq_ignore_ascii_case(w.as_bytes())
+        }) else {
+            continue;
+        };
+        let mut j = i + w.len();
+        while j < b.len() && matches!(b[j], b' ' | b'.' | b'_' | b'-') {
+            j += 1;
+        }
+        let n = b[j..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if (1..=3).contains(&n) && !b.get(j + n).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return b[j..j + n]
+                .iter()
+                .try_fold(0u16, |v, &d| Some(v * 10 + u16::from(d - b'0')));
+        }
+    }
+    None
 }
 
 /// Everything the name says about a side file.
@@ -464,6 +517,19 @@ mod tests {
         ] {
             assert_eq!(role_of(rel), role, "{rel}");
         }
+        // A leading disc-shaped prefix scopes the file to a disc; it does not
+        // make it a disc image.
+        for (rel, role, disc) in [
+            ("Disc 1 - booklet (10).jxl", Booklet, 1),
+            ("Disc 1 - cover.jpg", Front, 1),
+            ("Disc 1 - front.jpg", Front, 1),
+            ("Disc 1 - obi.jxl", Obi, 1),
+            ("11 Disc 1.jpg", Medium, 1),
+            ("CD Tray.jpg", Tray, 0),
+        ] {
+            assert_eq!((role_of(rel), disc_of(rel)), (role, disc), "{rel}");
+        }
+        assert_eq!(disc_of("Album - Disc 2.log"), 2);
     }
 
     #[test]
@@ -472,6 +538,15 @@ mod tests {
         assert_eq!(disc_of("Disc 1 - Mondstadt/Scans/a.jpg"), 1);
         assert_eq!(disc_of("Scans/CD3.jpg"), 3);
         assert_eq!(disc_of("Scans/Front.jpg"), 0);
+        // A "Disc N" / "CD N" word anywhere in the stem.
+        assert_eq!(disc_of("Album - Disc 2.cue"), 2);
+        assert_eq!(disc_of("03 CD3 back.jpg"), 3);
+        assert_eq!(disc_of("Scans/Album (Disk 4).jpg"), 4);
+        // Not a disc word: glued words, no number, a 4-digit run.
+        assert_eq!(disc_of("Discography 2.txt"), 0);
+        assert_eq!(disc_of("abcd 1.jpg"), 0);
+        assert_eq!(disc_of("Disc.jpg"), 0);
+        assert_eq!(disc_of("CD 2024 remaster.jpg"), 0);
     }
 
     #[test]
