@@ -562,3 +562,51 @@ mod art {
         );
     }
 }
+
+/// One long (here 603-byte CJK) name in a folder must not abort the lookup of
+/// its siblings, and resolves itself.
+#[test]
+fn locator_survives_a_long_name_in_the_folder() {
+    let mut input = fixture();
+    let long = format!("x{}.flac", "夜".repeat(199)); // 1 + 597 + 5 = 603 B
+    assert_eq!(long.len(), 603);
+    // Track 0 of Goldberg's folder on the Folder axis (track_no 0 sorts first).
+    input.tracks.push(t("Long", 0, 2, 1, 0, &long));
+    let rdr = bake(&input);
+    assert_eq!(
+        rdr.resolve_locator("bach/goldberg/01 - aria.flac"),
+        Some(id_of(&rdr, "Aria"))
+    );
+    assert_eq!(
+        rdr.resolve_locator(&format!("bach/goldberg/{long}")),
+        Some(id_of(&rdr, "Long"))
+    );
+}
+
+/// Folders whose paths differ only by case normalize equal: both resolve.
+#[test]
+fn locator_scans_case_variant_sibling_folders() {
+    let mut input = fixture();
+    input.folders.push(folder("Abc", 0)); // 6
+    input.folders.push(folder("abc", 0)); // 7
+    input.tracks.push(t("X", 0, 6, 1, 7, "x.flac"));
+    input.tracks.push(t("Y", 0, 7, 1, 8, "y.flac"));
+    let rdr = bake(&input);
+    assert_eq!(rdr.resolve_locator("abc/x.flac"), Some(id_of(&rdr, "X")));
+    assert_eq!(rdr.resolve_locator("abc/y.flac"), Some(id_of(&rdr, "Y")));
+    assert_eq!(rdr.resolve_locator("abc/z.flac"), None);
+}
+
+/// A subtitle on a disc beyond the album's disc count has no DISCS row: the
+/// bake refuses instead of dropping it.
+#[test]
+fn a_subtitled_disc_beyond_the_disc_count_fails_the_bake() {
+    let mut input = fixture();
+    input.tracks[1].disc_no = 3; // Goldberg has 1 disc
+    assert!(write_index(&input).is_ok(), "no subtitle: nothing is lost");
+    input.tracks[1].disc_subtitle = "Lost".into();
+    assert!(matches!(
+        write_index(&input),
+        Err(BakeError::FieldOverflow { what, index: 1, value: 3 }) if what.starts_with("track.disc_no")
+    ));
+}

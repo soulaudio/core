@@ -581,29 +581,44 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             None => (&q[..0], q),
         };
         let mut path = [0u8; 1024];
-        let (mut lo, mut hi, mut found) = (0u32, self.h.folder_count, None);
+        // Lower bound: the first FOLDER_LOCATOR slot whose normalized path is
+        // not below `qdir`. Folders whose paths differ only by case (`Abc` and
+        // `abc` on a case-sensitive filesystem) normalize equal and sit next
+        // to each other, so every one of them is scanned from there.
+        let (mut lo, mut hi) = (0u32, self.h.folder_count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let fid = self.id_at(self.sec.folder_loc, mid).ok()?;
             let n = self.folder_path(fid, &mut path).ok()?;
-            match cmp_norm(qdir, &path[..n]) {
-                Ordering::Equal => {
-                    found = Some(fid);
-                    break;
-                }
-                Ordering::Less => hi = mid,
-                Ordering::Greater => lo = mid + 1,
+            if cmp_norm(qdir, &path[..n]) == Ordering::Greater {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        let fid = found?;
-        let count = self.folder(fid).ok()?.track_count;
-        let first = self.folder_first(fid).ok()?;
-        let mut name = [0u8; 512];
-        for i in first..first.saturating_add(count) {
-            let tid = self.order(BrowseAxis::Folder, i).ok()?;
-            let n = self.file_name(tid, &mut name).ok()?;
-            if cmp_norm(qname, &name[..n]) == Ordering::Equal {
-                return Some(tid);
+        // Longest legal leaf: 255 UTF-16 units → at most 765 UTF-8 bytes.
+        let mut name = [0u8; 1024];
+        for slot in lo..self.h.folder_count {
+            let fid = self.id_at(self.sec.folder_loc, slot).ok()?;
+            let n = self.folder_path(fid, &mut path).ok()?;
+            if cmp_norm(qdir, &path[..n]) != Ordering::Equal {
+                break;
+            }
+            let Ok(f) = self.folder(fid) else { continue };
+            let Ok(first) = self.folder_first(fid) else {
+                continue;
+            };
+            for i in first..first.saturating_add(f.track_count) {
+                let Ok(tid) = self.order(BrowseAxis::Folder, i) else {
+                    break;
+                };
+                // An unreadable or oversized name is skipped, not fatal.
+                let Ok(n) = self.file_name(tid, &mut name) else {
+                    continue;
+                };
+                if cmp_norm(qname, &name[..n]) == Ordering::Equal {
+                    return Some(tid);
+                }
             }
         }
         None

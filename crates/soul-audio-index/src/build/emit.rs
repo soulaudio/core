@@ -63,6 +63,18 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             });
         }
     }
+    // A subtitle on a disc beyond the album's disc count would have no DISCS
+    // row to live in: refuse rather than drop it.
+    for (i, t) in input.tracks.iter().enumerate() {
+        let discs = input.albums[t.album as usize].disc_count.max(1);
+        if !t.disc_subtitle.is_empty() && t.disc_no > discs {
+            return Err(BakeError::FieldOverflow {
+                what: "track.disc_no (subtitled disc beyond album.disc_count)",
+                index: i,
+                value: t.disc_no.into(),
+            });
+        }
+    }
     for (i, f) in input.folders.iter().enumerate() {
         let ok = f.parent == NO_FOLDER || ((f.parent as usize) < nf && f.parent as usize != i);
         chk(ok, "folder.parent", i, f.parent)?;
