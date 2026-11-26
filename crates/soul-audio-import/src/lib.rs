@@ -176,6 +176,7 @@ fn walk(
     visited: &mut HashSet<PathBuf>,
     skips: &mut Skips,
     depth: usize,
+    progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<()> {
     if depth >= MAX_DEPTH {
         return Ok(());
@@ -208,7 +209,7 @@ fn walk(
             }
         };
         if meta.is_dir() {
-            if let Err(e) = walk(&path, out, visited, skips, depth + 1) {
+            if let Err(e) = walk(&path, out, visited, skips, depth + 1, progress) {
                 eprintln!("import: skipping unreadable dir {path:?}: {e}");
             }
             continue;
@@ -227,6 +228,13 @@ fn walk(
             out.side.push((path, stamp_of(&meta)));
         }
     }
+    // One event per listed folder: the audio files found so far (the total
+    // is not known until the walk ends).
+    progress(ScanProgress {
+        phase: ScanPhase::Discovering,
+        done: out.audio.len(),
+        total: out.audio.len(),
+    });
     Ok(())
 }
 
@@ -1119,7 +1127,8 @@ pub struct ScanProgress {
 pub struct ScanStats {
     /// `read_dir` calls.
     pub dirs_listed: usize,
-    /// Files opened (audio tag reads + side-file header reads).
+    /// Files opened for tag reads and side-file header reads (album cover
+    /// discovery is not counted).
     pub files_opened: usize,
     /// Side files whose header was read (new or changed stamp).
     pub side_headers_read: usize,
@@ -1345,21 +1354,13 @@ fn scan_incremental_inner(
     let mut walked = Walked::default();
     let mut visited = HashSet::new();
     let mut skips = Skips::default();
-    walk(root, &mut walked, &mut visited, &mut skips, 0)?;
+    walk(root, &mut walked, &mut visited, &mut skips, 0, progress)?;
     let mut stats = ScanStats {
         dirs_listed: walked.dirs_listed,
         ..ScanStats::default()
     };
     let current = std::mem::take(&mut walked.audio);
     let unreadable = std::mem::take(&mut walked.unreadable);
-    let total = current.len();
-    for i in 0..total {
-        progress(ScanProgress {
-            phase: ScanPhase::Discovering,
-            done: i + 1,
-            total,
-        });
-    }
 
     // 2. Diff vs the prior cache → new / changed (re-extract) vs unchanged
     //    (reuse). A known path without metadata (the metadata was discarded,
@@ -1655,6 +1656,7 @@ fn scan_incremental_inner(
         &walked,
         &album_dirs,
         &raw,
+        &input.tracks,
         &prior.metadata.sides,
         &mut stats,
     );
@@ -1720,14 +1722,17 @@ struct SideRows {
 }
 
 /// Attribute, classify and describe every walked side file. Header facts
-/// are reused from `prior` while the file's stamp is unchanged. Lyrics
-/// (`.lrc`/`.elrc`, and a `.txt` with a track's stem) pair with the track of
-/// the same folder and stem.
+/// are reused from `prior` while the file's stamp is unchanged (a file that
+/// could not be opened is not cached, so it is retried). Lyrics (`.lrc`/
+/// `.elrc`, and a `.txt` with a track's stem) pair with the track of the same
+/// folder and stem, else with the album's only track of that stem (a
+/// `Lyrics/` subfolder); two such tracks (disc folders) leave it unpaired.
 fn side_rows(
     root: &Path,
     walked: &Walked,
     dirs: &AlbumDirs,
     raw: &[RawTrack],
+    tracks: &[TrackInput],
     prior: &HashMap<PathBuf, (FileStamp, SideMeta)>,
     stats: &mut ScanStats,
 ) -> SideRows {
@@ -1741,6 +1746,14 @@ fn side_rows(
             ))
         })
         .collect();
+    // (album, stem) -> its track, `None` when several tracks share the stem.
+    let mut album_stems: HashMap<(u32, String), Option<u32>> = HashMap::new();
+    for (i, r) in raw.iter().enumerate() {
+        album_stems
+            .entry((tracks[i].album, file_stem(&r.path).to_lowercase()))
+            .and_modify(|e| *e = None)
+            .or_insert(Some(i as u32));
+    }
     let mut out = SideRows {
         rows: Vec::new(),
         cache: HashMap::new(),
@@ -1753,10 +1766,12 @@ fn side_rows(
         };
         let rel = normalize_rel(p.strip_prefix(&album_root).unwrap_or(p));
         let class = soul_audio_tags::side::classify(&rel);
+        let stem = file_stem(p).to_lowercase();
         let paired = p
             .parent()
-            .and_then(|d| stems.get(&(d, file_stem(p).to_lowercase())))
-            .copied();
+            .and_then(|d| stems.get(&(d, stem.clone())))
+            .copied()
+            .or_else(|| album_stems.get(&(album, stem)).copied().flatten());
         let kind = match class.kind {
             SideKind::Info if class.info == Some(InfoKind::Txt) && paired.is_some() => {
                 SideKind::Lyrics
@@ -1764,15 +1779,24 @@ fn side_rows(
             k => k,
         };
         let meta = match prior.get(p) {
-            Some((s, m)) if s == stamp => *m,
+            Some((s, m)) if s == stamp => Some(*m),
             _ if sidefiles::has_header(kind) => {
                 stats.side_headers_read += 1;
                 stats.files_opened += 1;
                 sidefiles::read_meta(p, kind, class.info)
             }
-            _ => SideMeta::default(),
+            _ => Some(SideMeta::default()),
         };
-        out.cache.insert(p.clone(), (*stamp, meta));
+        let meta = match meta {
+            Some(m) => {
+                out.cache.insert(p.clone(), (*stamp, m));
+                m
+            }
+            None => SideMeta {
+                info: class.info,
+                ..SideMeta::default()
+            },
+        };
         out.rows.push(SideFileInput {
             album,
             name: rel,

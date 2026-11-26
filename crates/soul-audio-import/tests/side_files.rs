@@ -239,3 +239,218 @@ fn side_headers_are_read_once_per_stamp() {
     let again = scan_incremental(&r, &warm.cache, 2, &mut |_| {}).unwrap();
     assert_eq!(again.stats.side_headers_read, 1);
 }
+
+// ---- Fix round 1 ----
+
+fn named(rdr: &impl Catalog, album: &str) -> Vec<(String, SideKind, SideRole, u8, SideDetail)> {
+    rows(rdr, album_named(rdr, album))
+}
+
+fn track_named(rdr: &impl Catalog, folder_tail: &str, file: &str) -> u32 {
+    (0..rdr.track_count())
+        .find(|&t| {
+            let mut b = [0u8; 128];
+            let n = rdr.file_name(t, &mut b).unwrap();
+            let f = rdr.track(t).unwrap().folder;
+            let m = rdr.folder_path(f, &mut b[n..]).unwrap();
+            &b[..n] == file.as_bytes() && b[n..n + m].ends_with(folder_tail.as_bytes())
+        })
+        .unwrap()
+}
+
+#[test]
+fn shared_root_subfolders_stay_unattributed_and_lyrics_pair_within_the_album() {
+    let r = tree("fr1-pairing");
+    put(&r, "Loose/Scans/x.jpg", &png(5, 5));
+    put(&r, "Artist/Album A/Lyrics/02 - Two.lrc", b"[00:01.00]two");
+    put(&r, "Artist/Set/CD1/01.flac", &flac("S1", "Set", 7));
+    put(&r, "Artist/Set/CD2/01.flac", &flac("S2", "Set", 8));
+    put(&r, "Artist/Set/CD2/01.lrc", b"[00:01.00]disc two");
+    put(&r, "Artist/Set/Lyrics/01.lrc", b"ambiguous");
+    let out = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    let rdr = reader(write_index(&out.input).unwrap());
+    let a = named(&rdr, "Album A");
+    let two = track_named(&rdr, "Album A", "02 - Two.flac");
+    let lrc = a.iter().find(|r| r.0 == "Lyrics/02 - Two.lrc").unwrap();
+    assert_eq!(
+        lrc.4,
+        SideDetail::Lyrics {
+            track: Some(two),
+            flags: LYRICS_SYNCED
+        },
+        "a Lyrics/ subfolder pairs by stem within the album"
+    );
+    let set = named(&rdr, "Set");
+    let cd2 = track_named(&rdr, "Set/CD2", "01.flac");
+    let find = |n: &str| {
+        set.iter()
+            .find(|r| r.0 == n)
+            .unwrap_or_else(|| panic!("{n}: {set:?}"))
+            .clone()
+    };
+    assert_eq!(
+        find("CD2/01.lrc").4,
+        SideDetail::Lyrics {
+            track: Some(cd2),
+            flags: LYRICS_SYNCED
+        },
+        "the same folder wins"
+    );
+    assert_eq!(
+        find("Lyrics/01.lrc").4,
+        SideDetail::Lyrics {
+            track: None,
+            flags: 0
+        },
+        "two tracks share the stem: unpaired"
+    );
+    assert!(
+        out.input
+            .side_files
+            .iter()
+            .all(|s| !s.name.ends_with("x.jpg")),
+        "a shared root's subfolder is attributed to none"
+    );
+}
+
+#[test]
+fn rows_follow_adds_removes_renames_and_txt_flips() {
+    let r = tree("fr1-changes");
+    let s0 = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    let names = |o: &soul_audio_import::ScanOutcome| -> Vec<String> {
+        let mut v: Vec<String> = o.input.side_files.iter().map(|s| s.name.clone()).collect();
+        v.sort();
+        v
+    };
+    // Add, remove, rename.
+    put(&r, "Artist/Album A/back.png", &png(3, 3));
+    fs::remove_file(r.join("Artist/Album A/notes.txt")).unwrap();
+    fs::rename(
+        r.join("Artist/Album A/booklet.pdf"),
+        r.join("Artist/Album A/Booklet full.pdf"),
+    )
+    .unwrap();
+    let s1 = scan_incremental(&r, &s0.cache, 2, &mut |_| {}).unwrap();
+    let n1 = names(&s1);
+    assert!(n1.contains(&"back.png".to_owned()) && n1.contains(&"Booklet full.pdf".to_owned()));
+    assert!(!n1.contains(&"notes.txt".to_owned()) && !n1.contains(&"booklet.pdf".to_owned()));
+    assert_eq!(
+        s1.stats.side_headers_read, 2,
+        "only the new and the renamed file are read"
+    );
+    // A .txt becomes lyrics when a track with its stem appears, and info again when it goes.
+    put(&r, "Artist/Album A/03 - Three.txt", b"[00:02.00]three");
+    let s2 = scan_incremental(&r, &s1.cache, 2, &mut |_| {}).unwrap();
+    let kind = |o: &soul_audio_import::ScanOutcome| {
+        let s = o
+            .input
+            .side_files
+            .iter()
+            .find(|s| s.name == "03 - Three.txt")
+            .unwrap();
+        (s.kind, s.detail)
+    };
+    assert_eq!(kind(&s2), (SideKind::Info, SideDetail::Info(InfoKind::Txt)));
+    put(
+        &r,
+        "Artist/Album A/03 - Three.flac",
+        &flac("Three", "Album A", 9),
+    );
+    let s3 = scan_incremental(&r, &s2.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(
+        s3.stats.side_headers_read, 0,
+        "the txt's stamp did not change"
+    );
+    let three = s3
+        .input
+        .tracks
+        .iter()
+        .position(|t| t.file_name == "03 - Three.flac")
+        .unwrap() as u32;
+    assert_eq!(
+        kind(&s3),
+        (
+            SideKind::Lyrics,
+            SideDetail::Lyrics {
+                track: Some(three),
+                flags: LYRICS_SYNCED
+            }
+        )
+    );
+    fs::remove_file(r.join("Artist/Album A/03 - Three.flac")).unwrap();
+    let s4 = scan_incremental(&r, &s3.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(kind(&s4), (SideKind::Info, SideDetail::Info(InfoKind::Txt)));
+}
+
+#[test]
+fn discovery_progress_fires_per_listed_directory() {
+    let r = tree("fr1-progress");
+    let mut discovering = 0;
+    let out = scan_incremental(&r, &ScanCache::default(), 2, &mut |p| {
+        if p.phase == soul_audio_import::ScanPhase::Discovering {
+            discovering += 1;
+        }
+    })
+    .unwrap();
+    assert_eq!(discovering, out.stats.dirs_listed);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_cycle_terminates_without_duplicates() {
+    let r = tree("fr1-junction");
+    let link = r.join("Artist/Album A/Scans/loop");
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(r.join("Artist/Album A"))
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J");
+    let out = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    assert_eq!(out.input.side_files.len(), 12);
+    assert_eq!(out.input.tracks.len(), 6);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_side_file_that_cannot_be_opened_is_retried_next_scan() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let r = tree("fr1-locked");
+    let cover = r.join("Artist/Album A/cover.jpg");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&cover)
+        .unwrap();
+    let s0 = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    let dims = |o: &soul_audio_import::ScanOutcome| {
+        o.input
+            .side_files
+            .iter()
+            .find(|s| s.name == "cover.jpg")
+            .unwrap()
+            .detail
+    };
+    assert_eq!(
+        dims(&s0),
+        SideDetail::Image {
+            format: None,
+            width: 0,
+            height: 0
+        }
+    );
+    drop(lock);
+    let s1 = scan_incremental(&r, &s0.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(s1.stats.side_headers_read, 1);
+    assert_eq!(
+        dims(&s1),
+        SideDetail::Image {
+            format: Some(ImageFormat::Png),
+            width: 600,
+            height: 600
+        }
+    );
+}

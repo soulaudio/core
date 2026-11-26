@@ -59,16 +59,14 @@ pub(crate) fn has_header(kind: SideKind) -> bool {
     !matches!(kind, SideKind::Other)
 }
 
-/// Read the header facts for `kind` (one open, bounded reads). An unreadable
-/// file yields the name-derived facts only.
-pub(crate) fn read_meta(path: &Path, kind: SideKind, info: Option<InfoKind>) -> SideMeta {
+/// Read the header facts for `kind` (one open, bounded reads). `None` when
+/// the file cannot be opened (not cached: retried next scan).
+pub(crate) fn read_meta(path: &Path, kind: SideKind, info: Option<InfoKind>) -> Option<SideMeta> {
     let mut meta = SideMeta {
         info,
         ..SideMeta::default()
     };
-    let Ok(file) = std::fs::File::open(path) else {
-        return meta;
-    };
+    let file = std::fs::File::open(path).ok()?;
     match kind {
         SideKind::Image => {
             let mut src = embedded_io_adapters::std::FromStd::new(file);
@@ -90,7 +88,7 @@ pub(crate) fn read_meta(path: &Path, kind: SideKind, info: Option<InfoKind>) -> 
         }
         SideKind::Other => {}
     }
-    meta
+    Some(meta)
 }
 
 /// The row detail from the classification + cached facts. `paired` is the
