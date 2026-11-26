@@ -34,6 +34,9 @@ mod mp4;
 mod ogg;
 #[cfg(feature = "alloc")]
 mod owned;
+/// Retag-stable audio payload regions (the importer hashes them into the
+/// audio key). `no_std`, no-alloc.
+pub mod payload;
 mod riff;
 pub mod side;
 #[cfg(test)]

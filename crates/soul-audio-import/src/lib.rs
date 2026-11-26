@@ -20,6 +20,9 @@ use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
+mod keys;
+
+pub use keys::{KIND_FLAC_MD5, content_key};
 
 /// Extensions the decoders support (lower-cased comparison). Together with
 /// [`KNOWN_AUDIO_WE_DO_NOT_DECODE`] this is exactly
@@ -181,10 +184,14 @@ fn walk(
     Ok(())
 }
 
-fn read_meta(path: &Path) -> Option<(Tags, StreamFacts)> {
+/// Open `path` once: tags + stream facts, then the audio key over the same handle.
+fn read_meta(path: &Path) -> Option<(Tags, StreamFacts, u64)> {
     let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut src = embedded_io_adapters::std::FromStd::new(file);
-    read_owned(&mut src).ok()
+    let (tags, facts) = read_owned(&mut src).ok()?;
+    let key = keys::audio_key(&mut src, len, &facts);
+    Some((tags, facts, key))
 }
 
 /// Dense-id interner for the three entity kinds, preserving first-seen order so
@@ -453,13 +460,24 @@ pub struct RawTrack {
     /// MusicBrainz recording MBID from the tags (empty when untagged) — baked into
     /// the index (v4) as the enrichment join key.
     mbid: String,
+    /// Retag-stable identity of the encoded audio (`keys::audio_key`): FLAC MD5
+    /// (bit 63 set) or XXH3-64 of the audio payload; `0` = no key.
+    audio_key: u64,
+    /// Stored bit depth, `0` when unknown (lossy codecs, untagged headers).
+    bits_per_sample: u8,
+    /// At least one embedded picture.
+    has_art: bool,
+    /// Embedded lyrics (synced or not).
+    has_lyrics: bool,
+    /// The embedded lyrics are time-synced (LRC / SYLT).
+    lyrics_synced: bool,
 }
 
 /// Read + derive one file's [`RawTrack`] — the single file-opening step. Pure
 /// w.r.t. shared state (safe to call from many threads at once). An unreadable /
 /// untagged file degrades to the defaults (never panics), exactly as `scan` did.
 fn extract_raw(path: &Path) -> RawTrack {
-    let (tags, facts) = read_meta(path).unwrap_or_default();
+    let (tags, facts, audio_key) = read_meta(path).unwrap_or_default();
     let title = tags.title.clone().unwrap_or_else(|| file_stem(path));
     let artist_name = tags
         .artist
@@ -524,7 +542,12 @@ fn extract_raw(path: &Path) -> RawTrack {
         sample_rate: facts.sample_rate.unwrap_or(0),
         channels: facts.channels.unwrap_or(0) as u8,
         file_name: leaf_name(path),
+        bits_per_sample: facts.bits_per_sample.unwrap_or(0),
+        has_art: !tags.pictures.is_empty(),
+        has_lyrics: tags.has_lyrics,
+        lyrics_synced: tags.lyrics_synced,
         mbid: tags.musicbrainz_recording_id.unwrap_or_default(),
+        audio_key,
     }
 }
 
@@ -678,7 +701,9 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// The desktop head stores this alongside the serialized cache and compares on load.
 /// v4 (multi-disc albums): `RawTrack` gained `disc_total`, `disc_subtitle`,
 /// `mb_album_id`; `disc_no` became `Option`.
-pub const SCAN_CACHE_VERSION: u32 = 4;
+/// v5 (.soulidx v9): `RawTrack` gained the audio key, bit depth and art/lyrics
+/// flags; later v9 work extends `ScanCache` with `#[serde(default)]` fields.
+pub const SCAN_CACHE_VERSION: u32 = 5;
 
 #[derive(Default, Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1155,6 +1180,47 @@ mod date_tests {
         assert_eq!(raw.release_date, PackedDate::from_year(2015));
         assert_eq!(raw.original_date, PackedDate::new(1973, 8, 7));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_key_survives_a_retag_and_prefers_the_flac_md5() {
+        use crate::keys::KIND_FLAC_MD5;
+        let dir = std::env::temp_dir().join(format!("soul_import_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, comments: &[&str], frames: &[u8]| {
+            let mut b = flac_with_comments(comments);
+            b.extend_from_slice(frames);
+            let p = dir.join(name);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let a = extract_raw(&write("a.flac", &["TITLE=One"], &[0xAB; 4096]));
+        let b = extract_raw(&write(
+            "b.flac",
+            &["TITLE=One, retagged", "ARTIST=Someone"],
+            &[0xAB; 4096],
+        ));
+        let c = extract_raw(&write("c.flac", &["TITLE=One"], &[0xCD; 4096]));
+        assert_ne!(a.audio_key, 0);
+        assert_eq!(a.audio_key & KIND_FLAC_MD5, 0, "zero MD5 → payload hash");
+        assert_eq!(a.audio_key, b.audio_key, "a retag keeps the key");
+        assert_ne!(a.audio_key, c.audio_key, "different audio, different key");
+        assert_eq!(a.bits_per_sample, 16);
+
+        let mut md5 = flac_with_comments(&["TITLE=One"]);
+        md5[26..42].copy_from_slice(&[9u8; 16]); // STREAMINFO MD5 at body offset 18
+        md5.extend_from_slice(&[0xAB; 4096]);
+        let p = dir.join("m.flac");
+        std::fs::write(&p, md5).unwrap();
+        let m = extract_raw(&p);
+        assert_eq!(m.audio_key, KIND_FLAC_MD5 | 0x0909_0909_0909_0909);
+        assert_ne!(crate::content_key(&p).unwrap(), 0);
+
+        // No audio bytes at all: no key (an empty payload must not collide).
+        let e = extract_raw(&write("e.flac", &["TITLE=One"], &[]));
+        assert_eq!(e.audio_key, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
