@@ -34,13 +34,23 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
 3. **One on-disk format, `.soulidx`**, for desktop cache, DAP SD card, and
    server. Fixed-width records → O(1) seek; desktop-baked pre-sorted order
    tables → zero on-device sort; string heap; in-index playlists; `extended.blob`
-   (Tier-2/3) and `art.blob` (1-bit e-ink). The current format is **v8**; the
-   canonical byte layout is the `soul-audio-index` module doc
-   (`crates/soul-audio-index/src/lib.rs`), and the reader is exact-match on the
-   version (any other version reads as an empty catalog; the desktop re-bakes,
-   a remote server and its clients must match). Records only ever grow by
-   **appending** fields so existing offsets never move (v8 appended a per-track
-   `disc_subtitle` and a per-album `disc_count` + MusicBrainz release id).
+   (Tier-2/3) and `art.blob` (1-bit e-ink).
+   The current format is **v9**; the canonical byte layout is the
+   `soul-audio-index` module doc (`crates/soul-audio-index/src/lib.rs`), and the
+   reader is exact-match on the version (any other version reads as an empty
+   catalog; the desktop re-bakes, a remote server and its clients must match).
+   v9 is a layout change, not an append: a 64 B header, a **section directory**
+   (unknown sections are skipped, so optional sections can be added within v9),
+   narrow fixed rows with 2- or 3-byte ids, 5-byte string refs, track records
+   baked in Artist→Album→Disc→Track order (that axis is the identity), and file
+   names stored as a template id when the organizer's own naming rule
+   (`soul_audio_index::names`) reproduces them byte-exactly. **TrackIds are
+   dense positions and are not stable across bakes**: persistent references use
+   the per-root **uid** (`(source_uid, uid)`), which the importer keeps across
+   renames, moves and retags (audio key / journal / MusicBrainz matching);
+   vanished tracks are kept as **ghosts**. Non-audio **side files** (scans,
+   booklets, logs, cues, lyrics) are indexed per album, classified by one rule,
+   `soul_audio_tags::side`, shared with the organizer.
    **Album identity** is `(album root folder, title, MusicBrainz release id)`:
    the album root is a track's folder, or its parent when that folder is a disc
    folder (`CD1`, `Disc 2 - Liyue`, …) below the scan root — one rule,

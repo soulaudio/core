@@ -674,4 +674,34 @@ mod tests {
             "{{Album}} only in the file name"
         );
     }
+
+    #[test]
+    fn index_name_templates_match_the_organizer_renderer() {
+        use soul_audio_index::names::{NameTemplate, render};
+        for (disc, total, track, title) in [
+            (1u32, 1u32, 1u32, "Aria"),
+            (2, 2, 5, "Re: Zero?"),
+            (3, 12, 14, "夜に駆ける."),
+            (1, 1, 7, "  lead space"),
+        ] {
+            let tags = Tags {
+                title: Some(title.into()),
+                track: Some(track),
+                disc: Some(disc),
+                disc_total: Some(total),
+                ..Default::default()
+            };
+            let organizer = Template::new("{DiscPrefix}{TrackNo} - {Title}")
+                .render(&tags, Path::new("x.flac"))
+                .to_string_lossy()
+                .into_owned();
+            let t = if total > 1 {
+                NameTemplate::DiscNnDashTitle
+            } else {
+                NameTemplate::NnDashTitle
+            };
+            let index = render(t, disc as u16, total as u16, track as u16, title, "flac").unwrap();
+            assert_eq!(organizer, index, "{title}");
+        }
+    }
 }

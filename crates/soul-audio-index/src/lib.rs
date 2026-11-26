@@ -122,6 +122,10 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 pub mod collation;
 
+/// File-name rules shared with the organizer (sanitizer, name templates,
+/// extension codes). no_std, no-alloc; owned helpers behind `alloc`.
+pub mod names;
+
 use core::cell::RefCell;
 
 use embedded_io::SeekFrom;

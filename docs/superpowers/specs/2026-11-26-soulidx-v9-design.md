@@ -180,7 +180,7 @@ Consumers migrate path-keyed data to uids in 0b using the scan's path→uid map 
 - Benchmarks with budgets (§5) in CI; no_std/no-alloc reader stays covered by the existing no_alloc tests.
 
 ## 9. Dependencies
-`xxhash-rust` (xxh3, BSL-1.0 / allowed by cargo-deny) for audio/side-file keys, std side only; image header parsing is
+`twox-hash` 2.1 (XXH3-64, **MIT**; `xxhash-rust` is BSL-1.0, which `deny.toml` does not allow) for audio/side-file keys, std side only; image header parsing is
 hand-written (no decoder deps in core). No new deps in the no_std reader.
 
 ## 10. Risks

@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 soul-audio-tags = { path = "../soul-audio-tags", features = ["std"] }
 embedded-io-adapters = { workspace = true, features = ["std"] }
+# The file-name rule is shared with the .soulidx baker/reader (templated names).
+soul-audio-index = { path = "../soul-audio-index", features = ["alloc"] }
 
 [dev-dependencies]
 # organize ∘ import round-trip (tests/multi_disc_e2e.rs). Dev-only: the organizer
