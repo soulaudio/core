@@ -65,7 +65,7 @@ pub mod names;
 mod reader;
 
 pub use layout::MAGIC;
-pub use reader::IndexReader;
+pub use reader::{IndexReader, MAX_FOLDER_DEPTH, MAX_LOCATOR_NAME};
 
 /// The format version this crate reads and writes.
 pub const FORMAT_VERSION: u16 = layout::FORMAT_V9;

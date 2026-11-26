@@ -92,6 +92,12 @@ pub struct IndexReader<S> {
     version: Option<u16>,
 }
 
+/// Deepest folder chain the reader follows (a deeper or cyclic chain is corrupt).
+pub const MAX_FOLDER_DEPTH: usize = 64;
+/// File-name buffer of [`Catalog::resolve_locator`]: the longest legal leaf is
+/// 255 UTF-16 units, at most 765 UTF-8 bytes.
+pub const MAX_LOCATOR_NAME: usize = 1024;
+
 /// `off .. off + len` lies inside a file of `file_len` bytes.
 fn within(off: u64, len: u64, file_len: u64) -> bool {
     off.checked_add(len).is_some_and(|end| end <= file_len)
@@ -299,6 +305,75 @@ impl<S: SeekSource> IndexReader<S> {
     }
 }
 
+impl<S: SeekSource> IndexReader<S> {
+    /// `q` vs the normalized root-relative path of folder `fid`, compared as a
+    /// stream of leaves (root first) through a small stack chunk — no path
+    /// buffer, so a path of any length compares correctly. Same ordering as
+    /// [`cmp_norm`] over the rebuilt path.
+    fn cmp_folder_norm(&self, q: &[u8], fid: FolderId) -> Result<Ordering, CatalogError> {
+        // Leaf-to-root chain of named folders, bounded like `folder_path`.
+        let mut chain = [StrRef::default(); MAX_FOLDER_DEPTH + 1];
+        let (mut n, mut cur) = (0usize, fid);
+        for step in 0.. {
+            if step > MAX_FOLDER_DEPTH {
+                return Err(CatalogError::Corrupt);
+            }
+            let f = self.folder(cur)?;
+            if f.name.len > 0 {
+                chain[n] = f.name;
+                n += 1;
+            }
+            if f.parent == NO_FOLDER {
+                break;
+            }
+            cur = f.parent;
+        }
+        let mut qi = 0usize;
+        let mut step = |k: u8| -> Option<Ordering> {
+            let k = norm_locator_byte(k);
+            match q.get(qi) {
+                Some(&c) if c == k => {
+                    qi += 1;
+                    None
+                }
+                Some(&c) => Some(c.cmp(&k)),
+                None => Some(Ordering::Less),
+            }
+        };
+        let mut chunk = [0u8; 64];
+        for (part, leaf) in chain[..n].iter().rev().enumerate() {
+            if part > 0 {
+                if let Some(o) = step(b'/') {
+                    return Ok(o);
+                }
+            }
+            let mut done = 0u16;
+            while done < leaf.len {
+                let take = (leaf.len - done).min(chunk.len() as u16);
+                let sub = StrRef {
+                    off: leaf
+                        .off
+                        .checked_add(u32::from(done))
+                        .ok_or(CatalogError::Corrupt)?,
+                    len: take,
+                };
+                let got = self.resolve_str(sub, &mut chunk)?;
+                for &b in &chunk[..got] {
+                    if let Some(o) = step(b) {
+                        return Ok(o);
+                    }
+                }
+                done += take;
+            }
+        }
+        Ok(if qi < q.len() {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        })
+    }
+}
+
 /// `q` vs the normalized bytes of `raw`.
 fn cmp_norm(q: &[u8], raw: &[u8]) -> Ordering {
     for (i, &b) in raw.iter().enumerate() {
@@ -477,7 +552,7 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     }
 
     fn folder_path(&self, id: FolderId, buf: &mut [u8]) -> Result<usize, CatalogError> {
-        const MAX_DEPTH: usize = 64;
+        const MAX_DEPTH: usize = MAX_FOLDER_DEPTH;
         let (mut total, mut parts, mut cur) = (0usize, 0usize, id);
         for step in 0.. {
             if step > MAX_DEPTH {
@@ -574,34 +649,36 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         })
     }
 
+    /// Folder paths are compared streaming (any length, up to
+    /// [`MAX_FOLDER_DEPTH`] levels); a file name is rendered into a
+    /// [`MAX_LOCATOR_NAME`]-byte stack buffer, so a track whose name is longer
+    /// (impossible for a legal leaf) or unreadable is skipped — it cannot be
+    /// resolved, and it never hides its siblings.
     fn resolve_locator(&self, key: &str) -> Option<TrackId> {
         let q = key.as_bytes();
         let (qdir, qname) = match q.iter().rposition(|&b| b == b'/') {
             Some(i) => (&q[..i], &q[i + 1..]),
             None => (&q[..0], q),
         };
-        let mut path = [0u8; 1024];
         // Lower bound: the first FOLDER_LOCATOR slot whose normalized path is
         // not below `qdir`. Folders whose paths differ only by case (`Abc` and
         // `abc` on a case-sensitive filesystem) normalize equal and sit next
-        // to each other, so every one of them is scanned from there.
+        // to each other, so every one of them is scanned from there. Paths are
+        // compared streaming, so their length is unbounded.
         let (mut lo, mut hi) = (0u32, self.h.folder_count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let fid = self.id_at(self.sec.folder_loc, mid).ok()?;
-            let n = self.folder_path(fid, &mut path).ok()?;
-            if cmp_norm(qdir, &path[..n]) == Ordering::Greater {
+            if self.cmp_folder_norm(qdir, fid).ok()? == Ordering::Greater {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        // Longest legal leaf: 255 UTF-16 units → at most 765 UTF-8 bytes.
-        let mut name = [0u8; 1024];
+        let mut name = [0u8; MAX_LOCATOR_NAME];
         for slot in lo..self.h.folder_count {
             let fid = self.id_at(self.sec.folder_loc, slot).ok()?;
-            let n = self.folder_path(fid, &mut path).ok()?;
-            if cmp_norm(qdir, &path[..n]) != Ordering::Equal {
+            if self.cmp_folder_norm(qdir, fid).ok()? != Ordering::Equal {
                 break;
             }
             let Ok(f) = self.folder(fid) else { continue };

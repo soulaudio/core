@@ -610,3 +610,43 @@ fn a_subtitled_disc_beyond_the_disc_count_fails_the_bake() {
         Err(BakeError::FieldOverflow { what, index: 1, value: 3 }) if what.starts_with("track.disc_no")
     ));
 }
+
+/// A folder path longer than any fixed buffer (here 1,256 B of nested CJK
+/// leaves under `h`) must not break lookups in unrelated folders — and
+/// resolves itself.
+#[test]
+fn locator_survives_a_very_deep_folder() {
+    let mut input = CatalogInput {
+        artists: vec!["A".into()],
+        genres: vec!["G".into()],
+        albums: vec![album("Al", 0, 2000, 0, 1)],
+        folders: vec![folder("", NO_FOLDER)],
+        ..Default::default()
+    };
+    for (n, c) in ('a'..='o').enumerate() {
+        input.folders.push(folder(&c.to_string(), 0));
+        let file = format!("{c}.flac");
+        input
+            .tracks
+            .push(t(&format!("T{c}"), 0, n as u32 + 1, 1, n as u16, &file));
+    }
+    // 8 nested leaves of 52 CJK chars (156 B) under "h": 1 + 8 × 157 = 1,257 B.
+    let leaf = "深".repeat(52);
+    let (mut path, mut parent) = ("h".to_owned(), 8u32);
+    for _ in 0..8 {
+        path = format!("{path}/{leaf}");
+        input.folders.push(folder(&path, parent));
+        parent = input.folders.len() as u32 - 1;
+    }
+    assert!(path.len() > 1_250);
+    input.tracks.push(t("Deep", 0, parent, 1, 99, "deep.flac"));
+    let rdr = bake(&input);
+    for c in ['i', 'j', 'k', 'a', 'o', 'h'] {
+        let got = rdr.resolve_locator(&format!("{c}/{c}.flac"));
+        assert_eq!(got, Some(id_of(&rdr, &format!("T{c}"))), "{c}");
+    }
+    assert_eq!(
+        rdr.resolve_locator(&format!("{path}/deep.flac")),
+        Some(id_of(&rdr, "Deep"))
+    );
+}
