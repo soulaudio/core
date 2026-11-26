@@ -13,6 +13,9 @@
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
 
+mod side;
+pub use side::{InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
+
 // (The `alloc`/`std` features are reserved for a future desktop in-RAM model +
 // grouping logic; the ports + record shapes here are no-alloc.)
 

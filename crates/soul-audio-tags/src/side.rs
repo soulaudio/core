@@ -1,0 +1,470 @@
+//! Side files: the non-audio files that travel with an album (scans, booklets,
+//! rip logs, cue sheets, lyrics). One classifier for the importer (which
+//! indexes them) and the organizer (which moves them). `no_std`, no-alloc.
+
+use soul_audio_catalog::{InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
+
+use crate::disc_folder;
+
+/// Every audio extension (lower-case): the importer's decodable set plus
+/// formats it recognises but does not decode. A file with one is never a side file.
+pub const AUDIO_EXTS: &[&str] = &[
+    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "dsf",
+    "dff", "mka", "webm", "wv", "caf", "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p",
+    "aifc", "au", "ac3", "dts", "amr",
+];
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "jxl", "avif", "heic",
+];
+const SCAN_DIRS: &[&str] = &[
+    "scans", "scan", "bk", "booklet", "artwork", "artworks", "art", "covers", "cover", "images",
+    "pics",
+];
+const INFO_EXTS: &[(&str, InfoKind)] = &[
+    ("txt", InfoKind::Txt),
+    ("nfo", InfoKind::Nfo),
+    ("log", InfoKind::Log),
+    ("cue", InfoKind::Cue),
+    ("m3u", InfoKind::Playlist),
+    ("m3u8", InfoKind::Playlist),
+    ("accurip", InfoKind::Checksum),
+    ("sfv", InfoKind::Checksum),
+    ("md5", InfoKind::Checksum),
+    ("ffp", InfoKind::Checksum),
+];
+/// Words meaning a generic "this is the cover" (Front unless a specific word appears).
+const GENERIC_FRONT: &[&str] = &["cover", "folder", "albumart", "albumartsmall"];
+const ROLE_WORDS: &[(&str, SideRole)] = &[
+    ("front", SideRole::Front),
+    ("frontcover", SideRole::Front),
+    ("back", SideRole::Back),
+    ("rear", SideRole::Back),
+    ("backcover", SideRole::Back),
+    ("booklet", SideRole::Booklet),
+    ("book", SideRole::Booklet),
+    ("page", SideRole::Booklet),
+    ("pages", SideRole::Booklet),
+    ("cd", SideRole::Medium),
+    ("disc", SideRole::Medium),
+    ("disk", SideRole::Medium),
+    ("dvd", SideRole::Medium),
+    ("vinyl", SideRole::Medium),
+    ("lp", SideRole::Medium),
+    ("label", SideRole::Medium),
+    ("medium", SideRole::Medium),
+    ("tray", SideRole::Tray),
+    ("case", SideRole::Tray),
+    ("obi", SideRole::Obi),
+    ("spine", SideRole::Spine),
+    ("inlay", SideRole::Liner),
+    ("liner", SideRole::Liner),
+    ("insert", SideRole::Liner),
+    ("inside", SideRole::Liner),
+    ("inner", SideRole::Liner),
+    ("sticker", SideRole::Sticker),
+    ("poster", SideRole::Poster),
+    ("matrix", SideRole::Matrix),
+    ("runout", SideRole::Matrix),
+    ("box", SideRole::Box),
+];
+
+/// The extension after the last `.` (none for `.hidden` or no dot).
+pub fn extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some(ext)
+}
+
+pub fn is_audio_ext(ext: &str) -> bool {
+    AUDIO_EXTS.iter().any(|a| a.eq_ignore_ascii_case(ext))
+}
+
+pub fn is_audio_name(name: &str) -> bool {
+    extension(name).is_some_and(is_audio_ext)
+}
+
+/// Hidden (`.`-prefixed: `.DS_Store`, AppleDouble `._x`) or OS junk.
+pub fn is_junk(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+fn contains_ci(hay: &str, needle: &str) -> bool {
+    hay.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// A folder that holds artwork scans (`Scans`, `BK`, `Artwork`, `*dpi*`, …).
+pub fn is_scan_dir(name: &str) -> bool {
+    SCAN_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) || contains_ci(name, "dpi")
+}
+
+pub fn info_kind_of_ext(ext: &str) -> Option<InfoKind> {
+    INFO_EXTS
+        .iter()
+        .find(|(e, _)| e.eq_ignore_ascii_case(ext))
+        .map(|&(_, k)| k)
+}
+
+/// The kind of a side file, by extension.
+pub fn kind_of(name: &str) -> SideKind {
+    let Some(ext) = extension(name) else {
+        return SideKind::Other;
+    };
+    if IMAGE_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+        SideKind::Image
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        SideKind::Pdf
+    } else if ext.eq_ignore_ascii_case("lrc") || ext.eq_ignore_ascii_case("elrc") {
+        SideKind::Lyrics
+    } else if info_kind_of_ext(ext).is_some() {
+        SideKind::Info
+    } else {
+        SideKind::Other
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `needle` as UTF-16LE (each ASCII byte followed by `0`).
+fn find_utf16le(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len() * 2).any(|w| {
+        w.chunks_exact(2)
+            .zip(needle)
+            .all(|(c, &n)| c[0] == n && c[1] == 0)
+    })
+}
+
+fn has_text(hay: &[u8], needle: &[u8]) -> bool {
+    find(hay, needle) || find_utf16le(hay, needle)
+}
+
+/// Refine an info subtype from the file's first bytes (`head`, up to 4 KiB):
+/// EAC / XLD rip logs, a cue sheet saved as `.txt`.
+pub fn refine_info(kind: InfoKind, head: &[u8]) -> InfoKind {
+    if !matches!(kind, InfoKind::Log | InfoKind::Txt) {
+        return kind;
+    }
+    if has_text(head, b"Exact Audio Copy") || has_text(head, b"EAC extraction logfile") {
+        InfoKind::EacLog
+    } else if has_text(head, b"X Lossless Decoder") {
+        InfoKind::XldLog
+    } else if kind == InfoKind::Txt && find(head, b"FILE \"") && find(head, b"TRACK ") {
+        InfoKind::Cue
+    } else {
+        kind
+    }
+}
+
+/// `open` + `mm:ss` anywhere in `t`.
+fn has_stamp(t: &[u8], open: u8) -> bool {
+    t.windows(6).any(|w| {
+        w[0] == open
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && w[3] == b':'
+            && w[4].is_ascii_digit()
+            && w[5].is_ascii_digit()
+    })
+}
+
+/// [`LYRICS_SYNCED`] / [`LYRICS_WORD_SYNC`] bits for a lyrics text.
+pub fn lyrics_flags(text: &[u8]) -> u8 {
+    let mut f = 0;
+    if has_stamp(text, b'[') {
+        f |= LYRICS_SYNCED;
+    }
+    if has_stamp(text, b'<') {
+        f |= LYRICS_WORD_SYNC;
+    }
+    f
+}
+
+fn split_rel(rel: &str) -> (&str, &str) {
+    rel.rsplit_once('/').unwrap_or(("", rel))
+}
+
+fn stem_of(file: &str) -> &str {
+    match file.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => file,
+    }
+}
+
+fn lookup(tok: &str) -> Option<SideRole> {
+    ROLE_WORDS
+        .iter()
+        .find(|(w, _)| w.eq_ignore_ascii_case(tok))
+        .map(|&(_, r)| r)
+}
+
+fn is_generic(tok: &str) -> bool {
+    GENERIC_FRONT.iter().any(|g| g.eq_ignore_ascii_case(tok))
+}
+
+/// The role named in one name: the first specific role word wins; a generic
+/// cover word alone means Front. Tokens are ASCII-alphanumeric runs with
+/// trailing digits dropped (`page03` -> `page`); a plural `s` is tolerated.
+fn role_in(text: &str) -> Option<SideRole> {
+    let mut generic = false;
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let tok = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+        if tok.is_empty() {
+            continue;
+        }
+        let singular = tok
+            .strip_suffix('s')
+            .or_else(|| tok.strip_suffix('S'))
+            .filter(|s| !s.is_empty());
+        if let Some(r) = lookup(tok).or_else(|| singular.and_then(lookup)) {
+            return Some(r);
+        }
+        generic |= is_generic(tok) || singular.is_some_and(is_generic);
+    }
+    generic.then_some(SideRole::Front)
+}
+
+/// Role of an image/PDF at `rel` (relative to the album root): from the file
+/// stem, else from its folders (innermost first; disc folders skipped).
+pub fn role_of(rel: &str) -> SideRole {
+    let (dirs, file) = split_rel(rel);
+    if let Some(r) = role_in(stem_of(file)) {
+        return r;
+    }
+    for comp in dirs.rsplit('/') {
+        if comp.is_empty() || disc_folder::parse(comp).is_some() {
+            continue;
+        }
+        if let Some(r) = role_in(comp) {
+            return r;
+        }
+    }
+    SideRole::Other
+}
+
+fn clamp_disc(n: u16) -> u8 {
+    u8::try_from(n).unwrap_or(u8::MAX)
+}
+
+/// Disc a side file belongs to: the innermost disc folder on its path, else a
+/// disc-folder-shaped stem (`CD3.jpg`), else `0` (whole album).
+pub fn disc_of(rel: &str) -> u8 {
+    let (dirs, file) = split_rel(rel);
+    for comp in dirs.rsplit('/') {
+        if let Some(d) = disc_folder::parse(comp) {
+            return clamp_disc(d.number);
+        }
+    }
+    disc_folder::parse(stem_of(file)).map_or(0, |d| clamp_disc(d.number))
+}
+
+/// Everything the name says about a side file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SideClass {
+    pub kind: SideKind,
+    /// Meaningful for images and PDFs; [`SideRole::Other`] otherwise.
+    pub role: SideRole,
+    /// For [`SideKind::Info`]: the subtype by extension (refine with [`refine_info`]).
+    pub info: Option<InfoKind>,
+    pub disc: u8,
+}
+
+/// Classify the side file at `rel` (relative to its album root, `/`-separated).
+pub fn classify(rel: &str) -> SideClass {
+    let (_, file) = split_rel(rel);
+    let kind = kind_of(file);
+    let role = match kind {
+        SideKind::Image | SideKind::Pdf => role_of(rel),
+        _ => SideRole::Other,
+    };
+    let info = match kind {
+        SideKind::Info => extension(file).and_then(info_kind_of_ext),
+        _ => None,
+    };
+    SideClass {
+        kind,
+        role,
+        info,
+        disc: disc_of(rel),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soul_audio_catalog::{InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
+
+    #[test]
+    fn audio_and_junk_rules_match_the_old_organizer_lists() {
+        assert!(is_audio_name("01.FLAC") && is_audio_name("x.wma") && is_audio_name("a.b.m4a"));
+        assert!(!is_audio_name("Box.cue") && !is_audio_name(".flac") && !is_audio_name("flac"));
+        assert_eq!(AUDIO_EXTS.len(), 31);
+        assert!(
+            is_junk("Thumbs.db")
+                && is_junk("DESKTOP.INI")
+                && is_junk(".DS_Store")
+                && is_junk("._cover.jpg")
+        );
+        assert!(!is_junk("cover.jpg"));
+    }
+
+    #[test]
+    fn scan_dirs() {
+        for d in [
+            "Scans",
+            "scan",
+            "BK",
+            "Booklet",
+            "Artwork",
+            "Artworks",
+            "Art",
+            "Covers",
+            "cover",
+            "Images",
+            "Pics",
+            "Scans 600dpi",
+            "300DPI",
+        ] {
+            assert!(is_scan_dir(d), "{d}");
+        }
+        assert!(!is_scan_dir("CD1") && !is_scan_dir("Bonus"));
+    }
+
+    #[test]
+    fn kinds_by_extension() {
+        for n in [
+            "a.jpg", "a.JPEG", "a.png", "a.webp", "a.gif", "a.bmp", "a.tif", "a.tiff", "a.jxl",
+            "a.avif", "a.heic",
+        ] {
+            assert_eq!(kind_of(n), SideKind::Image, "{n}");
+        }
+        assert_eq!(kind_of("Booklet.PDF"), SideKind::Pdf);
+        assert_eq!(kind_of("01 Intro.lrc"), SideKind::Lyrics);
+        assert_eq!(kind_of("01 Intro.elrc"), SideKind::Lyrics);
+        for n in [
+            "a.txt",
+            "a.nfo",
+            "a.log",
+            "a.cue",
+            "a.m3u",
+            "a.m3u8",
+            "a.accurip",
+            "a.sfv",
+            "a.md5",
+            "a.ffp",
+        ] {
+            assert_eq!(kind_of(n), SideKind::Info, "{n}");
+        }
+        assert_eq!(kind_of("shortcut.url"), SideKind::Other);
+        assert_eq!(kind_of("README"), SideKind::Other);
+        assert_eq!(info_kind_of_ext("M3U8"), Some(InfoKind::Playlist));
+        assert_eq!(info_kind_of_ext("ffp"), Some(InfoKind::Checksum));
+    }
+
+    #[test]
+    fn info_subtype_from_the_header() {
+        assert_eq!(
+            refine_info(
+                InfoKind::Log,
+                b"Exact Audio Copy V1.6 from 23. October 2020"
+            ),
+            InfoKind::EacLog
+        );
+        // EAC writes UTF-16LE with a BOM.
+        let mut utf16 = std::vec![0xFFu8, 0xFE];
+        for b in b"Exact Audio Copy V1.0" {
+            utf16.extend_from_slice(&[*b, 0]);
+        }
+        assert_eq!(refine_info(InfoKind::Log, &utf16), InfoKind::EacLog);
+        assert_eq!(
+            refine_info(InfoKind::Log, b"X Lossless Decoder version 20230627"),
+            InfoKind::XldLog
+        );
+        assert_eq!(refine_info(InfoKind::Log, b"whipper log"), InfoKind::Log);
+        assert_eq!(
+            refine_info(
+                InfoKind::Txt,
+                b"PERFORMER \"A\"\nFILE \"a.flac\" WAVE\n  TRACK 01 AUDIO"
+            ),
+            InfoKind::Cue
+        );
+        assert_eq!(refine_info(InfoKind::Txt, b"liner notes"), InfoKind::Txt);
+        assert_eq!(
+            refine_info(InfoKind::Nfo, b"Exact Audio Copy"),
+            InfoKind::Nfo
+        );
+    }
+
+    #[test]
+    fn lyrics_sync_flags() {
+        assert_eq!(lyrics_flags(b"[ar:Someone]\nplain words"), 0);
+        assert_eq!(lyrics_flags(b"[00:12.34]line"), LYRICS_SYNCED);
+        assert_eq!(
+            lyrics_flags(b"[00:12.34]<00:12.34>w <00:12.90>x"),
+            LYRICS_SYNCED | LYRICS_WORD_SYNC
+        );
+    }
+
+    #[test]
+    fn roles_from_survey_names() {
+        use SideRole::*;
+        for (rel, role) in [
+            ("folder.jpg", Front),
+            ("cover.png", Front),
+            ("Front.jpg", Front),
+            ("Front Cover.jpg", Front),
+            ("Back.jpg", Back),
+            ("Cover Back.jpg", Back),
+            ("rear.png", Back),
+            ("Scans/Booklet 01.jpg", Booklet),
+            ("Scans/Booklet/01.jpg", Booklet),
+            ("Scans/page03.jpg", Booklet),
+            ("BK/obi.jpg", Obi),
+            ("Artwork/Tray.png", Tray),
+            ("Scans/Case.jpg", Tray),
+            ("Scans/CD.jpg", Medium),
+            ("Scans/Disc 2.jpg", Medium),
+            ("Scans/spine.tif", Spine),
+            ("Scans/Inlay.jpg", Liner),
+            ("Scans/inside.jpg", Liner),
+            ("Scans/insert.jpg", Liner),
+            ("sticker.jpg", Sticker),
+            ("poster.jpg", Poster),
+            ("matrix.jpg", Matrix),
+            ("Box Front.jpg", Box),
+            ("CD1/folder.jpg", Front),
+            ("Scans/IMG_0001.jpg", Other),
+            ("Covers/01.jpg", Front),
+            ("booklet.pdf", Booklet),
+        ] {
+            assert_eq!(role_of(rel), role, "{rel}");
+        }
+    }
+
+    #[test]
+    fn disc_numbers_from_folders_then_names() {
+        assert_eq!(disc_of("CD2/folder.jpg"), 2);
+        assert_eq!(disc_of("Disc 1 - Mondstadt/Scans/a.jpg"), 1);
+        assert_eq!(disc_of("Scans/CD3.jpg"), 3);
+        assert_eq!(disc_of("Scans/Front.jpg"), 0);
+    }
+
+    #[test]
+    fn classify_combines_kind_role_info_disc() {
+        let c = classify("CD2/Album.log");
+        assert_eq!(
+            (c.kind, c.role, c.info, c.disc),
+            (SideKind::Info, SideRole::Other, Some(InfoKind::Log), 2)
+        );
+        let c = classify("Scans/Back.jpg");
+        assert_eq!(
+            (c.kind, c.role, c.info, c.disc),
+            (SideKind::Image, SideRole::Back, None, 0)
+        );
+        let c = classify("01 Intro.lrc");
+        assert_eq!((c.kind, c.role), (SideKind::Lyrics, SideRole::Other));
+    }
+}

@@ -21,7 +21,9 @@ use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
 
-/// Extensions the decoders support (lower-cased comparison).
+/// Extensions the decoders support (lower-cased comparison). Together with
+/// [`KNOWN_AUDIO_WE_DO_NOT_DECODE`] this is exactly
+/// `soul_audio_tags::side::AUDIO_EXTS`, pinned by a test.
 ///
 /// Every entry here is also gated on its decoder actually being compiled in —
 /// see [`is_supported`], which is what `"aac"` depends on.
@@ -34,7 +36,8 @@ const SUPPORTED: &[&str] = &[
 /// silently dropping files — a user whose `.wma` rips vanish has no way to tell
 /// a deliberate limitation from a broken scan.
 ///
-/// Best-effort and deliberately short: the point is to name the common cases,
+/// Together with [`SUPPORTED`] this is exactly `soul_audio_tags::side::AUDIO_EXTS`
+/// (pinned by a test). Best-effort and deliberately short: the point is to name the common cases,
 /// not to enumerate every container in existence. Anything not here (artwork,
 /// cue sheets, text) is simply not audio and is never mentioned.
 const KNOWN_AUDIO_WE_DO_NOT_DECODE: &[&str] = &[
@@ -1284,6 +1287,20 @@ mod pool_tests {
 #[cfg(test)]
 mod supported_tests {
     use super::*;
+
+    #[test]
+    fn every_listed_extension_is_shared_audio() {
+        for ext in SUPPORTED.iter().chain(KNOWN_AUDIO_WE_DO_NOT_DECODE) {
+            assert!(
+                soul_audio_tags::side::is_audio_ext(ext),
+                "{ext} missing from AUDIO_EXTS"
+            );
+        }
+        assert_eq!(
+            SUPPORTED.len() + KNOWN_AUDIO_WE_DO_NOT_DECODE.len(),
+            soul_audio_tags::side::AUDIO_EXTS.len()
+        );
+    }
 
     /// A skipped file must be reported with a reason a user can act on, grouped
     /// by extension so a library of thousands yields a sentence, not a list.

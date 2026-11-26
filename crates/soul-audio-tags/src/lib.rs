@@ -34,6 +34,7 @@ mod ogg;
 #[cfg(feature = "alloc")]
 mod owned;
 mod riff;
+pub mod side;
 #[cfg(test)]
 pub(crate) mod testfix;
 mod util;
