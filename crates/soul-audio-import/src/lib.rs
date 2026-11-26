@@ -812,6 +812,12 @@ pub struct Identity {
     /// the index's move journal.
     #[cfg_attr(feature = "serde", serde(default))]
     moves_log: std::collections::VecDeque<(String, String)>,
+    /// The highest uid ever issued (live, ghosted, purged, displaced or
+    /// retired). `next_uid` is floored by it on every scan, so a uid that
+    /// left the identity (purge, relink) can never be minted again even if
+    /// the counter is stale or lost.
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_issued: u32,
 }
 
 impl Identity {
@@ -844,13 +850,14 @@ impl Identity {
     /// A fresh uid. `u32::MAX` is never handed out: once the counter reaches
     /// it the scan fails rather than reuse a uid.
     fn mint(&mut self) -> std::io::Result<u32> {
-        let u = self.next_uid.max(1);
+        let u = self.next_uid.max(self.max_issued.saturating_add(1)).max(1);
         if u == u32::MAX {
             return Err(std::io::Error::other(
                 "scan cache: uid space exhausted (delete the cache to re-mint)",
             ));
         }
         self.next_uid = u + 1;
+        self.max_issued = self.max_issued.max(u);
         Ok(u)
     }
 }
@@ -1055,7 +1062,9 @@ pub struct ScanOutcome {
     pub moves: Vec<Move>,
     /// Uids of the tracks this scan turned into ghosts.
     pub ghosts: Vec<u32>,
-    /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
+    /// Older ghosts matched to a path again (by any rule, the journal
+    /// included): `(uid, new path)`, sorted. These are not in `moves`; they
+    /// are in the baked move journal.
     pub relinked: Vec<(u32, PathBuf)>,
     /// Move-journal entries that could not be applied (old path unknown, new
     /// path absent, or already claimed), chains collapsed. Never fatal.
@@ -1274,14 +1283,22 @@ fn scan_incremental_inner(
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut to_extract: Vec<PathBuf> = Vec::new();
+    // Paths the move journal names are re-read even when their stamp is
+    // unchanged: a same-size swap by rename keeps both mtimes.
+    let (journal, journal_mark) = journal::read(root);
+    let named: HashSet<&Path> = journal
+        .iter()
+        .flat_map(|(o, n)| [o.as_path(), n.as_path()])
+        .collect();
     for (p, stamp) in &current {
+        let forced = named.contains(p.as_path());
         match pmeta.get(p) {
-            Some(e) if e.stamp == *stamp => {} // unchanged → reuse the cached RawTrack
+            Some(e) if e.stamp == *stamp && !forced => {} // unchanged → reuse the cached RawTrack
             Some(_) => changed.push(p.clone()),
             None if pid.tracks.contains_key(p) => changed.push(p.clone()),
             None => added.push(p.clone()),
         }
-        if pmeta.get(p).is_none_or(|e| e.stamp != *stamp) {
+        if forced || pmeta.get(p).is_none_or(|e| e.stamp != *stamp) {
             to_extract.push(p.clone());
         }
     }
@@ -1323,8 +1340,11 @@ fn scan_incremental_inner(
     // 4. Identity: the uid counter, then vanished × arrived reconciliation.
     let mut id = Identity {
         source_uid: pid.source_uid,
-        next_uid: pid.next_uid.max(pid.max_uid().saturating_add(1)),
+        next_uid: pid
+            .next_uid
+            .max(pid.max_uid().max(pid.max_issued).saturating_add(1)),
         moves_log: pid.moves_log.clone(),
+        max_issued: pid.max_issued.max(pid.max_uid()),
         ..Identity::default()
     };
     if id.source_uid == 0 && !prior.ephemeral {
@@ -1378,20 +1398,11 @@ fn scan_incremental_inner(
             mbid: &raw[i].mbid,
         })
         .collect();
-    let (journal, journal_mark) = journal::read(root);
-    let matched = identity::reconcile(&gone, &arrived, &journal);
-    let applied: HashSet<(&Path, &Path)> = matched
-        .iter()
-        .filter(|m| m.rule == MatchRule::Journal)
-        .map(|m| (gone[m.gone].path, arrived[m.arrived].path))
-        .collect();
-    let journal_ignored: Vec<(PathBuf, PathBuf)> = identity::collapse(&journal)
-        .into_iter()
-        .filter(|(o, n)| !applied.contains(&(o.as_path(), n.as_path())))
-        .collect();
+    let (matched, _, journal_ignored) = identity::reconcile_report(&gone, &arrived, &journal);
 
     let mut inherited: Vec<Option<(u32, u32)>> = vec![None; current.len()];
     let (mut moves, mut relinked) = (Vec::new(), Vec::new());
+    let mut ghost_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut ghost_taken = vec![false; pid.ghosts.len()];
     let mut gone_taken = vec![false; gone_entries.len()];
     for m in &matched {
@@ -1411,6 +1422,7 @@ fn scan_incremental_inner(
             let gh = &pid.ghosts[m.gone - gone_entries.len()];
             ghost_taken[m.gone - gone_entries.len()] = true;
             inherited[at] = Some((gh.uid, gh.album_uid));
+            ghost_moves.push((gh.path.clone(), new.clone()));
             relinked.push((gh.uid, new));
         }
     }
@@ -1563,9 +1575,16 @@ fn scan_incremental_inner(
     input.ghosts = ghost_inputs(&id.ghosts, &input, root);
     moves.sort_by(|a, b| a.new.cmp(&b.new));
     relinked.sort();
-    for m in &moves {
+    // The baked journal records every move, ghost relinks included.
+    let mut logged: Vec<(&Path, &Path)> = moves
+        .iter()
+        .map(|m| (m.old.as_path(), m.new.as_path()))
+        .chain(ghost_moves.iter().map(|(o, n)| (o.as_path(), n.as_path())))
+        .collect();
+    logged.sort_by(|a, b| a.1.cmp(b.1));
+    for (o, n) in logged {
         id.moves_log
-            .push_back((locator_key(root, &m.old), locator_key(root, &m.new)));
+            .push_back((locator_key(root, o), locator_key(root, n)));
     }
     while id.moves_log.len() > soul_audio_index::build::JOURNAL_CAP {
         id.moves_log.pop_front();
@@ -1606,11 +1625,14 @@ fn locator_key(root: &Path, p: &Path) -> String {
 }
 
 /// Forget ghosts for good (an explicit user action); returns how many were
-/// dropped. Uids are never reused: the counter is untouched.
+/// dropped. Purged uids are never reissued ([`Identity`] remembers the highest
+/// uid it ever issued).
 pub fn purge_ghosts(cache: &mut ScanCache, uids: &[u32]) -> usize {
-    let before = cache.identity.ghosts.len();
-    cache.identity.ghosts.retain(|g| !uids.contains(&g.uid));
-    before - cache.identity.ghosts.len()
+    let id = &mut cache.identity;
+    id.max_issued = id.max_issued.max(id.max_uid());
+    let before = id.ghosts.len();
+    id.ghosts.retain(|g| !uids.contains(&g.uid));
+    before - id.ghosts.len()
 }
 
 /// Why a [`relink`] was refused.
@@ -1620,19 +1642,25 @@ pub enum RelinkError {
     UnknownGhost(u32),
     /// The cache holds no live track at this path.
     UnknownPath(PathBuf),
-    /// A live track already carries the ghost's uid (relinking would
-    /// duplicate it): the path of that track.
+    /// A live track elsewhere already carries the ghost's uid (relinking would
+    /// duplicate it): that track's path.
     UidInUse(PathBuf),
 }
 
 /// Give the live track at `path` the identity of ghost `ghost_uid` (the user
-/// says they are the same recording). The uid the path held before is retired
-/// (the counter never reissues it); the ghost is consumed. Uids stay unique:
-/// a ghost whose uid some live track already carries is refused.
+/// says they are the same recording). The ghost is consumed. The uid the path
+/// held before is not destroyed: it becomes a ghost at that path with the
+/// track's snapshot (so it can be relinked elsewhere or purged), and is
+/// returned. Uids stay unique: a ghost whose uid another live track already
+/// carries is refused.
 ///
 /// # Errors
 /// See [`RelinkError`]; the cache is unchanged on error.
-pub fn relink(cache: &mut ScanCache, ghost_uid: u32, path: &Path) -> Result<(), RelinkError> {
+pub fn relink(
+    cache: &mut ScanCache,
+    ghost_uid: u32,
+    path: &Path,
+) -> Result<Option<u32>, RelinkError> {
     let id = &mut cache.identity;
     let gi = id
         .ghosts
@@ -1649,11 +1677,29 @@ pub fn relink(cache: &mut ScanCache, ghost_uid: u32, path: &Path) -> Result<(), 
     {
         return Err(RelinkError::UidInUse(p.clone()));
     }
+    id.max_issued = id.max_issued.max(id.max_uid());
     let g = id.ghosts.remove(gi);
     let t = id.tracks.get_mut(path).expect("checked above");
+    let old = t.clone();
     t.uid = g.uid;
     t.album_uid = g.album_uid;
-    Ok(())
+    let displaced = (old.uid != 0 && old.uid != g.uid).then_some(old.uid);
+    if let Some(uid) = displaced {
+        id.ghosts.push(Ghost {
+            uid,
+            album_uid: old.album_uid,
+            audio_key: old.audio_key,
+            duration_ms: old.duration_ms,
+            mbid: old.mbid,
+            path: path.to_path_buf(),
+            missing_since_s: now_s(),
+            reason: GhostReason::Missing,
+            title: old.title,
+            artist: old.artist,
+            album: old.album,
+        });
+    }
+    Ok(displaced)
 }
 
 /// Album uids by majority: every prior album uid goes to the new album holding
@@ -1743,6 +1789,64 @@ mod uid_tests {
         let mut v: Vec<u32> = o.input.tracks.iter().map(|t| t.uid).collect();
         v.sort_unstable();
         v
+    }
+
+    #[test]
+    fn relink_refuses_a_uid_another_live_track_carries() {
+        let root = lib("inuse", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (p0, p1) = (root.join("00.flac"), root.join("01.flac"));
+        // A crafted identity: a ghost whose uid p1 still carries.
+        let mut c = s0.cache.clone();
+        let u1 = c.uid_of(&p1).unwrap();
+        c.identity.ghosts.push(Ghost {
+            uid: u1,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            missing_since_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+        });
+        let before = c.identity.clone();
+        assert_eq!(relink(&mut c, u1, &p0), Err(RelinkError::UidInUse(p1)));
+        assert_eq!(c.identity, before, "a refused relink changes nothing");
+    }
+
+    #[test]
+    fn a_lost_counter_never_reissues_a_purged_or_displaced_uid() {
+        let root = lib("issued", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        let top = c.identity.max_uid();
+        // A ghost holding a uid above everything else, purged, then the
+        // counter is lost entirely.
+        c.identity.ghosts.push(Ghost {
+            uid: top + 5000,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            missing_since_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+        });
+        assert_eq!(purge_ghosts(&mut c, &[top + 5000]), 1);
+        c.identity.next_uid = 0;
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/complex.flac"),
+            root.join("09.flac"),
+        )
+        .unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert!(s1.cache.uid_of(&root.join("09.flac")).unwrap() > top + 5000);
     }
 
     #[test]

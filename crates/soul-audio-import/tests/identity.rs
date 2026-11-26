@@ -572,9 +572,13 @@ fn purge_and_manual_relink() {
     let rerip = r.join("A/01 (re-rip).flac");
     let displaced = s2.cache.uid_of(&rerip).unwrap();
     let mut c = s2.cache.clone();
-    relink(&mut c, u1, &rerip).unwrap();
+    assert_eq!(relink(&mut c, u1, &rerip), Ok(Some(displaced)));
     assert_eq!(c.uid_of(&rerip), Some(u1));
-    assert!(c.ghosts().is_empty());
+    // The displaced uid is kept as a ghost, not destroyed.
+    assert_eq!(
+        c.ghosts().iter().map(|g| g.uid).collect::<Vec<_>>(),
+        [displaced]
+    );
     assert_eq!(
         relink(&mut c, 12_345, &r.join("A/02.flac")),
         Err(RelinkError::UnknownGhost(12_345))
@@ -610,4 +614,222 @@ fn relink_refuses_unknown_paths_and_consumes_the_ghost() {
         relink(&mut c, u1, &r.join("A/02.flac")),
         Err(RelinkError::UnknownGhost(u1))
     );
+}
+
+// ---- Fix round 1 ----
+
+#[test]
+fn concurrent_recorders_and_truncates_lose_nothing() {
+    let r = root("journal-lock");
+    let truncated = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (r, done) = (&r, &done);
+            s.spawn(move || {
+                for i in 0..25 {
+                    let (o, n) = (format!("A{t}/{i}.flac"), format!("B{t}/{i}.flac"));
+                    journal::record(r, &[(&o, &n)]).unwrap();
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        s.spawn(|| {
+            while done.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                let m = scan(&r, &ScanCache::default()).journal_mark;
+                assert!(
+                    journal::truncate(&r, &m).unwrap(),
+                    "journal rewritten under us"
+                );
+                truncated.fetch_add(m.lines(), std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    });
+    let left = fs::read_to_string(journal::path(&r)).unwrap_or_default();
+    assert!(left.is_empty() || left.ends_with('\n'));
+    assert!(
+        left.lines().all(|l| l.split('\t').count() == 2),
+        "corrupt line in {left:?}"
+    );
+    assert_eq!(
+        truncated.load(std::sync::atomic::Ordering::SeqCst) + left.lines().count(),
+        100,
+        "an entry was lost or duplicated"
+    );
+}
+
+/// Swap the contents of `A/x` and `A/y` on disk through a temp path; returns
+/// the uids `(x_content, y_content)` and the scan after the swap.
+fn swapped(
+    tag: &str,
+    journal_entries: Option<&[(&str, &str)]>,
+) -> (u32, u32, ScanOutcome, PathBuf) {
+    let r = root(tag);
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    put(&r, "A/y.flac", &flac("Yyyyyy", "A", 2, 4));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    mv(&r, "A/x.flac", "A/t.flac");
+    mv(&r, "A/y.flac", "A/x.flac");
+    mv(&r, "A/t.flac", "A/y.flac");
+    if let Some(e) = journal_entries {
+        journal::record(&r, e).unwrap();
+    }
+    let s1 = scan(&r, &s0.cache);
+    (ux, uy, s1, r)
+}
+
+#[test]
+fn a_journal_swap_cycle_is_sequential_and_never_pins_the_wrong_audio() {
+    // No journal: the audio keys find the swap.
+    let (ux, uy, s, r) = swapped("cycle-none", None);
+    assert_eq!((uid(&s, &r, "A/y.flac"), uid(&s, &r, "A/x.flac")), (ux, uy));
+    // A naive simultaneous record (x->y, y->x) read sequentially is a no-op
+    // chain x->x: dropped and reported, the result is the same as no journal.
+    let (ux, uy, s, r) = swapped(
+        "cycle-naive",
+        Some(&[("A/x.flac", "A/y.flac"), ("A/y.flac", "A/x.flac")]),
+    );
+    assert_eq!((uid(&s, &r, "A/y.flac"), uid(&s, &r, "A/x.flac")), (ux, uy));
+    assert!(!s.journal_ignored.is_empty());
+    // The same swap recorded through a temp path is exact.
+    let (ux, uy, s, r) = swapped(
+        "cycle-tmp",
+        Some(&[
+            ("A/x.flac", "A/t.flac"),
+            ("A/y.flac", "A/x.flac"),
+            ("A/t.flac", "A/y.flac"),
+        ]),
+    );
+    assert_eq!((uid(&s, &r, "A/y.flac"), uid(&s, &r, "A/x.flac")), (ux, uy));
+    assert!(s.moves.iter().all(|m| m.rule == MatchRule::Journal) && s.moves.len() == 2);
+    assert!(s.journal_ignored.is_empty());
+}
+
+#[test]
+fn a_stale_applied_prefix_does_not_hide_a_later_move() {
+    let r = root("journal-stale");
+    put(&r, "A/a.flac", &flac("X", "A", 1, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let ua = uid(&s0, &r, "A/a.flac");
+    mv(&r, "A/a.flac", "B/b.flac");
+    journal::record(&r, &[("A/a.flac", "B/b.flac")]).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(uid(&s1, &r, "B/b.flac"), ua);
+    // The identity was persisted, the process died before truncating; then the
+    // organizer moved b -> c and re-encoded (only the journal links them).
+    fs::remove_file(r.join("B/b.flac")).unwrap();
+    put(&r, "C/c.flac", &flac("X", "A", 3, 5));
+    journal::record(&r, &[("B/b.flac", "C/c.flac")]).unwrap();
+    let s2 = scan(&r, &s1.cache);
+    assert_eq!(uid(&s2, &r, "C/c.flac"), ua);
+    assert_eq!(s2.moves[0].rule, MatchRule::Journal);
+    assert_eq!(
+        s2.journal_ignored.len(),
+        1,
+        "the stale A->B line is reported"
+    );
+}
+
+#[test]
+fn journal_paths_are_re_read_even_when_their_stamps_did_not_change() {
+    let r = root("journal-stamp");
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    put(&r, "A/y.flac", &flac("Y", "A", 2, 3)); // same size as x
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for f in ["A/x.flac", "A/y.flac"] {
+        fs::File::options()
+            .write(true)
+            .open(r.join(f))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    mv(&r, "A/x.flac", "A/t.flac");
+    mv(&r, "A/y.flac", "A/x.flac");
+    mv(&r, "A/t.flac", "A/y.flac");
+    journal::record(
+        &r,
+        &[
+            ("A/x.flac", "A/t.flac"),
+            ("A/y.flac", "A/x.flac"),
+            ("A/t.flac", "A/y.flac"),
+        ],
+    )
+    .unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "A/y.flac"), uid(&s1, &r, "A/x.flac")),
+        (ux, uy)
+    );
+}
+
+#[test]
+fn a_ghost_relinked_through_the_journal_is_logged_as_a_move() {
+    let r = root("journal-ghost");
+    put(&r, "A/a.flac", &flac("X", "A", 1, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let ua = uid(&s0, &r, "A/a.flac");
+    fs::remove_file(r.join("A/a.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(s1.cache.ghosts().len(), 1);
+    put(&r, "C/c.flac", &flac("X", "A", 3, 5)); // remastered: only the journal links it
+    journal::record(&r, &[("A/a.flac", "C/c.flac")]).unwrap();
+    let s2 = scan(&r, &s1.cache);
+    assert_eq!(
+        s2.relinked,
+        [(ua, r.join("C/c.flac"))],
+        "ghost relinks are reported in `relinked`, not `moves`"
+    );
+    assert!(s2.moves.is_empty());
+    assert_eq!(uid(&s2, &r, "C/c.flac"), ua);
+    let bytes = write_index(&s2.input).unwrap();
+    assert_eq!(IndexReader::new(SliceSource::new(&bytes)).journal_len(), 1);
+}
+
+#[test]
+fn record_rejects_drive_escapes_and_an_empty_record_writes_nothing() {
+    let r = root("journal-paths");
+    for bad in [
+        "C:x", "a/C:/b", "../x", "/abs", "a//b", "a/./b", "./a", "a\\b", "",
+    ] {
+        assert!(
+            journal::record(&r, &[(bad, "B/x.flac")]).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            journal::record(&r, &[("B/x.flac", bad)]).is_err(),
+            "{bad:?}"
+        );
+    }
+    journal::record(&r, &[]).unwrap();
+    assert!(!journal::path(&r).exists());
+}
+
+#[test]
+fn relink_onto_an_established_track_ghosts_its_old_uid() {
+    let r = root("relink-displace");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (u1, u2) = (uid(&s0, &r, "A/01.flac"), uid(&s0, &r, "A/02.flac"));
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    let mut c = s1.cache.clone();
+    let two = r.join("A/02.flac");
+    assert_eq!(relink(&mut c, u1, &two), Ok(Some(u2)));
+    assert_eq!(c.uid_of(&two), Some(u1));
+    let g = c
+        .ghosts()
+        .iter()
+        .find(|g| g.uid == u2)
+        .expect("displaced uid is a ghost");
+    assert_eq!((g.path.as_path(), g.title.as_str()), (two.as_path(), "Two"));
+    assert!(c.ghosts().iter().all(|g| g.uid != u1));
+    // It survives a scan, and uids stay unique.
+    let s2 = scan(&r, &c);
+    assert_eq!(uid(&s2, &r, "A/02.flac"), u1);
+    assert!(s2.cache.ghosts().iter().any(|g| g.uid == u2));
 }

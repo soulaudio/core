@@ -105,24 +105,58 @@ fn other_extension(a: &Path, b: &Path) -> bool {
     ext(a) != ext(b)
 }
 
-/// `old → new` pairs with chains (`a→b`, `b→c`) collapsed to `a→c`; linear.
-pub(crate) fn collapse(j: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
-    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut tail: HashMap<&Path, usize> = HashMap::new();
-    for (old, new) in j {
-        let i = match tail.remove(old.as_path()) {
-            Some(i) => {
-                out[i].1 = new.clone();
-                i
-            }
-            None => {
-                out.push((old.clone(), new.clone()));
-                out.len() - 1
-            }
+/// `(old, new)` path pairs.
+pub(crate) type PathPairs = Vec<(PathBuf, PathBuf)>;
+
+/// The journal as `(origin, final)` pairs, read **sequentially** like the
+/// renames it logs: `a→b`, `b→c` moves what was at `a` to `c`. `known` says
+/// whether a path held a gone track in the prior state; an entry whose source
+/// is neither known nor produced by an earlier entry is skipped on its own
+/// (reported) without touching the others. A chain that ends where it began
+/// (`x→y`, `y→x`) is a no-op and reported. Returns `(pairs in entry order,
+/// ignored)`. Linear.
+pub(crate) fn resolve_journal(
+    j: &[(PathBuf, PathBuf)],
+    known: impl Fn(&Path) -> bool,
+) -> (PathPairs, PathPairs) {
+    // path → what currently sits there: `Some((origin, entry))` or vacated.
+    let mut holder: HashMap<&Path, Option<(&Path, usize)>> = HashMap::new();
+    let mut ignored = Vec::new();
+    for (i, (old, new)) in j.iter().enumerate() {
+        let origin = match holder.get(old.as_path()) {
+            Some(h) => h.map(|(o, _)| o),
+            None => known(old).then_some(old.as_path()),
         };
-        tail.insert(new, i);
+        let Some(origin) = origin else {
+            ignored.push((old.clone(), new.clone()));
+            continue;
+        };
+        holder.insert(old.as_path(), None);
+        holder.insert(new.as_path(), Some((origin, i)));
     }
-    out
+    let mut pairs: Vec<(usize, &Path, &Path)> = Vec::new();
+    let mut noops: Vec<&Path> = Vec::new();
+    for (&at, h) in &holder {
+        match *h {
+            Some((o, i)) if o != at => pairs.push((i, o, at)),
+            Some((o, _)) => noops.push(o),
+            None => {}
+        }
+    }
+    pairs.sort_by_key(|&(i, ..)| i);
+    noops.sort();
+    ignored.extend(
+        noops
+            .into_iter()
+            .map(|p| (p.to_path_buf(), p.to_path_buf())),
+    );
+    (
+        pairs
+            .into_iter()
+            .map(|(_, o, n)| (o.to_path_buf(), n.to_path_buf()))
+            .collect(),
+        ignored,
+    )
 }
 
 /// How alike two locations are; higher is closer (see the module doc).
@@ -329,6 +363,7 @@ fn linear(
 
 /// One-to-one assignment of `arrived` paths to `gone` tracks, rule by rule
 /// (journal matches in journal order, then each rule's matches by arrival).
+#[cfg(test)]
 pub(crate) fn reconcile(
     gone: &[Gone<'_>],
     arrived: &[Arrived<'_>],
@@ -338,21 +373,34 @@ pub(crate) fn reconcile(
 }
 
 /// [`reconcile`], plus the number of pairs it scored.
+#[cfg(test)]
 pub(crate) fn reconcile_counted(
     gone: &[Gone<'_>],
     arrived: &[Arrived<'_>],
     journal: &[(PathBuf, PathBuf)],
 ) -> (Vec<Matched>, usize) {
+    let (m, scored, _) = reconcile_report(gone, arrived, journal);
+    (m, scored)
+}
+
+/// [`reconcile_counted`], plus the journal entries (chains resolved) that
+/// could not be applied.
+pub(crate) fn reconcile_report(
+    gone: &[Gone<'_>],
+    arrived: &[Arrived<'_>],
+    journal: &[(PathBuf, PathBuf)],
+) -> (Vec<Matched>, usize, PathPairs) {
     let mut st = State {
         g_used: vec![false; gone.len()],
         a_used: vec![false; arrived.len()],
         out: Vec::new(),
         scored: 0,
     };
+    // A live track wins over a ghost at the same path (lower index).
     let by_old: HashMap<&Path, usize> = gone
         .iter()
         .enumerate()
-        .rev() // a live track wins over a ghost at the same path
+        .rev()
         .map(|(i, g)| (g.path, i))
         .collect();
     let by_new: HashMap<&Path, usize> = arrived
@@ -361,12 +409,13 @@ pub(crate) fn reconcile_counted(
         .map(|(i, a)| (a.path, i))
         .collect();
     let mut found = Vec::new();
-    for (old, new) in collapse(journal) {
-        if let (Some(&g), Some(&a)) = (by_old.get(old.as_path()), by_new.get(new.as_path()))
-            && !st.g_used[g]
-            && !st.a_used[a]
-        {
-            st.take(g, a, MatchRule::Journal, &mut found);
+    let (pairs, mut ignored) = resolve_journal(journal, |p| by_old.contains_key(p));
+    for (old, new) in pairs {
+        match (by_old.get(old.as_path()), by_new.get(new.as_path())) {
+            (Some(&g), Some(&a)) if !st.g_used[g] && !st.a_used[a] => {
+                st.take(g, a, MatchRule::Journal, &mut found);
+            }
+            _ => ignored.push((old, new)),
         }
     }
     st.out.append(&mut found);
@@ -405,7 +454,7 @@ pub(crate) fn reconcile_counted(
         |a| stem(a.path),
         true,
     );
-    (st.out, st.scored)
+    (st.out, st.scored, ignored)
 }
 
 #[cfg(test)]

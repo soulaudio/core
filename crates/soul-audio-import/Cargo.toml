@@ -2,7 +2,8 @@
 name = "soul-audio-import"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+# File::lock (journal locking) is stable since 1.89; the desktop toolchain is pinned.
+rust-version = "1.89"
 license.workspace = true
 description = "Desktop-only (std) library scanner: walk a music tree, read tags, intern into a catalog with folder-isolation, and bake a .soulidx index the DAP reads verbatim."
 
