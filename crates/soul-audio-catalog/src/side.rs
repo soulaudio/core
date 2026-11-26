@@ -46,3 +46,8 @@ u8_enum!(
 pub const LYRICS_SYNCED: u8 = 0x01;
 /// Lyrics flag: the text has word timestamps (`<mm:ss`).
 pub const LYRICS_WORD_SYNC: u8 = 0x02;
+
+u8_enum!(
+    /// Image container of a side file (from its header, not its extension).
+    ImageFormat { Jpeg = 1, Png = 2, Webp = 3, Gif = 4, Bmp = 5, Tiff = 6, Jxl = 7, Avif = 8, Heic = 9 }
+);

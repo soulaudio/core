@@ -28,6 +28,7 @@ mod dsf;
 mod id3v2;
 mod locate;
 mod matroska;
+pub mod media_info;
 mod mp3;
 mod mp4;
 mod ogg;

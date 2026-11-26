@@ -68,6 +68,9 @@ const ROLE_WORDS: &[(&str, SideRole)] = &[
     ("box", SideRole::Box),
 ];
 
+/// Most bytes [`refine_info`] and [`lyrics_flags`] look at (callers pass a file's first bytes).
+pub const HEADER_CAP: usize = 4096;
+
 /// The extension after the last `.` (none for `.hidden` or no dot).
 pub fn extension(name: &str) -> Option<&str> {
     let (stem, ext) = name.rsplit_once('.')?;
@@ -143,8 +146,10 @@ fn has_text(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Refine an info subtype from the file's first bytes (`head`, up to 4 KiB):
-/// EAC / XLD rip logs, a cue sheet saved as `.txt`.
+/// EAC / XLD rip logs, a cue sheet saved as `.txt`. Longer input is clamped to
+/// [`HEADER_CAP`] bytes.
 pub fn refine_info(kind: InfoKind, head: &[u8]) -> InfoKind {
+    let head = &head[..head.len().min(HEADER_CAP)];
     if !matches!(kind, InfoKind::Log | InfoKind::Txt) {
         return kind;
     }
@@ -173,6 +178,7 @@ fn has_stamp(t: &[u8], open: u8) -> bool {
 
 /// [`LYRICS_SYNCED`] / [`LYRICS_WORD_SYNC`] bits for a lyrics text.
 pub fn lyrics_flags(text: &[u8]) -> u8 {
+    let text = &text[..text.len().min(HEADER_CAP)];
     let mut f = 0;
     if has_stamp(text, b'[') {
         f |= LYRICS_SYNCED;
@@ -406,6 +412,21 @@ mod tests {
             lyrics_flags(b"[00:12.34]<00:12.34>w <00:12.90>x"),
             LYRICS_SYNCED | LYRICS_WORD_SYNC
         );
+    }
+
+    #[test]
+    fn header_scans_are_capped_at_4_kib() {
+        let mut late = std::vec![b' '; HEADER_CAP];
+        late.extend_from_slice(b"Exact Audio Copy");
+        assert_eq!(refine_info(InfoKind::Log, &late), InfoKind::Log);
+        let mut early = b"Exact Audio Copy".to_vec();
+        early.resize(HEADER_CAP * 2, b' ');
+        assert_eq!(refine_info(InfoKind::Log, &early), InfoKind::EacLog);
+        let mut stamp = std::vec![b'x'; HEADER_CAP];
+        stamp.extend_from_slice(b"[00:12.34]");
+        assert_eq!(lyrics_flags(&stamp), 0);
+        stamp.splice(0..0, *b"[00:01.00]");
+        assert_eq!(lyrics_flags(&stamp), LYRICS_SYNCED);
     }
 
     #[test]
