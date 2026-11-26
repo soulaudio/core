@@ -124,6 +124,98 @@ fn a_format_change_with_the_same_stem_keeps_the_uid() {
     );
 }
 
+fn testdata(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata")
+        .join(name)
+}
+
+#[test]
+fn a_real_re_encode_keeps_the_uid() {
+    let r = root("reencode");
+    fs::create_dir_all(r.join("A")).unwrap();
+    fs::copy(testdata("complex.flac"), r.join("A/01 - Chirp.flac")).unwrap();
+    let s0 = scan(&r, &ScanCache::default());
+    let u = uid(&s0, &r, "A/01 - Chirp.flac");
+    fs::remove_file(r.join("A/01 - Chirp.flac")).unwrap();
+    fs::copy(testdata("complex.mp3"), r.join("A/01 - Chirp.mp3")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "A/01 - Chirp.mp3"), s1.moves[0].rule),
+        (u, MatchRule::FormatChange)
+    );
+}
+
+#[test]
+fn an_unrelated_file_with_the_same_stem_gets_a_fresh_uid() {
+    let r = root("unrelated-stem");
+    put(&r, "A/01.flac", &flac("Long", "A", 1, 200));
+    let s0 = scan(&r, &ScanCache::default());
+    let u = uid(&s0, &r, "A/01.flac");
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    fs::copy(testdata("complex.mp3"), r.join("A/01.mp3")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_ne!(
+        uid(&s1, &r, "A/01.mp3"),
+        u,
+        "a 3 s mp3 is not the 200 s flac"
+    );
+    assert_eq!((s1.moves.len(), s1.ghosts.clone()), (0, vec![u]));
+    // A garbage file (no key, no duration) never inherits the ghost either.
+    fs::remove_file(r.join("A/01.mp3")).unwrap();
+    put(&r, "A/01.ogg", b"not audio at all");
+    let s2 = scan(&r, &s1.cache);
+    assert!(s2.relinked.is_empty() && s2.moves.is_empty());
+    assert_ne!(uid(&s2, &r, "A/01.ogg"), u);
+    // Nor does an unrelated file at the ghost's exact path.
+    put(&r, "A/01.flac", &flac("Other", "A", 9, 200));
+    let s3 = scan(&r, &s2.cache);
+    assert!(s3.relinked.is_empty());
+    assert_ne!(uid(&s3, &r, "A/01.flac"), u);
+}
+
+#[test]
+fn a_renumber_shift_keeps_each_recording_its_uid() {
+    // 02 → 03, then 01 → 02: path 02 now holds another recording.
+    let r = root("shift");
+    put(&r, "A/01.flac", &flac("X", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Y", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/01.flac"), uid(&s0, &r, "A/02.flac"));
+    mv(&r, "A/02.flac", "A/03.flac");
+    mv(&r, "A/01.flac", "A/02.flac");
+    // A rename keeps the mtime and here the size too: touch the size so the
+    // stamp of path 02 is seen to change, as it would for real files.
+    put(&r, "A/02.flac", &flac("X!", "A", 1, 3));
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "A/02.flac"), uid(&s1, &r, "A/03.flac")),
+        (ux, uy)
+    );
+    assert!(s1.ghosts.is_empty());
+}
+
+#[test]
+fn a_name_swap_swaps_the_uids_with_the_audio() {
+    let r = root("swap");
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    put(&r, "A/y.flac", &flac("Yy", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (ux, uy) = (uid(&s0, &r, "A/x.flac"), uid(&s0, &r, "A/y.flac"));
+    mv(&r, "A/x.flac", "A/tmp.flac");
+    mv(&r, "A/y.flac", "A/x.flac");
+    mv(&r, "A/tmp.flac", "A/y.flac");
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "A/y.flac"), uid(&s1, &r, "A/x.flac")),
+        (ux, uy)
+    );
+    assert!(s1.ghosts.is_empty());
+    let mut rules: Vec<MatchRule> = s1.moves.iter().map(|m| m.rule).collect();
+    rules.dedup();
+    assert_eq!(rules, [MatchRule::AudioKey]);
+}
+
 #[test]
 fn duplicate_audio_keeps_each_uid_with_its_name() {
     let r = root("dupes");

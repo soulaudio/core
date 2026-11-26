@@ -2385,6 +2385,7 @@ dependencies = [
  "embedded-io 0.6.1",
  "embedded-io-adapters",
  "serde",
+ "serde_json",
  "soul-audio-catalog",
  "soul-audio-core",
  "soul-audio-index",

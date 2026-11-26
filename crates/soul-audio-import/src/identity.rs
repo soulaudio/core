@@ -1,7 +1,12 @@
 //! Reconciliation: which vanished track (or old ghost) became which newly seen
 //! path. Rules, in order, each a one-to-one assignment: (a) the move journal
 //! (exact old → new), (b) audio key + duration ±1 ms, (c) MusicBrainz recording
-//! id + duration ±1 ms, (d) same folder + same stem with another extension.
+//! id + duration ±1 ms, (d) same folder + same stem with another extension
+//! and a duration within [`FORMAT_CHANGE_TOLERANCE_MS`] (both durations known:
+//! a re-encode pads by tens of ms, an unrelated file with the same stem — or an
+//! unreadable one, duration 0 — must not inherit the uid). Rule (d) never pairs
+//! two paths with the same extension: not a ghost with a new file at its old
+//! path, not a file whose audio was replaced in place.
 //!
 //! The result is a pure function of the inputs **in their given order** (the
 //! importer passes them sorted by path): no `HashMap` iteration order leaks
@@ -21,11 +26,14 @@
 //! 6. a track that vanished in this scan over an older ghost,
 //! 7. then the lower gone index, then the lower arrival index.
 //!
-//! A key with more than [`SCORED_PAIRS_MAX`] candidate pairs (thousands of
-//! copies of one recording, e.g. digital silence) is matched in linear time
-//! instead: each arrival in order takes the best still-free candidate from
-//! hash lookups by exact path, then same folder, then same file name, then
-//! any, preferring vanished tracks over ghosts, then the lower index.
+//! A key with more than [`SCORED_PAIRS_MAX`] candidate pairs (more than ~128
+//! copies of one recording vanished *and* arrived, e.g. digital silence), and
+//! every key once [`SCORED_TOTAL_MAX`] pairs have been scored in this
+//! reconciliation, is matched in linear time instead: each arrival in order
+//! takes the best still-free candidate from hash lookups by exact path, then
+//! same folder, then same file name, then any, preferring vanished tracks
+//! over ghosts, then the lower index. Rule (d) is always scored: its keys
+//! (folder + stem) hold one file per extension, so its buckets stay tiny.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -43,7 +51,8 @@ pub enum MatchRule {
     AudioKey,
     /// Same MusicBrainz recording id, duration within 1 ms.
     Mbid,
-    /// Same folder and stem, another extension (re-encode).
+    /// Same folder and stem, another extension, duration within
+    /// [`FORMAT_CHANGE_TOLERANCE_MS`] (re-encode).
     FormatChange,
 }
 
@@ -76,6 +85,25 @@ pub(crate) struct Matched {
 /// Candidate pairs per key above which the linear fallback replaces the
 /// ranked assignment (which sorts every pair of the key).
 pub(crate) const SCORED_PAIRS_MAX: usize = 1 << 14;
+
+/// Pairs scored across all keys of one reconciliation before every further
+/// audio-key / MBID bucket takes the linear fallback (bounds the sort).
+pub(crate) const SCORED_TOTAL_MAX: usize = 1 << 20;
+
+/// How far a re-encode's duration may drift from the original (lossy
+/// encoders pad: MP3 +42 ms measured; Ogg/Opus/M4A exact).
+pub const FORMAT_CHANGE_TOLERANCE_MS: u32 = 1000;
+
+/// Whether two durations (both known) are the same recording within `tol`.
+fn close(a: u32, b: u32, tol: u32) -> bool {
+    a != 0 && b != 0 && a.abs_diff(b) <= tol
+}
+
+/// Whether two paths carry different extensions (case-insensitive).
+fn other_extension(a: &Path, b: &Path) -> bool {
+    let ext = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_lowercase());
+    ext(a) != ext(b)
+}
 
 /// `old → new` pairs with chains (`a→b`, `b→c`) collapsed to `a→c`; linear.
 fn collapse(j: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
@@ -139,6 +167,8 @@ struct State {
     g_used: Vec<bool>,
     a_used: Vec<bool>,
     out: Vec<Matched>,
+    /// Pairs scored so far (against [`SCORED_TOTAL_MAX`]).
+    scored: usize,
 }
 
 impl State {
@@ -161,7 +191,7 @@ fn pair<K: Hash + Eq>(
     rule: MatchRule,
     gkey: impl Fn(&Gone<'_>) -> Option<K>,
     akey: impl Fn(&Arrived<'_>) -> Option<K>,
-    check_duration: bool,
+    format_change: bool,
 ) {
     // Buckets in first-gone order (deterministic); arrivals join only buckets
     // that have a gone candidate.
@@ -187,15 +217,26 @@ fn pair<K: Hash + Eq>(
             buckets[b].1.push(i);
         }
     }
+    // Audio rules: duration within 1 ms (0 = 0 allowed: the key already
+    // matched). Format change: both known, within the tolerance, and another
+    // extension.
     let fits = |g: usize, a: usize| {
-        !check_duration || gone[g].duration_ms.abs_diff(arrived[a].duration_ms) <= 1
+        let (g, a) = (&gone[g], &arrived[a]);
+        if format_change {
+            close(g.duration_ms, a.duration_ms, FORMAT_CHANGE_TOLERANCE_MS)
+                && other_extension(g.path, a.path)
+        } else {
+            g.duration_ms.abs_diff(a.duration_ms) <= 1
+        }
     };
     let mut found = Vec::new();
     for (gs, arr) in &buckets {
         if arr.is_empty() {
             continue;
         }
-        if gs.len().saturating_mul(arr.len()) <= SCORED_PAIRS_MAX {
+        let n = gs.len().saturating_mul(arr.len());
+        if format_change || (n <= SCORED_PAIRS_MAX && st.scored + n <= SCORED_TOTAL_MAX) {
+            st.scored += n;
             let mut cands: Vec<(Affinity, usize, usize)> = gs
                 .iter()
                 .flat_map(|&g| arr.iter().map(move |&a| (g, a)))
@@ -209,7 +250,7 @@ fn pair<K: Hash + Eq>(
                 }
             }
         } else {
-            linear(gone, arrived, gs, arr, check_duration, st, rule, &mut found);
+            linear(gone, arrived, gs, arr, st, rule, &mut found);
         }
     }
     found.sort_by_key(|m| m.arrived);
@@ -240,19 +281,17 @@ fn front<K: Hash + Eq>(
 
 /// The linear fallback for a huge bucket (see the module doc). Durations are
 /// part of every lookup key (the arrival probes `d - 1`, `d`, `d + 1`), and
-/// each queue entry is popped at most once, so this is O(n) lookups.
-#[allow(clippy::too_many_arguments)]
+/// each queue entry is popped at most once, so this is O(n) lookups. Only the
+/// audio-key and MBID rules (duration ±1 ms) use it.
 fn linear(
     gone: &[Gone<'_>],
     arrived: &[Arrived<'_>],
     gs: &[usize],
     arr: &[usize],
-    check_duration: bool,
     st: &mut State,
     rule: MatchRule,
     found: &mut Vec<Matched>,
 ) {
-    let dur = |d: u32| if check_duration { d } else { 0 };
     let mut order = gs.to_vec();
     order.sort_by_key(|&g| (gone[g].ghost, g));
     let mut exact: HashMap<(&Path, u32), VecDeque<usize>> = HashMap::new();
@@ -260,7 +299,7 @@ fn linear(
     let mut name: HashMap<(Option<&OsStr>, u32), VecDeque<usize>> = HashMap::new();
     let mut any: HashMap<u32, VecDeque<usize>> = HashMap::new();
     for &g in &order {
-        let (p, d) = (gone[g].path, dur(gone[g].duration_ms));
+        let (p, d) = (gone[g].path, gone[g].duration_ms);
         exact.entry((p, d)).or_default().push_back(g);
         folder.entry((p.parent(), d)).or_default().push_back(g);
         name.entry((p.file_name(), d)).or_default().push_back(g);
@@ -268,13 +307,8 @@ fn linear(
     }
     for &a in arr {
         let (p, d) = (arrived[a].path, arrived[a].duration_ms);
-        let ds: Vec<u32> = if check_duration {
-            let mut v = vec![d.saturating_sub(1), d, d.saturating_add(1)];
-            v.dedup();
-            v
-        } else {
-            vec![0]
-        };
+        let mut ds = vec![d.saturating_sub(1), d, d.saturating_add(1)];
+        ds.dedup();
         let used = &st.g_used;
         let pick = front(&mut exact, ds.iter().map(|&d| (p, d)), used, gone)
             .or_else(|| front(&mut folder, ds.iter().map(|&d| (p.parent(), d)), used, gone))
@@ -300,10 +334,20 @@ pub(crate) fn reconcile(
     arrived: &[Arrived<'_>],
     journal: &[(PathBuf, PathBuf)],
 ) -> Vec<Matched> {
+    reconcile_counted(gone, arrived, journal).0
+}
+
+/// [`reconcile`], plus the number of pairs it scored.
+pub(crate) fn reconcile_counted(
+    gone: &[Gone<'_>],
+    arrived: &[Arrived<'_>],
+    journal: &[(PathBuf, PathBuf)],
+) -> (Vec<Matched>, usize) {
     let mut st = State {
         g_used: vec![false; gone.len()],
         a_used: vec![false; arrived.len()],
         out: Vec::new(),
+        scored: 0,
     };
     let by_old: HashMap<&Path, usize> = gone
         .iter()
@@ -334,7 +378,7 @@ pub(crate) fn reconcile(
         MatchRule::AudioKey,
         |g| key(g.audio_key),
         |a| key(a.audio_key),
-        true,
+        false,
     );
     let mb = |s: &str| Some(s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     pair(
@@ -344,7 +388,7 @@ pub(crate) fn reconcile(
         MatchRule::Mbid,
         |g| mb(g.mbid),
         |a| mb(a.mbid),
-        true,
+        false,
     );
     let stem = |p: &Path| {
         Some((
@@ -359,9 +403,9 @@ pub(crate) fn reconcile(
         MatchRule::FormatChange,
         |g| stem(g.path),
         |a| stem(a.path),
-        false,
+        true,
     );
-    st.out
+    (st.out, st.scored)
 }
 
 #[cfg(test)]
@@ -529,6 +573,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_format_change_needs_a_close_nonzero_duration_and_another_extension() {
+        let fc = |gp: &'static str, gd: u32, ghost: bool, ap: &'static str, ad: u32| {
+            pairs(&reconcile(
+                &[g(gp, 1, gd, "", ghost)],
+                &[a(ap, 2, ad, "")],
+                &[],
+            ))
+        };
+        // A re-encode: lossy encoders pad by tens of ms.
+        assert_eq!(
+            fc("r/A/01.flac", 200_000, false, "r/A/01.mp3", 200_042),
+            [(0, 0, MatchRule::FormatChange)]
+        );
+        assert_eq!(
+            fc("r/A/01.flac", 200_000, false, "r/A/01.ogg", 199_000),
+            [(0, 0, MatchRule::FormatChange)]
+        );
+        // An unrelated file that happens to share the stem.
+        assert!(fc("r/A/01.flac", 200_000, false, "r/A/01.mp3", 31_000).is_empty());
+        assert!(fc("r/A/01.flac", 200_000, false, "r/A/01.mp3", 198_999).is_empty());
+        // Unreadable (duration 0) on either side proves nothing.
+        assert!(fc("r/A/01.flac", 0, false, "r/A/01.mp3", 0).is_empty());
+        assert!(fc("r/A/01.flac", 200_000, false, "r/A/01.mp3", 0).is_empty());
+        // Same extension is not a format change — not for a ghost, not for a
+        // file whose audio was replaced in place.
+        assert!(fc("r/A/01.flac", 200_000, true, "r/A/01.flac", 200_000).is_empty());
+        assert!(fc("r/A/01.flac", 200_000, false, "r/A/01.FLAC", 200_000).is_empty());
+        // A ghost re-encoded to another format still relinks.
+        assert_eq!(
+            fc("r/A/01.flac", 200_000, true, "r/A/01.opus", 200_006),
+            [(0, 0, MatchRule::FormatChange)]
+        );
+    }
+
+    #[test]
+    fn scored_pairs_stay_under_a_global_budget() {
+        // 150 keys × 120 copies on each side: every bucket (14,400 pairs) is
+        // under the per-key limit, but scoring them all would sort 2.16 M pairs.
+        let mut fx = Fx {
+            gone: Vec::new(),
+            arrived: Vec::new(),
+        };
+        for k in 0..150u64 {
+            for i in 0..120 {
+                fx.gone.push((
+                    PathBuf::from(format!("r/O{k}/{i}.flac")),
+                    k + 1,
+                    1000,
+                    false,
+                ));
+                fx.arrived
+                    .push((PathBuf::from(format!("r/N{k}/{i}.flac")), k + 1, 1000));
+            }
+        }
+        let (m, scored) = fx.run_counted();
+        assert!(scored <= SCORED_TOTAL_MAX, "{scored} pairs scored");
+        assert_eq!(m.len(), fx.gone.len());
+        assert_one_to_one(&m, fx.gone.len(), fx.arrived.len());
+        for x in &m {
+            assert_eq!(
+                fx.gone[x.gone].0.file_name(),
+                fx.arrived[x.arrived].0.file_name()
+            );
+        }
+    }
+
     /// Owned fixtures for the large cases (`Gone`/`Arrived` borrow).
     struct Fx {
         gone: Vec<(PathBuf, u64, u32, bool)>,
@@ -536,6 +647,9 @@ mod tests {
     }
     impl Fx {
         fn run(&self) -> Vec<Matched> {
+            self.run_counted().0
+        }
+        fn run_counted(&self) -> (Vec<Matched>, usize) {
             let gone: Vec<Gone<'_>> = self
                 .gone
                 .iter()
@@ -557,7 +671,7 @@ mod tests {
                     mbid: "",
                 })
                 .collect();
-            reconcile(&gone, &arrived, &[])
+            reconcile_counted(&gone, &arrived, &[])
         }
     }
 
