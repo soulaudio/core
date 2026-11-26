@@ -736,6 +736,16 @@ pub const SCAN_CACHE_VERSION: u32 = 6;
 /// Version of the persisted [`Identity`]. Bump only for a change to the
 /// identity schema itself — and then migrate it, never discard it: user data
 /// (playlists, loudness, covers, play counts) hangs off these uids.
+///
+/// The **audio-key derivation** (`keys::audio_key`: FLAC MD5 / XXH3-64 of the
+/// payload regions) is part of this schema: recorded keys are compared with
+/// freshly computed ones. A changed derivation is survivable for files that
+/// did not move — a live path whose key no longer matches falls back to its
+/// own identity when the duration is unchanged (±1 ms) — but moves made
+/// across such a change match only by MBID / format change. So changing the
+/// derivation needs either that fallback to suffice or a migration that
+/// rewrites the recorded keys (and an `IDENTITY_VERSION` bump).
+///
 /// v1: `source_uid`, `next_uid`, `path → TrackIdentity`, ghosts.
 pub const IDENTITY_VERSION: u32 = 1;
 
@@ -752,11 +762,35 @@ pub struct TrackIdentity {
     pub duration_ms: u32,
     /// MusicBrainz recording id (empty = untagged).
     pub mbid: String,
+    /// Snapshot for the ghost this track becomes if it vanishes (kept here so
+    /// a ghost made right after a metadata discard still has it).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub title: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub artist: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub album: String,
 }
 
 /// The persisted identity state of one library root ([`IDENTITY_VERSION`]):
 /// its `source_uid`, the uid counter, every live path's [`TrackIdentity`] and
 /// the ghosts. Survives any [`SCAN_CACHE_VERSION`] bump (see there).
+///
+/// **Persisting it.** Write it atomically (temp file + rename) after every
+/// scan and *before* publishing that scan's bake or handing its uids to
+/// anyone: if a bake carrying freshly minted uids is published and the
+/// identity write is then lost, the next scan starts from the older counter
+/// and mints those uids again for other tracks (uid reuse). A lost or
+/// corrupt identity must be treated as gone, never patched from the metadata.
+///
+/// **Losing it.** Loading metadata without an identity
+/// (`ScanCache::from_parts(Identity::default(), metadata)`) is a fresh
+/// library: the next scan mints a **new `source_uid`** and new uids from 1.
+/// That is a new namespace, not a renumbering of the old one: consumers key
+/// user data by `(source_uid, uid)`, detect the reset by a changed
+/// `source_uid` in the bake (`Catalog::source_uid`), and re-attach their data
+/// by other means (path, audio key, MBID) or drop it; they must never read
+/// the new uids as the old ones.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Identity {
@@ -877,19 +911,17 @@ pub struct Move {
 }
 
 /// The reusable scan state: the [`Identity`] (uids, never disposable) and the
-/// [`Metadata`] (re-extractable). An in-memory value; the desktop head
-/// persists the two halves separately ([`into_parts`](Self::into_parts) /
-/// [`from_parts`](Self::from_parts)), each with its own version.
-/// `Default` is empty, which makes the next [`scan_incremental`] a cold full
-/// scan that mints a fresh `source_uid`.
+/// [`Metadata`] (re-extractable). An in-memory value, deliberately **not**
+/// serializable itself: the desktop head persists the two halves separately
+/// ([`into_parts`](Self::into_parts) / [`from_parts`](Self::from_parts)), each
+/// with its own version, so a metadata schema bump can never take the uids
+/// with it. `Default` is empty, which makes the next [`scan_incremental`] a
+/// cold full scan that mints a fresh `source_uid`.
 #[derive(Default, Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScanCache {
     identity: Identity,
-    #[cfg_attr(feature = "serde", serde(default))]
     metadata: Metadata,
     /// One-shot scans (`scan`/`bake`/`export`): no `source_uid` is minted.
-    #[cfg_attr(feature = "serde", serde(skip))]
     ephemeral: bool,
 }
 
@@ -1360,6 +1392,34 @@ fn scan_incremental_inner(
             relinked.push((gh.uid, new));
         }
     }
+    // Fallback: a live path whose audio key changed in place (mp3gain, a
+    // VBR-header fix, a remux, a re-encode with a zero MD5, a new key
+    // derivation) keeps its own identity when the duration is unchanged.
+    // Runs after every rule, so a renumber/swap (keys match elsewhere) wins.
+    // Ghosts never take part: only the live path's own old identity.
+    let mut a_taken = vec![false; arrived_at.len()];
+    for m in &matched {
+        a_taken[m.arrived] = true;
+    }
+    let gone_at: HashMap<&Path, usize> = gone_entries
+        .iter()
+        .enumerate()
+        .map(|(k, (p, _))| (p.as_path(), k))
+        .collect();
+    for (ai, &at) in arrived_at.iter().enumerate() {
+        if a_taken[ai] {
+            continue;
+        }
+        let Some(&k) = gone_at.get(current[at].0.as_path()) else {
+            continue;
+        };
+        let t = gone_entries[k].1;
+        let d = raw[at].duration_ms;
+        if !gone_taken[k] && t.duration_ms != 0 && d != 0 && t.duration_ms.abs_diff(d) <= 1 {
+            gone_taken[k] = true;
+            inherited[at] = Some((t.uid, t.album_uid));
+        }
+    }
     drop(arrived);
     let now = now_s();
     let mut ghosts: Vec<Ghost> = pid
@@ -1375,8 +1435,16 @@ fn scan_incremental_inner(
             continue;
         }
         // The snapshot comes from the old metadata when it is still cached.
+        // The snapshot is kept in the identity; an identity written before
+        // it was (empty strings) falls back to the old metadata.
         let snap = pmeta.get(*p).map(|e| &e.raw);
-        let text = |f: fn(&RawTrack) -> &String| snap.map(f).cloned().unwrap_or_default();
+        let text = |own: &String, f: fn(&RawTrack) -> &String| {
+            if own.is_empty() {
+                snap.map(f).cloned().unwrap_or_default()
+            } else {
+                own.clone()
+            }
+        };
         ghosts.push(Ghost {
             // An entry without a uid (a cache from before uids) still gets one,
             // so the ghost can be listed, relinked and purged.
@@ -1392,9 +1460,9 @@ fn scan_incremental_inner(
             } else {
                 GhostReason::Missing
             },
-            title: text(|r| &r.title),
-            artist: text(|r| &r.artist_name),
-            album: text(|r| &r.album_name),
+            title: text(&t.title, |r| &r.title),
+            artist: text(&t.artist, |r| &r.artist_name),
+            album: text(&t.album, |r| &r.album_name),
         });
     }
 
@@ -1428,6 +1496,9 @@ fn scan_incremental_inner(
                 audio_key: r.audio_key,
                 duration_ms: r.duration_ms,
                 mbid: r.mbid.clone(),
+                title: r.title.clone(),
+                artist: r.artist_name.clone(),
+                album: r.album_name.clone(),
             },
         );
         metadata.entries.insert(
@@ -1687,6 +1758,48 @@ mod uid_tests {
     }
 
     #[test]
+    fn a_changed_key_derivation_plus_a_metadata_bump_keeps_every_uid() {
+        // Every recorded audio key differs from what this build computes (a
+        // new key derivation) and the metadata is gone: each live path falls
+        // back to its own identity by duration, nothing is re-minted.
+        let root = lib("rekey", &["tagged.flac", "arted.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (mut identity, _) = s0.cache.clone().into_parts();
+        for t in identity.tracks.values_mut() {
+            t.audio_key ^= 0x5555;
+        }
+        let next = identity.next_uid;
+        let s1 = scan(&root, &ScanCache::from_parts(identity, Metadata::default())).unwrap();
+        for f in ["00.flac", "01.flac", "02.flac"] {
+            assert_eq!(
+                s1.cache.uid_of(&root.join(f)),
+                s0.cache.uid_of(&root.join(f)),
+                "{f}"
+            );
+        }
+        assert!(s1.ghosts.is_empty() && s1.moves.is_empty());
+        assert_eq!(s1.cache.identity.next_uid, next, "nothing minted");
+        // The keys are rewritten to the new derivation.
+        assert_eq!(s1.cache.identity(), s0.cache.identity());
+    }
+
+    #[test]
+    fn a_ghost_made_right_after_a_metadata_discard_keeps_its_snapshot() {
+        let root = lib("snapshot", &["tagged.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (identity, _) = s0.cache.clone().into_parts();
+        std::fs::remove_file(root.join("01.flac")).unwrap();
+        let s1 = scan(&root, &ScanCache::from_parts(identity, Metadata::default())).unwrap();
+        let g = &s1.cache.ghosts()[0];
+        let r = &s0.cache.metadata.entries[&root.join("01.flac")].raw;
+        assert_eq!(
+            (&g.title, &g.artist, &g.album),
+            (&r.title, &r.artist_name, &r.album_name)
+        );
+        assert!(!g.title.is_empty());
+    }
+
+    #[test]
     fn an_exhausted_counter_fails_the_scan_instead_of_reusing() {
         let root = lib("exhausted", &["tagged.flac"]);
         let mut c = ScanCache::default();
@@ -1711,7 +1824,6 @@ mod serde_tests {
         fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
         assert_serde::<FileStamp>();
         assert_serde::<RawTrack>();
-        assert_serde::<ScanCache>();
         assert_serde::<Identity>();
         assert_serde::<TrackIdentity>();
         assert_serde::<Metadata>();

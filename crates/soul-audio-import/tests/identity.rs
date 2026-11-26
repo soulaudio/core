@@ -175,6 +175,29 @@ fn an_unrelated_file_with_the_same_stem_gets_a_fresh_uid() {
 }
 
 #[test]
+fn an_in_place_payload_edit_with_the_same_duration_keeps_the_uid() {
+    // mp3gain / a VBR-header fix / a remux / a re-encode with a zero MD5:
+    // same path, same tags, same duration, other audio bytes → other key.
+    let r = root("inplace");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 4));
+    let s0 = scan(&r, &ScanCache::default());
+    let (u1, u2) = (uid(&s0, &r, "A/01.flac"), uid(&s0, &r, "A/02.flac"));
+    put(&r, "A/01.flac", &flac("One", "A", 77, 3));
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(
+        (uid(&s1, &r, "A/01.flac"), uid(&s1, &r, "A/02.flac")),
+        (u1, u2)
+    );
+    assert!(s1.ghosts.is_empty() && s1.moves.is_empty());
+    // Another length is another recording: fresh uid, the old one a ghost.
+    put(&r, "A/01.flac", &flac("One", "A", 78, 9));
+    let s2 = scan(&r, &s1.cache);
+    assert_ne!(uid(&s2, &r, "A/01.flac"), u1);
+    assert_eq!(s2.ghosts, vec![u1]);
+}
+
+#[test]
 fn a_renumber_shift_keeps_each_recording_its_uid() {
     // 02 → 03, then 01 → 02: path 02 now holds another recording.
     let r = root("shift");

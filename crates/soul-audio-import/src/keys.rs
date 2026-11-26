@@ -28,6 +28,12 @@ fn nonzero(v: u64) -> u64 {
 /// the audio cannot be located or read, or is empty (an empty payload would
 /// give every such file the same key). Streams through a [`Buffered`] window,
 /// so the many small reads of a page / chunk walk cost few syscalls.
+///
+/// **The derivation is part of the identity schema** (see
+/// `IDENTITY_VERSION`): persisted identities hold keys computed by it, and a
+/// move is recognised by comparing them with fresh ones. Changing it leaves
+/// unmoved files on the same-path duration fallback and loses moves made
+/// across the change, unless a migration rewrites the recorded keys.
 pub(crate) fn audio_key<S: SeekSource>(src: &mut S, len: u64, facts: &StreamFacts) -> u64 {
     if let Some(md5) = &facts.flac_md5 {
         return key_from_md5(md5);
