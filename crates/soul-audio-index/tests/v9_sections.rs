@@ -80,6 +80,7 @@ fn absent_features_cost_no_sections() {
         tag::AUDIO_KEYS,
         tag::ALBUM_UIDS,
         tag::TRACK_MBIDS,
+        tag::ALBUM_MBIDS,
         tag::LOUDNESS,
         tag::SIDE_FILES,
         tag::GHOSTS,
@@ -350,6 +351,47 @@ fn bad_optional_inputs_are_bake_errors() {
         }]
     });
     refused("track.uid", &|i| i.tracks[2].uid = 0);
+    refused("ghost.uid", &|i| i.ghosts = vec![GhostInput::default()]);
+    refused("album.uid", &|i| {
+        i.albums[0].uid = 4;
+        i.albums[1].uid = 4;
+    });
+    let dup = |edit: &dyn Fn(&mut CatalogInput)| {
+        let mut i = base();
+        edit(&mut i);
+        write_index(&i).err().map(|e| e.to_string())
+    };
+    let one_namespace = Some("uid 20 is used by two tracks".to_owned());
+    assert_eq!(
+        dup(&|i| i.ghosts = vec![GhostInput {
+            uid: 20,
+            ..Default::default()
+        }]),
+        one_namespace,
+        "ghost vs live"
+    );
+    let twice = vec![
+        GhostInput {
+            uid: 7,
+            ..Default::default()
+        },
+        GhostInput {
+            uid: 7,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        dup(&|i| i.ghosts = twice.clone()),
+        Some("uid 7 is used by two tracks".to_owned()),
+        "two ghosts"
+    );
+    let mut ok = base();
+    ok.ghosts = vec![GhostInput {
+        uid: 7,
+        ..Default::default()
+    }];
+    ok.albums[0].uid = 20; // album uids are their own namespace
+    write_index(&ok).unwrap();
     assert_eq!(
         BakeError::DuplicateUid { uid: 4 }.to_string(),
         "uid 4 is used by two tracks"

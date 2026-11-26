@@ -116,8 +116,10 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
         let ok = g.folder == NO_FOLDER || (g.folder as usize) < nf;
         chk(ok, "ghost.folder", i, g.folder)?;
     }
+    // One uid namespace for live tracks and ghosts (a ghost is a track that
+    // may come back); album uids are their own namespace.
+    let mut seen = std::collections::HashSet::with_capacity(n + input.ghosts.len());
     if input.tracks.iter().any(|t| t.uid != 0) {
-        let mut seen = std::collections::HashSet::with_capacity(n);
         for (i, t) in input.tracks.iter().enumerate() {
             if t.uid == 0 {
                 return Err(bad("track.uid (0 while other tracks have uids)", i, 0));
@@ -125,6 +127,20 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             if !seen.insert(t.uid) {
                 return Err(BakeError::DuplicateUid { uid: t.uid });
             }
+        }
+    }
+    for (i, g) in input.ghosts.iter().enumerate() {
+        if g.uid == 0 {
+            return Err(bad("ghost.uid (0)", i, 0));
+        }
+        if !seen.insert(g.uid) {
+            return Err(BakeError::DuplicateUid { uid: g.uid });
+        }
+    }
+    let mut album_uids = std::collections::HashSet::new();
+    for (i, a) in input.albums.iter().enumerate() {
+        if a.uid != 0 && !album_uids.insert(a.uid) {
+            return Err(bad("album.uid (duplicate)", i, a.uid));
         }
     }
     Ok(())

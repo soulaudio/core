@@ -4,8 +4,8 @@
 #![cfg(feature = "build")]
 
 use soul_audio_catalog::{
-    BrowseAxis, Catalog, ImageFormat, LYRICS_SYNCED, LoudnessRec, Mbid, NO_FOLDER, PackedDate,
-    SideDetail, SideKind, SideRole, StrRef,
+    BrowseAxis, Catalog, CatalogError, ImageFormat, LYRICS_SYNCED, LoudnessRec, NO_FOLDER,
+    PackedDate, SideDetail, SideKind, SideRole, StrRef,
 };
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
@@ -13,7 +13,7 @@ use soul_audio_index::build::{
     AlbumMeta, CatalogInput, FolderInput, GhostInput, PlaylistInput, SideFileInput, TrackInput,
     write_index,
 };
-use soul_audio_index::layout::{DIR_ENTRY_SIZE, tag};
+use soul_audio_index::layout::{DIR_ENTRY_SIZE, side_cols, side_row, tag};
 
 /// The v9 optional sections the fixture carries (besides the 7b ones).
 const OPTIONAL: [u16; 10] = [
@@ -56,6 +56,7 @@ fn fixture() -> Vec<u8> {
         t("Zeta", 1, 1, 1, "01 - Zeta.flac"),
     ];
     tracks[1].sample_rate = 37_800;
+    tracks[2].sample_rate = 37_800; // two RATES rows: a key can be duplicated
     tracks[1].disc_subtitle = "Second".into();
     tracks[2].title = "L".repeat(300);
     tracks[2].file_name = format!("01 - {}.flac", "L".repeat(300));
@@ -144,6 +145,7 @@ fn fixture() -> Vec<u8> {
         ..Default::default()
     };
     input.albums[0].uid = 50;
+    input.albums[0].mb_album_id = mbid_text(0xA0);
     input.albums[1].mb_album_id = mbid_text(0xA1);
     write_index(&input).unwrap()
 }
@@ -346,58 +348,99 @@ fn a_malformed_optional_section_reads_as_absent_and_the_catalog_survives() {
     );
 }
 
+/// Every binary-searched lookup on `r` agrees with the undamaged `good`
+/// reader or misses — it never answers with another entity's value.
+fn lookups_miss_or_agree(
+    good: &IndexReader<SliceSource<'_>>,
+    r: &IndexReader<SliceSource<'_>>,
+    what: &str,
+) {
+    let mut a = [0u8; 600];
+    let mut g = [0u8; 600];
+    for id in 0..4 {
+        let pairs = [
+            (r.mbid(id).map(|m| m.0), good.mbid(id).map(|m| m.0)),
+            (
+                r.album_mbid(id).map(|m| m.0),
+                good.album_mbid(id).map(|m| m.0),
+            ),
+        ];
+        for (got, want) in pairs {
+            assert!(got.is_none() || got == want, "{what}: id {id}");
+        }
+        let (got, want) = (r.loudness(id), good.loudness(id));
+        assert!(got.is_none() || got == want, "{what}: loudness {id}");
+        if let Ok(t) = r.track(id) {
+            assert_eq!(Ok(t), good.track(id), "{what}: track {id} (rate)");
+        }
+        if let Ok(n) = r.file_name(id, &mut a) {
+            let k = good.file_name(id, &mut g).unwrap();
+            assert_eq!(&a[..n], &g[..k], "{what}: file name {id}");
+        }
+    }
+    for uid in [97, 98, 99, 100, 101] {
+        let (got, want) = (r.id_for_uid(uid), good.id_for_uid(uid));
+        assert!(
+            got.is_none() || got == want,
+            "{what}: uid {uid}: {got:?} vs {want:?}"
+        );
+    }
+}
+
+/// `(off, len)` of section `t`.
+fn section(b: &[u8], t: u16) -> (usize, usize) {
+    let e = dir_entry_offset(b, t);
+    let off = u32::from_le_bytes(b[e + 4..e + 8].try_into().unwrap()) as usize;
+    (off, len_of(b, t) as usize)
+}
+
 #[test]
-fn misordered_lookup_sections_miss_but_never_return_a_wrong_row() {
+fn misordered_or_duplicated_lookup_keys_miss_but_never_return_another_entitys_row() {
     let b = fixture();
     let good = open(&b);
     let w = 2usize;
-    let swap_rows = |c: &mut Vec<u8>, t: u16, row: usize, i: usize, j: usize| {
-        let e = dir_entry_offset(c, t);
-        let off = u32::from_le_bytes(c[e + 4..e + 8].try_into().unwrap()) as usize;
-        for k in 0..row {
-            c.swap(off + i * row + k, off + j * row + k);
-        }
-    };
-    // UID_INDEX out of order: every uid resolves to its own track or to nothing.
-    for (i, j) in [(0, 2), (0, 1), (1, 2)] {
-        let mut c = b.clone();
-        swap_rows(&mut c, tag::UID_INDEX, w, i, j);
-        let r = open(&c);
-        for uid in [98, 99, 100] {
-            let want = good.id_for_uid(uid);
-            let got = r.id_for_uid(uid);
-            assert!(
-                got.is_none() || got == want,
-                "uid {uid}: {got:?} vs {want:?}"
-            );
-        }
-    }
-    // Sparse by-id rows out of order: a hit is always the row for that id.
-    for (t, row) in [(tag::TRACK_MBIDS, w + 16), (tag::LOUDNESS, w + 10)] {
-        let mut c = b.clone();
-        swap_rows(&mut c, t, row, 0, 2);
-        let r = open(&c);
-        for id in 0..3 {
-            if let Some(m) = r.mbid(id) {
-                assert_eq!(Some(m), good.mbid(id));
-            }
-            if let Some(l) = r.loudness(id) {
-                assert_eq!(Some(l), good.loudness(id));
+    // (section, row size, key bytes at the row start); UID_INDEX rows are the key.
+    let keyed = [
+        (tag::UID_INDEX, w, w),
+        (tag::TRACK_MBIDS, w + 16, w),
+        (tag::ALBUM_MBIDS, w + 16, w),
+        (tag::LOUDNESS, w + 10, w),
+        (tag::RATES, w + 4, w),
+    ];
+    for (t, row, key) in keyed {
+        let (off, len) = section(&b, t);
+        let rows = len / row;
+        assert!(rows >= 2, "tag {t:#x} needs two rows");
+        for i in 0..rows {
+            for j in 0..rows {
+                if i == j {
+                    continue;
+                }
+                // Swapped rows (out of order).
+                let mut c = b.clone();
+                for k in 0..row {
+                    c.swap(off + i * row + k, off + j * row + k);
+                }
+                lookups_miss_or_agree(&good, &open(&c), &format!("tag {t:#x} swap {i}<->{j}"));
+                // Row j's key overwritten with row i's (duplicate key; sorted
+                // but not strictly when the rows are adjacent).
+                let mut c = b.clone();
+                c.copy_within(off + i * row..off + i * row + key, off + j * row);
+                lookups_miss_or_agree(&good, &open(&c), &format!("tag {t:#x} key {i}->{j}"));
             }
         }
     }
-    // A duplicated key is still bounded and exact.
-    let mut c = b.clone();
-    let e = dir_entry_offset(&c, tag::TRACK_MBIDS);
-    let off = u32::from_le_bytes(c[e + 4..e + 8].try_into().unwrap()) as usize;
-    c[off + (w + 16)..off + (w + 16) + w].copy_from_slice(&[0, 0]);
-    let r = open(&c);
-    assert_eq!(r.mbid(1), None, "TrackId 1's row now claims id 0");
-    assert!(
-        r.mbid(0)
-            .is_some_and(|m| m == Mbid::parse(&mbid_text(0)).unwrap()
-                || m == Mbid::parse(&mbid_text(1)).unwrap())
-    );
+    // A uid duplicated inside UIDS (the confirm of `id_for_uid`).
+    let (off, len) = section(&b, tag::UIDS);
+    for i in 0..len / 4 {
+        for j in 0..len / 4 {
+            if i != j {
+                let mut c = b.clone();
+                c.copy_within(off + 4 * i..off + 4 * i + 4, off + 4 * j);
+                lookups_miss_or_agree(&good, &open(&c), &format!("UIDS {i}->{j}"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -558,4 +601,23 @@ fn an_empty_library_is_current_and_sweeps_cleanly() {
     .unwrap();
     let r = open(&one_root);
     assert_eq!((r.folder_count(), r.resolve_locator("x.flac")), (1, None));
+}
+
+#[test]
+fn unknown_side_codes_read_as_corrupt() {
+    let b = fixture();
+    let (off, _) = section(&b, tag::SIDE_FILES);
+    let (row, c) = (side_row(2), side_cols(2));
+    // Rows: album 0 = [Back.jpg (Image), Aria.lrc (Lyrics)], album 1 = [info.txt (Info)].
+    for (album, k, col, v) in [(0u32, 0u32, c.fmt, 200u8), (1, 0, c.role, 200)] {
+        let at = off + (album as usize * 2 + k as usize) * row + col;
+        let mut x = b.clone();
+        x[at] = v;
+        let r = open(&x);
+        assert_eq!(
+            r.side_file(album, k),
+            Err(CatalogError::Corrupt),
+            "album {album} col {col}"
+        );
+    }
 }

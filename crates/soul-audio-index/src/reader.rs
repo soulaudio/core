@@ -186,10 +186,14 @@ fn validate<S: SeekSource>(src: &RefCell<S>, h: &Header, file_len: u64) -> Optio
 /// `count × row` sizes; sparse sections hold whole rows, at most one per
 /// entity), but a malformed one is dropped — the feature reads as absent and
 /// the rest of the catalog stays usable. Only O(1) checks run here (the DAP
-/// opens multi-million-track indexes): ordering, which the binary searches
-/// rely on, is verified per lookup instead — a lookup only ever returns the
-/// row whose key it asked for, so a misordered section reads as missing
-/// entries, never as wrong ones, and every search is bounded by its row count.
+/// opens multi-million-track indexes); the ordering the binary searches rely
+/// on is verified per lookup instead: a hit must carry exactly the key asked
+/// for, with strictly smaller / larger keys in the neighbouring rows (for
+/// `UID_INDEX`, the neighbours' `UIDS` values). So reordered or duplicated
+/// keys read as misses, never as another entity's row, and every search is
+/// bounded by its row count. Payload bytes rewritten in place (an MBID, a
+/// loudness value, a uid's own `UIDS` row) can still read back wrong — the
+/// format carries no checksum.
 fn optional_sections(sec: &mut Sections, h: &Header) {
     let w = usize::from(h.id_width);
     let exact = |s: Sec, count: u32, row: usize| u64::from(s.len) == u64::from(count) * row as u64;
@@ -348,7 +352,9 @@ impl<S: SeekSource> IndexReader<S> {
     }
 
     /// Binary search a sparse section of `row`-byte rows keyed by a leading
-    /// w-byte id; fills `buf[..row]` on a hit.
+    /// w-byte id; fills `buf[..row]` on a hit. A hit counts only when its
+    /// neighbours are strictly below / above it: a duplicated or locally
+    /// misordered key is a miss, never another entity's row.
     fn sparse_find(
         &self,
         s: Sec,
@@ -359,12 +365,22 @@ impl<S: SeekSource> IndexReader<S> {
         if !s.present() {
             return Ok(false);
         }
-        let (mut lo, mut hi) = (0u32, s.len / row as u32);
+        let rows = s.len / row as u32;
+        let key = |k: u32| -> Result<u32, CatalogError> {
+            let mut b = [0u8; MAX_ROW];
+            self.row(s, k, row, &mut b)?;
+            Ok(get_id(&b, self.w))
+        };
+        let (mut lo, mut hi) = (0u32, rows);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             self.row(s, mid, row, buf)?;
             match get_id(buf, self.w).cmp(&id) {
-                Ordering::Equal => return Ok(true),
+                Ordering::Equal => {
+                    let below = mid == 0 || key(mid - 1)? < id;
+                    let above = mid + 1 >= rows || key(mid + 1)? > id;
+                    return Ok(below && above);
+                }
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
             }
@@ -408,7 +424,10 @@ impl<S: SeekSource> IndexReader<S> {
             SideKind::Image => (
                 shown()?,
                 SideDetail::Image {
-                    format: ImageFormat::from_u8(fmt),
+                    format: match fmt {
+                        0 => None,
+                        f => Some(ImageFormat::from_u8(f).ok_or(CatalogError::Corrupt)?),
+                    },
                     width: ext as u16,
                     height: (ext >> 16) as u16,
                 },
@@ -416,7 +435,10 @@ impl<S: SeekSource> IndexReader<S> {
             SideKind::Pdf => (shown()?, SideDetail::Pdf { pages: ext }),
             SideKind::Info => (
                 SideRole::Other,
-                InfoKind::from_u8(role_b).map_or(SideDetail::None, SideDetail::Info),
+                match role_b {
+                    0 => SideDetail::None,
+                    k => SideDetail::Info(InfoKind::from_u8(k).ok_or(CatalogError::Corrupt)?),
+                },
             ),
             SideKind::Lyrics => {
                 let track = match ext {
@@ -860,18 +882,26 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         self.opt_u32(self.sec.uids, id)
     }
 
-    /// Binary search of `UID_INDEX`; a hit is confirmed against `UIDS`, so a
-    /// damaged index yields `None`, never another track.
+    /// Binary search of `UID_INDEX` through `UIDS`. A hit counts only when
+    /// the index neighbours' uids are strictly below / above it, so a
+    /// duplicated or rewritten uid (in either section) yields `None`, never
+    /// another track.
     fn id_for_uid(&self, uid: Uid) -> Option<TrackId> {
         if !self.sec.uid_index.present() || uid == 0 {
             return None;
         }
-        let (mut lo, mut hi) = (0u32, self.h.track_count);
+        let n = self.h.track_count;
+        let uid_at = |k: u32| self.track_uid(self.id_at(self.sec.uid_index, k).ok()?);
+        let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let tid = self.id_at(self.sec.uid_index, mid).ok()?;
             match self.track_uid(tid)?.cmp(&uid) {
-                Ordering::Equal => return Some(tid),
+                Ordering::Equal => {
+                    let below = mid == 0 || uid_at(mid - 1)? < uid;
+                    let above = mid + 1 >= n || uid_at(mid + 1)? > uid;
+                    return (below && above).then_some(tid);
+                }
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
             }
