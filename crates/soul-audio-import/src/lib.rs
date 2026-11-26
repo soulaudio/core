@@ -1053,7 +1053,8 @@ pub struct ScanOutcome {
     pub cache: ScanCache,
     /// Files new since the prior cache.
     pub added: Vec<PathBuf>,
-    /// Files whose [`FileStamp`] changed since the prior cache.
+    /// Files whose [`FileStamp`] changed since the prior cache, plus known
+    /// files the move journal names (re-read even with an unchanged stamp).
     pub changed: Vec<PathBuf>,
     /// Files present in the prior cache but gone from disk (deletions and
     /// moved-away paths alike), sorted.
@@ -1066,8 +1067,12 @@ pub struct ScanOutcome {
     /// included): `(uid, new path)`, sorted. These are not in `moves`; they
     /// are in the baked move journal.
     pub relinked: Vec<(u32, PathBuf)>,
-    /// Move-journal entries that could not be applied (old path unknown, new
-    /// path absent, or already claimed), chains collapsed. Never fatal.
+    /// Move-journal entries that could not be applied, never fatal: an old
+    /// path the identity did not know at that point (or already moved), a new
+    /// path that is absent or already claimed, and a chain that ends where it
+    /// began (`(p, p)`: entries are read sequentially, see [`journal`]).
+    /// Complete lines that are not valid entries are listed as written
+    /// (`(text, "")` when they have no tab).
     pub journal_ignored: Vec<(PathBuf, PathBuf)>,
     /// The journal lines this scan read. After persisting `cache.identity()`,
     /// pass it to [`journal::truncate`] — never before (see [`journal`]).
@@ -1285,7 +1290,7 @@ fn scan_incremental_inner(
     let mut to_extract: Vec<PathBuf> = Vec::new();
     // Paths the move journal names are re-read even when their stamp is
     // unchanged: a same-size swap by rename keeps both mtimes.
-    let (journal, journal_mark) = journal::read(root);
+    let (journal, journal_bad, journal_mark) = journal::read(root);
     let named: HashSet<&Path> = journal
         .iter()
         .flat_map(|(o, n)| [o.as_path(), n.as_path()])
@@ -1398,7 +1403,8 @@ fn scan_incremental_inner(
             mbid: &raw[i].mbid,
         })
         .collect();
-    let (matched, _, journal_ignored) = identity::reconcile_report(&gone, &arrived, &journal);
+    let (matched, _, mut journal_ignored) = identity::reconcile_report(&gone, &arrived, &journal);
+    journal_ignored.extend(journal_bad);
 
     let mut inherited: Vec<Option<(u32, u32)>> = vec![None; current.len()];
     let (mut moves, mut relinked) = (Vec::new(), Vec::new());
@@ -1684,13 +1690,16 @@ pub fn relink(
     t.uid = g.uid;
     t.album_uid = g.album_uid;
     let displaced = (old.uid != 0 && old.uid != g.uid).then_some(old.uid);
+    // The displaced ghost carries no match keys and no duration: its audio now
+    // belongs to the relinked uid, so it must never win a reconciliation
+    // against it. It stays listed (path, snapshot) for a manual relink/purge.
     if let Some(uid) = displaced {
         id.ghosts.push(Ghost {
             uid,
             album_uid: old.album_uid,
-            audio_key: old.audio_key,
-            duration_ms: old.duration_ms,
-            mbid: old.mbid,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
             path: path.to_path_buf(),
             missing_since_s: now_s(),
             reason: GhostReason::Missing,

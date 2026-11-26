@@ -39,6 +39,7 @@
 //! cannot affect later entries (see above). [`truncate`] removes only the
 //! lines the scan saw.
 
+use crate::identity::PathPairs;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -174,21 +175,29 @@ fn join(root: &Path, rel: &str) -> PathBuf {
 }
 
 /// Pending moves as absolute paths, plus the [`Mark`] of what was read.
-/// Torn and malformed lines are skipped.
-pub(crate) fn read(root: &Path) -> (Vec<(PathBuf, PathBuf)>, Mark) {
+/// A torn last line is skipped silently; complete but unusable lines come back
+/// as raw `(old, new)` / `(text, "")` pairs so the scan can report them.
+pub(crate) fn read(root: &Path) -> (PathPairs, PathPairs, Mark) {
     let _guard = lock(root, false, false).ok().flatten();
     let Ok(bytes) = std::fs::read(path(root)) else {
-        return (Vec::new(), Mark::default());
+        return (Vec::new(), Vec::new(), Mark::default());
     };
     let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let moves = bytes[..whole]
+    let (mut moves, mut bad) = (Vec::new(), Vec::new());
+    for line in bytes[..whole]
         .split(|&b| b == b'\n')
-        .filter_map(|l| std::str::from_utf8(l).ok()?.split_once('\t'))
-        .filter(|(o, n)| valid(o) && valid(n))
-        .map(|(o, n)| (join(root, o), join(root, n)))
-        .collect();
+        .filter(|l| !l.is_empty())
+    {
+        let text = String::from_utf8_lossy(line);
+        match text.split_once('\t') {
+            Some((o, n)) if valid(o) && valid(n) => moves.push((join(root, o), join(root, n))),
+            Some((o, n)) => bad.push((PathBuf::from(o), PathBuf::from(n))),
+            None => bad.push((PathBuf::from(&*text), PathBuf::new())),
+        }
+    }
     (
         moves,
+        bad,
         Mark {
             seen: bytes[..whole].to_vec(),
         },

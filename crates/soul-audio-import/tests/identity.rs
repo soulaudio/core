@@ -833,3 +833,56 @@ fn relink_onto_an_established_track_ghosts_its_old_uid() {
     assert_eq!(uid(&s2, &r, "A/02.flac"), u1);
     assert!(s2.cache.ghosts().iter().any(|g| g.uid == u2));
 }
+
+// ---- Fix round 2 ----
+
+#[test]
+fn a_relink_survives_delete_and_re_add_of_the_same_audio() {
+    let r = root("relink-readd");
+    put(&r, "A/01.flac", &flac("One", "A", 1, 3));
+    put(&r, "A/02.flac", &flac("Two", "A", 2, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let (u1, u2) = (uid(&s0, &r, "A/01.flac"), uid(&s0, &r, "A/02.flac"));
+    fs::remove_file(r.join("A/01.flac")).unwrap();
+    let s1 = scan(&r, &s0.cache);
+    let mut c = s1.cache.clone();
+    assert_eq!(relink(&mut c, u1, &r.join("A/02.flac")), Ok(Some(u2)));
+    let s2 = scan(&r, &c);
+    // The relinked track goes away in one scan and its audio comes back in a later one.
+    fs::remove_file(r.join("A/02.flac")).unwrap();
+    let s3 = scan(&r, &s2.cache);
+    put(&r, "B/two-again.flac", &flac("Two", "A", 2, 3));
+    let s4 = scan(&r, &s3.cache);
+    assert_eq!(
+        uid(&s4, &r, "B/two-again.flac"),
+        u1,
+        "the user's relink must not be reversed"
+    );
+    let g = s4
+        .cache
+        .ghosts()
+        .iter()
+        .find(|g| g.uid == u2)
+        .expect("displaced ghost still listed");
+    assert_eq!(g.title, "Two");
+}
+
+#[test]
+fn unreadable_journal_lines_are_reported() {
+    let r = root("journal-invalid");
+    put(&r, "A/x.flac", &flac("X", "A", 1, 3));
+    let s0 = scan(&r, &ScanCache::default());
+    let p = journal::path(&r);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, "C:x\tA/x.flac\nno tab here\n../up\tB/x.flac\n").unwrap();
+    let s1 = scan(&r, &s0.cache);
+    assert_eq!(s1.journal_ignored.len(), 3, "{:?}", s1.journal_ignored);
+    assert!(
+        s1.journal_ignored
+            .contains(&(PathBuf::from("C:x"), PathBuf::from("A/x.flac")))
+    );
+    assert!(
+        s1.journal_ignored
+            .contains(&(PathBuf::from("no tab here"), PathBuf::new()))
+    );
+}
