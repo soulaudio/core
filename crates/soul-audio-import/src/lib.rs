@@ -184,12 +184,14 @@ fn walk(
     Ok(())
 }
 
-/// Open `path` once: tags + stream facts, then the audio key over the same handle.
+/// Open `path` once: tags + stream facts, then the audio key over the same
+/// handle. A failed tag read (e.g. a tagless MP3 the sniffer cannot place)
+/// still yields the audio key, with default tags and facts.
 fn read_meta(path: &Path) -> Option<(Tags, StreamFacts, u64)> {
     let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut src = embedded_io_adapters::std::FromStd::new(file);
-    let (tags, facts) = read_owned(&mut src).ok()?;
+    let (tags, facts) = read_owned(&mut src).unwrap_or_default();
     let key = keys::audio_key(&mut src, len, &facts);
     Some((tags, facts, key))
 }
@@ -1221,6 +1223,30 @@ mod date_tests {
         // No audio bytes at all: no key (an empty payload must not collide).
         let e = extract_raw(&write("e.flac", &["TITLE=One"], &[]));
         assert_eq!(e.audio_key, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tagless_mp3_still_gets_an_audio_key() {
+        // No ID3v2: the tag reader sniffs `Unknown` and fails; the key must not.
+        let dir = std::env::temp_dir().join(format!("soul_import_mp3key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut frames = Vec::new();
+        for i in 0..64u8 {
+            frames.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00, i, i ^ 0x5A]);
+        }
+        let bare = dir.join("bare.mp3");
+        std::fs::write(&bare, &frames).unwrap();
+        let mut tagged = frames.clone();
+        tagged.extend_from_slice(b"TAG");
+        tagged.extend_from_slice(&[b'x'; 125]);
+        let v1 = dir.join("v1.mp3");
+        std::fs::write(&v1, &tagged).unwrap();
+        let a = extract_raw(&bare);
+        let b = extract_raw(&v1);
+        assert_ne!(a.audio_key, 0);
+        assert_eq!(a.audio_key, b.audio_key);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

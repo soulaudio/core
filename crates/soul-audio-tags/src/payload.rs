@@ -1,14 +1,20 @@
 //! The byte regions of a file that hold its ENCODED AUDIO, tag blocks excluded,
 //! so a retag never changes them. The importer hashes them into the audio key.
 //!
-//! Rules: FLAC = after the last metadata block to the trailing tags; MP3 / ADTS /
-//! WavPack / unknown = after a leading ID3v2 to before a trailing APEv2 and/or
-//! ID3v1; WAV `data`; AIFF `SSND` samples; DSF `data`; DFF `DSD `/`DST `; CAF
+//! Rules: FLAC (also behind an ID3v2 prefix) = after the last metadata block to
+//! the trailing tags; MP3 / ADTS / WavPack / unknown = after a leading ID3v2 to
+//! before the trailing tags (ID3v1, APEv2, Lyrics3v2, any order); WAV `data`; AIFF `SSND` samples; DSF `data`; DFF `DSD `/`DST `; CAF
 //! `data` (after the edit count); MP4 every top-level `mdat` payload; Ogg the
 //! bodies of every page from the first page whose granule is neither 0 nor -1
-//! (header packets — tags — carry granule 0 or -1); Matroska every `Cluster`
-//! element of the first `Segment` (an unknown-size cluster ends at the next
-//! top-level element).
+//! (header packets — tags — carry granule 0 or -1); Matroska the frame data of
+//! every SimpleBlock / Block in the `Cluster`s of the first `Segment` (block
+//! headers and cluster timecodes excluded: a tag remux may re-time them; an
+//! unknown-size cluster ends at the next top-level element).
+//!
+//! What this does NOT exclude: an MP3's Xing/LAME info frame is the first audio
+//! frame and is hashed (a VBR-header fixer changes the key); in a chained Ogg
+//! file only the first stream's header pages are skipped (later links' header
+//! and tag pages are hashed).
 //!
 //! Zero-length regions are never reported. Hostile sizes saturate instead of
 //! wrapping, so a malformed file ends the walk rather than panicking or looping.
@@ -39,7 +45,7 @@ pub fn audio_regions<S: SeekSource>(
     };
     src.seek(SeekFrom::Start(0)).map_err(|_| TagError::Io)?;
     match locate::sniff(src)? {
-        Container::Flac => flac(src, len, visit),
+        Container::Flac => flac(src, 0, len, visit),
         Container::Wav => chunks(src, len, 12, false, visit),
         Container::Aiff => chunks(src, len, 12, true, visit),
         Container::Dsf => dsf(src, len, visit),
@@ -50,7 +56,12 @@ pub fn audio_regions<S: SeekSource>(
         Container::Matroska => matroska(src, len, visit),
         Container::Id3 | Container::Adts | Container::WavPack | Container::Unknown => {
             let start = id3v2_len(src)?;
-            let end = trailing_tags_start(src, len)?;
+            let mut magic = [0u8; 4];
+            src.seek(SeekFrom::Start(start)).map_err(|_| TagError::Io)?;
+            if read_full(src, &mut magic)? == 4 && &magic == b"fLaC" {
+                return flac(src, start, len, visit); // an ID3v2-prefixed FLAC
+            }
+            let end = trailing_tags_start(src, start, len)?;
             if end > start {
                 visit(start, end - start);
             }
@@ -71,34 +82,65 @@ fn id3v2_len<S: SeekSource>(src: &mut S) -> Result<u64, TagError> {
     Ok(10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 })
 }
 
-/// Where trailing tags (APEv2, then ID3v1 last) begin; `len` when there are none.
-fn trailing_tags_start<S: SeekSource>(src: &mut S, len: u64) -> Result<u64, TagError> {
+/// Where the trailing tags begin (`len` when there are none): ID3v1, APEv2
+/// (with or without its header) and Lyrics3v2 are stripped from the end in any
+/// order and number until none matches, never below `start`.
+fn trailing_tags_start<S: SeekSource>(src: &mut S, start: u64, len: u64) -> Result<u64, TagError> {
     let mut end = len;
-    if end >= 128 {
-        let mut t = [0u8; 3];
-        read_at(src, end - 128, &mut t)?;
-        if &t == b"TAG" {
-            end -= 128;
+    loop {
+        let room = end.saturating_sub(start);
+        if room >= 128 {
+            let mut t = [0u8; 3];
+            read_at(src, end - 128, &mut t)?;
+            if &t == b"TAG" {
+                end -= 128;
+                continue;
+            }
         }
-    }
-    if end >= 32 {
-        let mut f = [0u8; 32];
-        read_at(src, end - 32, &mut f)?;
-        if &f[..8] == b"APETAGEX" {
-            let size = u64::from(u32::from_le_bytes([f[12], f[13], f[14], f[15]]));
-            let flags = u32::from_le_bytes([f[20], f[21], f[22], f[23]]);
-            end = end.saturating_sub(size + if flags & 0x8000_0000 != 0 { 32 } else { 0 });
+        if room >= 32 {
+            let mut f = [0u8; 32];
+            read_at(src, end - 32, &mut f)?;
+            if &f[..8] == b"APETAGEX" {
+                // Size counts the items + footer; a header (flag bit 31) adds 32.
+                let size = u64::from(u32::from_le_bytes([f[12], f[13], f[14], f[15]]));
+                let flags = u32::from_le_bytes([f[20], f[21], f[22], f[23]]);
+                let total = size + if flags & 0x8000_0000 != 0 { 32 } else { 0 };
+                if size >= 32 && total <= room {
+                    end -= total;
+                    continue;
+                }
+            }
         }
+        if room >= 15 {
+            // Lyrics3v2: "LYRICSBEGIN" ... then a 6-digit size and "LYRICS200".
+            let mut f = [0u8; 15];
+            read_at(src, end - 15, &mut f)?;
+            if &f[6..] == b"LYRICS200" && f[..6].iter().all(u8::is_ascii_digit) {
+                let n = f[..6]
+                    .iter()
+                    .fold(0u64, |a, &d| a * 10 + u64::from(d - b'0'));
+                if n >= 11 && n + 15 <= room {
+                    let mut b = [0u8; 11];
+                    read_at(src, end - 15 - n, &mut b)?;
+                    if &b == b"LYRICSBEGIN" {
+                        end -= n + 15;
+                        continue;
+                    }
+                }
+            }
+        }
+        return Ok(end);
     }
-    Ok(end)
 }
 
+/// FLAC whose `fLaC` magic sits at `base` (0, or after an ID3v2 prefix).
 fn flac<S: SeekSource>(
     src: &mut S,
+    base: u64,
     len: u64,
     visit: &mut dyn FnMut(u64, u64),
 ) -> Result<(), TagError> {
-    let mut pos = 4u64;
+    let mut pos = base + 4;
     loop {
         let mut h = [0u8; 4];
         read_at(src, pos, &mut h)?;
@@ -110,7 +152,7 @@ fn flac<S: SeekSource>(
             return Err(TagError::Malformed);
         }
     }
-    let end = trailing_tags_start(src, len)?;
+    let end = trailing_tags_start(src, pos, len)?;
     if end > pos {
         visit(pos, end - pos);
     }
@@ -287,7 +329,7 @@ fn vint<S: SeekSource>(
     let mut v = u64::from(if keep_marker {
         b[0]
     } else {
-        b[0] & (0xFF >> n)
+        b[0] & 0xFFu8.checked_shr(n as u32).unwrap_or(0)
     });
     for &x in &b[1..n] {
         v = (v << 8) | u64::from(x);
@@ -331,6 +373,68 @@ fn unknown_end<S: SeekSource>(src: &mut S, mut p: u64, end: u64) -> Result<u64, 
     Ok(end)
 }
 
+/// Visit the frame data of every SimpleBlock / BlockGroup Block among the
+/// Cluster children in `[p, end)`. Block headers (track, relative timecode,
+/// flags) and the Cluster's Timecode / Position / PrevSize are skipped: a remux
+/// that only rewrites tags may still re-time or move clusters.
+fn cluster_frames<S: SeekSource>(
+    src: &mut S,
+    mut p: u64,
+    end: u64,
+    visit: &mut dyn FnMut(u64, u64),
+) -> Result<(), TagError> {
+    const SIMPLE_BLOCK: u64 = 0xA3;
+    const BLOCK_GROUP: u64 = 0xA0;
+    const BLOCK: u64 = 0xA1;
+    while p < end {
+        let (id, il, _) = vint(src, p, true)?;
+        let (size, sl, unknown) = vint(src, p + il, false)?;
+        if unknown {
+            return Ok(()); // an unknown-size child: cannot find its end
+        }
+        let data = p + il + sl;
+        let stop = (data + size).min(end);
+        if id == SIMPLE_BLOCK {
+            block_frame(src, data, stop, visit)?;
+        } else if id == BLOCK_GROUP {
+            let mut q = data;
+            while q < stop {
+                let (gid, gil, _) = vint(src, q, true)?;
+                let (gsize, gsl, gunknown) = vint(src, q + gil, false)?;
+                if gunknown {
+                    break;
+                }
+                let gdata = q + gil + gsl;
+                if gid == BLOCK {
+                    block_frame(src, gdata, (gdata + gsize).min(stop), visit)?;
+                }
+                q = gdata + gsize;
+            }
+        }
+        p = data + size;
+    }
+    Ok(())
+}
+
+/// A (Simple)Block body in `[data, stop)`: track number vint, i16 relative
+/// timecode, flags byte, then the (possibly laced) frame data.
+fn block_frame<S: SeekSource>(
+    src: &mut S,
+    data: u64,
+    stop: u64,
+    visit: &mut dyn FnMut(u64, u64),
+) -> Result<(), TagError> {
+    if data >= stop {
+        return Ok(());
+    }
+    let (_, tl, _) = vint(src, data, false)?;
+    let frames = data + tl + 3;
+    if stop > frames {
+        visit(frames, stop - frames);
+    }
+    Ok(())
+}
+
 fn matroska<S: SeekSource>(
     src: &mut S,
     len: u64,
@@ -365,7 +469,7 @@ fn matroska<S: SeekSource>(
                 (body + csize).min(seg_end)
             };
             if cid == CLUSTER {
-                visit(p, next - p);
+                cluster_frames(src, body, next, visit)?;
             }
             p = next;
         }
@@ -524,12 +628,46 @@ mod tests {
         assert_eq!(audio_bytes(&b), b"packet-1continued");
     }
 
+    /// A Cluster (known size, or unknown when `None`) holding a Timecode, a
+    /// Position and the given children.
+    fn mkv_cluster(timecode: u8, position: u8, children: &[u8], known: bool) -> Vec<u8> {
+        let mut body = std::vec![0xE7, 0x81, timecode, 0xA7, 0x81, position];
+        body.extend_from_slice(children);
+        let mut c = std::vec![0x1F, 0x43, 0xB6, 0x75];
+        c.push(if known { 0x80 | body.len() as u8 } else { 0xFF });
+        c.extend_from_slice(&body);
+        c
+    }
+
+    /// SimpleBlock: track 1 (`81`), relative timecode `rt`, flags `80`, frame.
+    fn simple_block(rt: u8, frame: &[u8]) -> Vec<u8> {
+        let mut b = std::vec![0xA3, 0x80 | (4 + frame.len()) as u8, 0x81, 0, rt, 0x80];
+        b.extend_from_slice(frame);
+        b
+    }
+
+    /// BlockGroup: a Block (track 1, timecode `rt`, flags 0) + a ReferenceBlock.
+    fn block_group(rt: u8, frame: &[u8]) -> Vec<u8> {
+        let mut blk = std::vec![0xA1, 0x80 | (4 + frame.len()) as u8, 0x81, 0, rt, 0];
+        blk.extend_from_slice(frame);
+        blk.extend_from_slice(&[0xFB, 0x81, 0x05]);
+        let mut g = std::vec![0xA0, 0x80 | blk.len() as u8];
+        g.extend_from_slice(&blk);
+        g
+    }
+
+    fn mkv_children() -> Vec<u8> {
+        let mut c = simple_block(0, b"abc");
+        c.extend_from_slice(&block_group(20, b"de"));
+        c
+    }
+
     #[test]
-    fn matroska_hashes_clusters_only() {
+    fn matroska_hashes_block_frames_only() {
         // EBML header (id 1A45DFA3, size 0x80|4), Segment (18538067, size 0x80|N):
-        // a Tags element (1254C367) then a Cluster (1F43B675, size 0x80|3, "abc").
-        let cluster = [0x1F, 0x43, 0xB6, 0x75, 0x83, b'a', b'b', b'c'];
-        let build = |tags: &[u8]| {
+        // a Tags element (1254C367) then a Cluster.
+        let build = |tags: &[u8], timecode: u8, position: u8| {
+            let cluster = mkv_cluster(timecode, position, &mkv_children(), true);
             let mut seg_body = std::vec![0x12, 0x54, 0xC3, 0x67, 0x80 | tags.len() as u8];
             seg_body.extend_from_slice(tags);
             seg_body.extend_from_slice(&cluster);
@@ -538,33 +676,26 @@ mod tests {
             v.extend_from_slice(&seg_body);
             v
         };
-        assert_eq!(audio_bytes(&build(b"t")), cluster);
-        assert_eq!(audio_bytes(&build(b"much longer tags")), cluster);
+        assert_eq!(audio_bytes(&build(b"t", 0, 10)), b"abcde");
+        // A remux re-times clusters and moves them: timecode / position differ.
+        assert_eq!(audio_bytes(&build(b"much longer tags", 7, 25)), b"abcde");
     }
 
     #[test]
     fn matroska_unknown_size_cluster_ends_at_the_next_top_level_element() {
         // A live-written file: unknown-size Segment and Clusters (size 0xFF),
         // then trailing Tags. The tags must not leak into the audio bytes.
-        let c1 = [
-            0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00, 0xA3, 0x82, b'a', b'b',
-        ];
-        let c2 = [
-            0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x01, 0xA3, 0x81, b'c',
-        ];
         let build = |tags: &[u8]| {
             let mut v = std::vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
             v.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
-            v.extend_from_slice(&c1);
-            v.extend_from_slice(&c2);
+            v.extend_from_slice(&mkv_cluster(0, 0, &simple_block(0, b"ab"), false));
+            v.extend_from_slice(&mkv_cluster(1, 0, &simple_block(0, b"c"), false));
             v.extend_from_slice(&[0x12, 0x54, 0xC3, 0x67, 0x80 | tags.len() as u8]);
             v.extend_from_slice(tags);
             v
         };
-        let mut want = c1.to_vec();
-        want.extend_from_slice(&c2);
-        assert_eq!(audio_bytes(&build(b"t")), want);
-        assert_eq!(audio_bytes(&build(b"much longer tags")), want);
+        assert_eq!(audio_bytes(&build(b"t")), b"abc");
+        assert_eq!(audio_bytes(&build(b"much longer tags")), b"abc");
     }
 
     #[test]
@@ -604,5 +735,86 @@ mod tests {
         let mut got = Vec::new();
         audio_regions(&mut src, a.len() as u64, &mut |o, l| got.push((o, l))).unwrap();
         assert_eq!(got, [(a.len() as u64 - 6, 6)]);
+    }
+
+    #[test]
+    fn matroska_eight_byte_sizes_parse() {
+        // ffmpeg / mkvmerge write 8-byte (`01 ..`) EBML, Segment and Void sizes.
+        let cluster = mkv_cluster(0, 0, &mkv_children(), true);
+        let build = |void: usize, tags: &[u8]| {
+            let mut seg = std::vec![0xEC, 0x01, 0, 0, 0, 0, 0, 0, void as u8];
+            seg.extend_from_slice(&std::vec![0u8; void]);
+            seg.extend_from_slice(&[0x12, 0x54, 0xC3, 0x67, 0x80 | tags.len() as u8]);
+            seg.extend_from_slice(tags);
+            seg.extend_from_slice(&cluster);
+            // EBML header, 8-byte size 4: one EBMLVersion child (42 86 81 01).
+            let mut v = std::vec![0x1A, 0x45, 0xDF, 0xA3, 0x01, 0, 0, 0, 0, 0, 0, 4];
+            v.extend_from_slice(&[0x42, 0x86, 0x81, 0x01]);
+            v.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0, 0, 0, 0, 0, 0]);
+            v.push(seg.len() as u8);
+            v.extend_from_slice(&seg);
+            v
+        };
+        assert_eq!(audio_bytes(&build(3, b"t")), b"abcde");
+        assert_eq!(audio_bytes(&build(40, b"much longer tags")), b"abcde");
+    }
+
+    fn apev2(items_len: usize) -> Vec<u8> {
+        let mut t = b"APETAGEX".to_vec(); // header: same layout, bit 29 = "this is the header"
+        t.extend_from_slice(&2000u32.to_le_bytes());
+        t.extend_from_slice(&(items_len as u32 + 32).to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&0xA000_0000u32.to_le_bytes());
+        t.extend_from_slice(&[0u8; 8]);
+        t.extend_from_slice(&std::vec![7u8; items_len]);
+        t.extend_from_slice(&apev2_footer(items_len as u32));
+        t
+    }
+
+    fn id3v1() -> Vec<u8> {
+        let mut t = b"TAG".to_vec();
+        t.extend_from_slice(&[b'x'; 125]);
+        t
+    }
+
+    fn lyrics3v2(body: &[u8]) -> Vec<u8> {
+        let mut t = b"LYRICSBEGIN".to_vec();
+        t.extend_from_slice(body);
+        let n = t.len();
+        t.extend_from_slice(std::format!("{n:06}").as_bytes());
+        t.extend_from_slice(b"LYRICS200");
+        t
+    }
+
+    #[test]
+    fn trailing_tags_strip_in_any_order() {
+        let frames = [0xFFu8, 0xFB, 0x90, 0x00, 9, 8, 7, 6, 5];
+        let tails: [Vec<Vec<u8>>; 4] = [
+            std::vec![id3v1(), apev2(11)], // mutagen: APEv2 after ID3v1
+            std::vec![apev2(5), id3v1()],  // classic: APEv2 then ID3v1
+            std::vec![lyrics3v2(b"IND0000210"), id3v1()],
+            std::vec![apev2(3), lyrics3v2(b"LYR00005hello"), id3v1(), apev2(9)],
+        ];
+        for tail in tails {
+            let mut f = frames.to_vec();
+            for t in &tail {
+                f.extend_from_slice(t);
+            }
+            assert_eq!(audio_bytes(&f), frames);
+            let mut g = id3v2(40);
+            g.extend_from_slice(&f);
+            assert_eq!(audio_bytes(&g), frames);
+        }
+    }
+
+    #[test]
+    fn id3v2_prefixed_flac_excludes_its_metadata_blocks() {
+        let mut a = id3v2(20);
+        a.extend_from_slice(&flac(b"short", b"FRAMES-42"));
+        let mut b = id3v2(500);
+        b.extend_from_slice(&flac(b"a retagged, much longer comment", b"FRAMES-42"));
+        b.extend_from_slice(&id3v1());
+        assert_eq!(audio_bytes(&a), b"FRAMES-42");
+        assert_eq!(audio_bytes(&b), b"FRAMES-42");
     }
 }

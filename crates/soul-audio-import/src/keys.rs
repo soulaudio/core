@@ -5,7 +5,7 @@
 use core::hash::Hasher;
 use std::path::Path;
 
-use embedded_io::SeekFrom;
+use embedded_io::{ErrorType, Read, Seek, SeekFrom};
 use soul_audio_core::SeekSource;
 use soul_audio_tags::StreamFacts;
 use twox_hash::XxHash3_64;
@@ -26,13 +26,20 @@ fn nonzero(v: u64) -> u64 {
 /// The audio key of `src` (`len` bytes): the FLAC MD5 when present, else
 /// XXH3-64 (seed 0) over [`soul_audio_tags::payload::audio_regions`]. `0` when
 /// the audio cannot be located or read, or is empty (an empty payload would
-/// give every such file the same key).
+/// give every such file the same key). Streams through a [`Buffered`] window,
+/// so the many small reads of a page / chunk walk cost few syscalls.
 pub(crate) fn audio_key<S: SeekSource>(src: &mut S, len: u64, facts: &StreamFacts) -> u64 {
     if let Some(md5) = &facts.flac_md5 {
         return key_from_md5(md5);
     }
+    let mut src = Buffered::new(src);
     let mut regions: Vec<(u64, u64)> = Vec::new();
-    let found = soul_audio_tags::payload::audio_regions(src, len, &mut |o, l| regions.push((o, l)));
+    let found = soul_audio_tags::payload::audio_regions(&mut src, len, &mut |o, l| {
+        match regions.last_mut() {
+            Some((lo, ll)) if *lo + *ll == o => *ll += l, // adjacent: one region
+            _ => regions.push((o, l)),
+        }
+    });
     if found.is_err() || regions.is_empty() {
         return 0;
     }
@@ -54,6 +61,95 @@ pub(crate) fn audio_key<S: SeekSource>(src: &mut S, len: u64, facts: &StreamFact
     nonzero(h.finish() & !KIND_FLAC_MD5)
 }
 
+/// A read window over a seekable source whose seeks stay inside the window
+/// when they can (std's `BufReader` drops its buffer on every seek, which is
+/// exactly the region walk's access pattern). The inner source is only
+/// re-positioned when it is not already where the next read starts; reads at
+/// least as large as the window bypass it.
+struct Buffered<'a, S> {
+    inner: &'a mut S,
+    buf: Vec<u8>,
+    /// File offset of `buf[0]`; `filled` bytes are valid.
+    start: u64,
+    filled: usize,
+    /// Logical position.
+    pos: u64,
+    /// Where the inner source is positioned, when known.
+    inner_pos: Option<u64>,
+}
+
+impl<'a, S: SeekSource> Buffered<'a, S> {
+    const WINDOW: usize = 1 << 16;
+
+    fn new(inner: &'a mut S) -> Self {
+        Self {
+            inner,
+            buf: vec![0; Self::WINDOW],
+            start: 0,
+            filled: 0,
+            pos: 0,
+            inner_pos: None,
+        }
+    }
+
+    fn inner_at(&mut self, pos: u64) -> Result<(), S::Error> {
+        if self.inner_pos != Some(pos) {
+            self.inner.seek(SeekFrom::Start(pos))?;
+            self.inner_pos = Some(pos);
+        }
+        Ok(())
+    }
+}
+
+impl<S: SeekSource> ErrorType for Buffered<'_, S> {
+    type Error = S::Error;
+}
+
+impl<S: SeekSource> Read for Buffered<'_, S> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Self::Error> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let in_window = self.pos >= self.start && self.pos < self.start + self.filled as u64;
+        if !in_window {
+            self.inner_at(self.pos)?;
+            if out.len() >= self.buf.len() {
+                let n = self.inner.read(out)?;
+                self.pos += n as u64;
+                self.inner_pos = Some(self.pos);
+                return Ok(n);
+            }
+            let n = self.inner.read(&mut self.buf)?;
+            self.start = self.pos;
+            self.filled = n;
+            self.inner_pos = Some(self.pos + n as u64);
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let at = (self.pos - self.start) as usize;
+        let n = out.len().min(self.filled - at);
+        out[..n].copy_from_slice(&self.buf[at..at + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<S: SeekSource> Seek for Buffered<'_, S> {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Self::Error> {
+        self.pos = match to {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
+            SeekFrom::End(_) => {
+                let p = self.inner.seek(to)?;
+                self.inner_pos = Some(p);
+                p
+            }
+        };
+        Ok(self.pos)
+    }
+}
+
 /// XXH3-64 of a whole file (side-file identity). Never `0`.
 pub fn content_key(path: &Path) -> std::io::Result<u64> {
     use std::io::Read as _;
@@ -73,6 +169,39 @@ pub fn content_key(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soul_audio_core::SliceSource;
+
+    #[test]
+    fn buffered_reads_match_the_source_at_any_seek() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let mut inner = SliceSource::new(&data);
+        let mut b = Buffered::new(&mut inner);
+        let mut small = [0u8; 27];
+        let mut big = vec![0u8; 100_000];
+        for &(off, use_big) in &[
+            (0u64, false),
+            (10, false),
+            (65_530, false),
+            (3, true),
+            (150_000, false),
+            (40, false),
+            (199_990, false),
+        ] {
+            b.seek(SeekFrom::Start(off)).unwrap();
+            let o = off as usize;
+            if use_big {
+                b.read_exact(&mut big).unwrap();
+                assert_eq!(&big[..], &data[o..o + big.len()]);
+            } else {
+                let n = small.len().min(data.len() - o);
+                b.read_exact(&mut small[..n]).unwrap();
+                assert_eq!(&small[..n], &data[o..o + n]);
+            }
+        }
+        assert_eq!(b.seek(SeekFrom::Current(-5)).unwrap(), 199_995);
+        assert_eq!(b.read(&mut small).unwrap(), 5);
+        assert_eq!(b.read(&mut small).unwrap(), 0);
+    }
 
     #[test]
     fn md5_key_sets_the_kind_bit_and_keeps_63_bits() {
