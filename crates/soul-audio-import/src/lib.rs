@@ -15,15 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
-    FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, NO_FOLDER,
+    FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
+    NO_FOLDER,
 };
-use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput};
+use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, GhostInput, TrackInput};
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
+mod identity;
 mod keys;
 
+pub use identity::MatchRule;
 pub use keys::{KIND_FLAC_MD5, content_key};
 
 /// Extensions the decoders support (lower-cased comparison). Together with
@@ -671,16 +674,12 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
 /// Scan `root` into a [`CatalogInput`] (the baker's input), reading tags and
 /// interning artists/albums/folders with folder-isolation. An unreadable `root`
 /// errors; unreadable subtrees/tags degrade (never fail the whole scan). This is
-/// the full (non-incremental) path: every file is re-read. For repeat scans
-/// prefer [`scan_incremental`].
+/// a one-shot scan from an [ephemeral](ScanCache::ephemeral) cache: every file
+/// is read, uids are minted in walk order from 1 (so the bake is
+/// deterministic) and `source_uid` is 0. For repeat scans prefer
+/// [`scan_incremental`].
 pub fn scan(root: &Path) -> std::io::Result<CatalogInput> {
-    let mut paths = Vec::new();
-    let mut visited = HashSet::new();
-    // `bake` has nowhere to put a report; the incremental scan carries one.
-    let mut skips = Skips::default();
-    walk(root, &mut paths, &mut visited, &mut skips, 0)?;
-    let raw: Vec<RawTrack> = paths.iter().map(|p| extract_raw(p)).collect();
-    Ok(build_catalog(&raw, root))
+    scan_incremental(root, &ScanCache::ephemeral(), 1, &mut |_| {}).map(|o| o.input)
 }
 
 /// Scan `root` and bake the `.soulidx` `index.sidx` bytes.
@@ -714,25 +713,114 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
     }
 }
 
-/// The reusable scan cache: `path → (stamp, extracted RawTrack)`. An in-memory
-/// value (the desktop head persists/reloads it to keep startup warm); `Default`
-/// is empty, which makes the next [`scan_incremental`] a cold full scan.
+/// The reusable scan cache: `path → (stamp, extracted RawTrack, uid, album
+/// uid)`, plus the library's identity state (`source_uid`, the uid counter and
+/// the ghosts). An in-memory value (the desktop head persists/reloads it to keep
+/// startup warm *and to keep uids stable*); `Default` is empty, which makes the
+/// next [`scan_incremental`] a cold full scan that mints a fresh `source_uid`.
 /// Bump when [`RawTrack`]/extraction changes so a persisted cache from an older
 /// build is discarded (re-extracted) instead of silently reused with stale fields.
 /// The desktop head stores this alongside the serialized cache and compares on load.
 /// v4 (multi-disc albums): `RawTrack` gained `disc_total`, `disc_subtitle`,
 /// `mb_album_id`; `disc_no` became `Option`.
 /// v5 (.soulidx v9): `RawTrack` gained the audio key, bit depth and art/lyrics
-/// flags; later v9 work extends `ScanCache` with `#[serde(default)]` fields.
-pub const SCAN_CACHE_VERSION: u32 = 5;
+/// flags.
+/// v6 (.soulidx v9 identity): entries became [`CacheEntry`] (uid + album uid);
+/// the cache gained `source_uid`, `next_uid` and the ghosts. A v5 cache holds
+/// no uids, so discarding it loses nothing.
+pub const SCAN_CACHE_VERSION: u32 = 6;
+
+/// One cached file: its stamp, extracted metadata and identity.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CacheEntry {
+    stamp: FileStamp,
+    raw: RawTrack,
+    #[cfg_attr(feature = "serde", serde(default))]
+    uid: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    album_uid: u32,
+}
+
+/// A track that vanished and was not matched; kept (never auto-purged) until
+/// it reappears and is relinked, or the user purges it explicitly.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Ghost {
+    pub uid: u32,
+    pub album_uid: u32,
+    pub audio_key: u64,
+    pub duration_ms: u32,
+    pub mbid: String,
+    /// Its last absolute path.
+    pub path: PathBuf,
+    pub last_seen_s: u32,
+    pub reason: GhostReason,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+/// A vanished track matched to a new path (`uid` kept).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub uid: u32,
+    pub old: PathBuf,
+    pub new: PathBuf,
+    pub rule: MatchRule,
+}
 
 #[derive(Default, Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScanCache {
-    entries: HashMap<PathBuf, (FileStamp, RawTrack)>,
+    entries: HashMap<PathBuf, CacheEntry>,
+    /// Random per library root, minted on the first non-ephemeral scan.
+    #[cfg_attr(feature = "serde", serde(default))]
+    source_uid: u64,
+    /// The next uid to mint (tracks and albums share it; never reused). A
+    /// scan never lowers it below `1 + ` the highest uid it holds, so a stale
+    /// or partially corrupt counter cannot hand out a used uid again.
+    #[cfg_attr(feature = "serde", serde(default))]
+    next_uid: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    ghosts: Vec<Ghost>,
+    /// One-shot scans (`scan`/`bake`/`export`): no `source_uid` is minted.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ephemeral: bool,
 }
 
 impl ScanCache {
+    /// An empty cache with a fixed `source_uid` (tests, a head that keeps its own).
+    #[must_use]
+    pub fn with_source_uid(source_uid: u64) -> Self {
+        Self {
+            source_uid,
+            ..Self::default()
+        }
+    }
+    /// An empty cache for a one-shot scan: the bake carries `source_uid = 0`.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self {
+            ephemeral: true,
+            ..Self::default()
+        }
+    }
+    /// The library's random `source_uid` (0 for an ephemeral or fresh cache).
+    #[must_use]
+    pub fn source_uid(&self) -> u64 {
+        self.source_uid
+    }
+    /// The uid of the track at `path` (absolute, as walked).
+    #[must_use]
+    pub fn uid_of(&self, path: &Path) -> Option<u32> {
+        self.entries.get(path).map(|e| e.uid).filter(|&u| u != 0)
+    }
+    /// The tracks that vanished and were never matched since.
+    #[must_use]
+    pub fn ghosts(&self) -> &[Ghost] {
+        &self.ghosts
+    }
     /// Number of cached files.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -743,6 +831,43 @@ impl ScanCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    /// The highest uid (track or album) anywhere in the cache.
+    fn max_uid(&self) -> u32 {
+        let live = self.entries.values().map(|e| e.uid.max(e.album_uid));
+        let ghosts = self.ghosts.iter().map(|g| g.uid.max(g.album_uid));
+        live.chain(ghosts).max().unwrap_or(0)
+    }
+    /// A fresh uid. `u32::MAX` is never handed out: once the counter reaches
+    /// it the scan fails rather than reuse a uid.
+    fn mint(&mut self) -> std::io::Result<u32> {
+        let u = self.next_uid.max(1);
+        if u == u32::MAX {
+            return Err(std::io::Error::other(
+                "scan cache: uid space exhausted (delete the cache to re-mint)",
+            ));
+        }
+        self.next_uid = u + 1;
+        Ok(u)
+    }
+}
+
+/// A random, non-zero `source_uid` for a library root.
+fn mint_source_uid(root: &Path) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    root.hash(&mut h);
+    std::process::id().hash(&mut h);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+        .hash(&mut h);
+    h.finish().max(1)
+}
+
+fn now_s() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
 }
 
 /// Which stage of a [`scan_incremental`] a [`ScanProgress`] came from.
@@ -773,8 +898,15 @@ pub struct ScanOutcome {
     pub added: Vec<PathBuf>,
     /// Files whose [`FileStamp`] changed since the prior cache.
     pub changed: Vec<PathBuf>,
-    /// Files present in the prior cache but gone from disk (deletions).
+    /// Files present in the prior cache but gone from disk (deletions and
+    /// moved-away paths alike), sorted.
     pub removed: Vec<PathBuf>,
+    /// Vanished tracks matched to a new path (uid kept), sorted by new path.
+    pub moves: Vec<Move>,
+    /// Uids of the tracks this scan turned into ghosts.
+    pub ghosts: Vec<u32>,
+    /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
+    pub relinked: Vec<(u32, PathBuf)>,
     /// Audio files the scan walked past without importing, grouped by extension
     /// with the reason. Empty for a library this build can fully decode.
     ///
@@ -942,21 +1074,23 @@ fn scan_incremental_inner(
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    // 1. Discovery: walk (sorted, deterministic) + stat each file.
+    // 1. Discovery: walk (sorted, deterministic) + stat each file. A file that
+    //    cannot be stat'ed is treated as not present (it may become a ghost
+    //    with reason `Unreadable`).
     let mut paths = Vec::new();
     let mut visited = HashSet::new();
     let mut skips = Skips::default();
     walk(root, &mut paths, &mut visited, &mut skips, 0)?;
     let total = paths.len();
     let mut current: Vec<(PathBuf, FileStamp)> = Vec::with_capacity(total);
-    for (i, p) in paths.iter().enumerate() {
-        let stamp = std::fs::metadata(p)
-            .map(|m| stamp_of(&m))
-            .unwrap_or(FileStamp {
-                mtime_ns: 0,
-                size: 0,
-            });
-        current.push((p.clone(), stamp));
+    let mut unreadable: HashSet<PathBuf> = HashSet::new();
+    for (i, p) in paths.into_iter().enumerate() {
+        match std::fs::metadata(&p) {
+            Ok(m) => current.push((p, stamp_of(&m))),
+            Err(_) => {
+                unreadable.insert(p);
+            }
+        }
         progress(ScanProgress {
             phase: ScanPhase::Discovering,
             done: i + 1,
@@ -970,7 +1104,7 @@ fn scan_incremental_inner(
     let mut to_extract: Vec<PathBuf> = Vec::new();
     for (p, stamp) in &current {
         match prior.entries.get(p) {
-            Some((s, _)) if s == stamp => {} // unchanged → reuse the cached RawTrack
+            Some(e) if e.stamp == *stamp => {} // unchanged → reuse the cached RawTrack
             Some(_) => {
                 changed.push(p.clone());
                 to_extract.push(p.clone());
@@ -982,37 +1116,200 @@ fn scan_incremental_inner(
         }
     }
     let seen: HashSet<&PathBuf> = current.iter().map(|(p, _)| p).collect();
-    let removed: Vec<PathBuf> = prior
+    let mut removed: Vec<PathBuf> = prior
         .entries
         .keys()
         .filter(|k| !seen.contains(k))
         .cloned()
         .collect();
+    // Sorted: reconciliation tie-breaks follow input order, and HashMap order
+    // must not leak into uids.
+    removed.sort();
 
     // 3. Extract the new/changed files in parallel.
-    let fresh = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
+    let extracted = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
         progress(ScanProgress {
             phase: ScanPhase::Extracting,
             done,
             total,
         });
     });
-    let mut fresh_by_path: HashMap<&Path, RawTrack> =
-        to_extract.iter().map(PathBuf::as_path).zip(fresh).collect();
+    let mut fresh: HashMap<&Path, RawTrack> = to_extract
+        .iter()
+        .map(PathBuf::as_path)
+        .zip(extracted)
+        .collect();
 
-    // 4. Assemble the full RawTrack list in walk order (reuse cache or fresh),
-    //    rebuild the next cache, and intern into the CatalogInput.
-    let mut raw: Vec<RawTrack> = Vec::with_capacity(current.len());
-    let mut cache = ScanCache::default();
-    for (p, stamp) in &current {
-        let rt = fresh_by_path
-            .remove(p.as_path())
-            .or_else(|| prior.entries.get(p).map(|(_, rt)| rt.clone()))
-            .unwrap_or_else(|| extract_raw(p));
-        cache.entries.insert(p.clone(), (*stamp, rt.clone()));
-        raw.push(rt);
+    // 4. Identity: the uid counter, then vanished × arrived reconciliation.
+    let mut cache = ScanCache {
+        source_uid: prior.source_uid,
+        next_uid: prior.next_uid.max(prior.max_uid().saturating_add(1)),
+        ephemeral: prior.ephemeral,
+        ..ScanCache::default()
+    };
+    if cache.source_uid == 0 && !cache.ephemeral {
+        cache.source_uid = mint_source_uid(root);
     }
-    let input = build_catalog(&raw, root);
+    let gone_entries: Vec<(&PathBuf, &CacheEntry)> =
+        removed.iter().map(|p| (p, &prior.entries[p])).collect();
+    let mut gone: Vec<identity::Gone<'_>> = gone_entries
+        .iter()
+        .map(|(p, e)| identity::Gone {
+            path: p,
+            audio_key: e.raw.audio_key,
+            duration_ms: e.raw.duration_ms,
+            mbid: &e.raw.mbid,
+            ghost: false,
+        })
+        .collect();
+    gone.extend(prior.ghosts.iter().map(|g| identity::Gone {
+        path: &g.path,
+        audio_key: g.audio_key,
+        duration_ms: g.duration_ms,
+        mbid: &g.mbid,
+        ghost: true,
+    }));
+    let arrived: Vec<identity::Arrived<'_>> = added
+        .iter()
+        .map(|p| {
+            let r = &fresh[p.as_path()];
+            identity::Arrived {
+                path: p,
+                audio_key: r.audio_key,
+                duration_ms: r.duration_ms,
+                mbid: &r.mbid,
+            }
+        })
+        .collect();
+    let journal: Vec<(PathBuf, PathBuf)> = Vec::new(); // Task 11
+    let matched = identity::reconcile(&gone, &arrived, &journal);
+
+    let mut inherited: HashMap<PathBuf, (u32, u32)> = HashMap::new();
+    let (mut moves, mut relinked) = (Vec::new(), Vec::new());
+    let mut ghost_taken = vec![false; prior.ghosts.len()];
+    let mut gone_taken = vec![false; gone_entries.len()];
+    for m in &matched {
+        let new = arrived[m.arrived].path.to_path_buf();
+        if m.gone < gone_entries.len() {
+            let (old, e) = gone_entries[m.gone];
+            gone_taken[m.gone] = true;
+            inherited.insert(new.clone(), (e.uid, e.album_uid));
+            moves.push(Move {
+                uid: e.uid,
+                old: old.clone(),
+                new,
+                rule: m.rule,
+            });
+        } else {
+            let gh = &prior.ghosts[m.gone - gone_entries.len()];
+            ghost_taken[m.gone - gone_entries.len()] = true;
+            inherited.insert(new.clone(), (gh.uid, gh.album_uid));
+            relinked.push((gh.uid, new));
+        }
+    }
+    drop(arrived);
+    let now = now_s();
+    let mut ghosts: Vec<Ghost> = prior
+        .ghosts
+        .iter()
+        .zip(&ghost_taken)
+        .filter(|(_, t)| !**t)
+        .map(|(g, _)| g.clone())
+        .collect();
+    let old_ghosts = ghosts.len();
+    for (k, (p, e)) in gone_entries.iter().enumerate() {
+        if gone_taken[k] {
+            continue;
+        }
+        ghosts.push(Ghost {
+            // An entry without a uid (a cache from before uids) still gets one,
+            // so the ghost can be listed, relinked and purged.
+            uid: if e.uid == 0 { cache.mint()? } else { e.uid },
+            album_uid: e.album_uid,
+            audio_key: e.raw.audio_key,
+            duration_ms: e.raw.duration_ms,
+            mbid: e.raw.mbid.clone(),
+            path: (*p).clone(),
+            last_seen_s: now,
+            reason: if unreadable.contains(*p) {
+                GhostReason::Unreadable
+            } else {
+                GhostReason::Missing
+            },
+            title: e.raw.title.clone(),
+            artist: e.raw.artist_name.clone(),
+            album: e.raw.album_name.clone(),
+        });
+    }
+
+    // 5. Assemble in walk order with uids (minted in walk order for new tracks).
+    //    A uid already taken in this scan (only a corrupt cache can repeat one)
+    //    is replaced by a fresh one rather than baked twice.
+    let mut raw = Vec::with_capacity(current.len());
+    let mut prior_album = Vec::with_capacity(current.len());
+    let mut uids = Vec::with_capacity(current.len());
+    let mut live: HashSet<u32> = HashSet::with_capacity(current.len());
+    for (p, stamp) in &current {
+        let rt = fresh
+            .remove(p.as_path())
+            .or_else(|| prior.entries.get(p).map(|e| e.raw.clone()))
+            .unwrap_or_else(|| extract_raw(p));
+        let (u, au) = prior
+            .entries
+            .get(p)
+            .map(|e| (e.uid, e.album_uid))
+            .or_else(|| inherited.get(p).copied())
+            .unwrap_or((0, 0));
+        let u = if u == 0 || !live.insert(u) {
+            let m = cache.mint()?;
+            live.insert(m);
+            m
+        } else {
+            u
+        };
+        cache.entries.insert(
+            p.clone(),
+            CacheEntry {
+                stamp: *stamp,
+                raw: rt.clone(),
+                uid: u,
+                album_uid: 0,
+            },
+        );
+        raw.push(rt);
+        prior_album.push(au);
+        uids.push(u);
+    }
+    // Ghosts: one per uid, never one that is live again.
+    let mut ghost_uids = HashSet::new();
+    let mut ghosted = Vec::new();
+    for (i, g) in ghosts.into_iter().enumerate() {
+        if !live.contains(&g.uid) && ghost_uids.insert(g.uid) {
+            if i >= old_ghosts {
+                ghosted.push(g.uid);
+            }
+            cache.ghosts.push(g);
+        }
+    }
+
+    let mut input = build_catalog(&raw, root);
+    for (i, t) in input.tracks.iter_mut().enumerate() {
+        t.uid = uids[i];
+        t.audio_key = raw[i].audio_key;
+    }
+    let album_uids = assign_album_uids(&input, &prior_album, &mut cache)?;
+    for (a, m) in input.albums.iter_mut().enumerate() {
+        m.uid = album_uids[a];
+    }
+    for (i, (p, _)) in current.iter().enumerate() {
+        if let Some(e) = cache.entries.get_mut(p) {
+            e.album_uid = album_uids[input.tracks[i].album as usize];
+        }
+    }
+    input.source_uid = cache.source_uid;
+    input.ghosts = ghost_inputs(&cache.ghosts, &input, root);
+    moves.sort_by(|a, b| a.new.cmp(&b.new));
+    relinked.sort();
 
     Ok(ScanOutcome {
         input,
@@ -1021,12 +1318,198 @@ fn scan_incremental_inner(
         changed,
         removed,
         skipped: skips.into_groups(),
+        moves,
+        ghosts: ghosted,
+        relinked,
     })
+}
+
+/// Album uids by majority: every prior album uid goes to the new album holding
+/// most of its tracks (ties → lower album index, then lower uid); each new
+/// album takes at most one; the rest are minted in album order.
+fn assign_album_uids(
+    input: &CatalogInput,
+    prior_album: &[u32],
+    cache: &mut ScanCache,
+) -> std::io::Result<Vec<u32>> {
+    let mut votes: HashMap<(u32, u32), u32> = HashMap::new();
+    for (i, t) in input.tracks.iter().enumerate() {
+        if prior_album[i] != 0 {
+            *votes.entry((t.album, prior_album[i])).or_default() += 1;
+        }
+    }
+    let mut v: Vec<((u32, u32), u32)> = votes.into_iter().collect();
+    v.sort_by(|((a1, p1), c1), ((a2, p2), c2)| c2.cmp(c1).then(a1.cmp(a2)).then(p1.cmp(p2)));
+    let mut out = vec![0u32; input.albums.len()];
+    let mut used = HashSet::new();
+    for ((a, p), _) in v {
+        if out[a as usize] == 0 && used.insert(p) {
+            out[a as usize] = p;
+        }
+    }
+    for u in &mut out {
+        if *u == 0 {
+            *u = cache.mint()?;
+        }
+    }
+    Ok(out)
+}
+
+/// Ghost rows for the bake: folder id + leaf when the folder is still in the
+/// table, else `NO_FOLDER` + the full root-relative path.
+fn ghost_inputs(ghosts: &[Ghost], input: &CatalogInput, root: &Path) -> Vec<GhostInput> {
+    let folders: HashMap<&str, u32> = input
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i as u32))
+        .collect();
+    ghosts
+        .iter()
+        .map(|g| {
+            let rel = normalize_rel(g.path.strip_prefix(root).unwrap_or(&g.path));
+            let (dir, leaf) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+            let (folder, name) = match folders.get(dir) {
+                Some(&f) => (f, leaf.to_owned()),
+                None => (NO_FOLDER, rel.clone()),
+            };
+            GhostInput {
+                uid: g.uid,
+                audio_key: g.audio_key,
+                folder,
+                name,
+                last_seen_s: g.last_seen_s,
+                reason: g.reason,
+                title: g.title.clone(),
+                artist: g.artist.clone(),
+                album: g.album.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod uid_tests {
+    use super::*;
+
+    fn lib(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("import-uid-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        for (i, f) in files.iter().enumerate() {
+            std::fs::copy(data.join(f), dir.join(format!("{i:02}.flac"))).unwrap();
+        }
+        dir
+    }
+
+    fn scan(root: &Path, prior: &ScanCache) -> std::io::Result<ScanOutcome> {
+        scan_incremental(root, prior, 1, &mut |_| {})
+    }
+
+    fn all_uids(o: &ScanOutcome) -> Vec<u32> {
+        let mut v: Vec<u32> = o.input.tracks.iter().map(|t| t.uid).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_stale_counter_never_hands_out_a_used_uid() {
+        let root = lib("stale", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        // A purged ghost once held 500; the counter (not the ghost) remembers it.
+        c.next_uid = 501;
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/complex.flac"),
+            root.join("09.flac"),
+        )
+        .unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert_eq!(s1.cache.uid_of(&root.join("09.flac")), Some(501));
+        // A corrupt counter (reset to 0) is lifted above every uid it still sees.
+        let mut c = s1.cache.clone();
+        c.next_uid = 0;
+        std::fs::remove_file(root.join("00.flac")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/fullscale.flac"),
+            root.join("10.flac"),
+        )
+        .unwrap();
+        let s2 = scan(&root, &c).unwrap();
+        let top = s1.cache.max_uid();
+        assert!(s2.cache.uid_of(&root.join("10.flac")).unwrap() > top);
+        assert!(s2.cache.next_uid > s2.cache.max_uid());
+    }
+
+    #[test]
+    fn duplicate_uids_in_a_corrupt_cache_are_split_not_baked_twice() {
+        let root = lib("dup", &["tagged.flac", "arted.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        for e in c.entries.values_mut() {
+            e.uid = 2;
+        }
+        // A ghost claiming a live uid, and two ghosts sharing one.
+        let ghost = |uid| Ghost {
+            uid,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            last_seen_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+        };
+        c.ghosts = vec![ghost(2), ghost(77), ghost(77)];
+        let s1 = scan(&root, &c).unwrap();
+        let u = all_uids(&s1);
+        assert_eq!(u.len(), 3);
+        assert!(u.windows(2).all(|w| w[0] != w[1]), "{u:?}");
+        assert!(u.contains(&2), "the first track in walk order keeps it");
+        assert_eq!(
+            s1.cache.ghosts().iter().map(|g| g.uid).collect::<Vec<_>>(),
+            [77]
+        );
+        soul_audio_index::build::write_index(&s1.input).expect("bakes: no duplicate uid");
+    }
+
+    #[test]
+    fn entries_without_uids_get_minted_ones() {
+        // A cache written before uids existed (serde default 0).
+        let root = lib("legacy", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        for e in c.entries.values_mut() {
+            (e.uid, e.album_uid) = (0, 0);
+        }
+        c.next_uid = 0;
+        std::fs::remove_file(root.join("01.flac")).unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert_ne!(s1.cache.uid_of(&root.join("00.flac")), None);
+        assert_eq!(s1.ghosts.len(), 1);
+        assert_ne!(s1.ghosts[0], 0, "a ghost always has a uid");
+        assert_ne!(s1.ghosts[0], s1.input.tracks[0].uid);
+    }
+
+    #[test]
+    fn an_exhausted_counter_fails_the_scan_instead_of_reusing() {
+        let root = lib("exhausted", &["tagged.flac"]);
+        let c = ScanCache {
+            next_uid: u32::MAX,
+            ..ScanCache::default()
+        };
+        let err = scan(&root, &c).err().expect("no uid left");
+        assert!(err.to_string().contains("uid space exhausted"), "{err}");
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
-    use super::{FileStamp, RawTrack, ScanCache};
+    use super::{CacheEntry, FileStamp, Ghost, MatchRule, RawTrack, ScanCache};
 
     /// The persistable cache types derive serde under the `serde` feature (the
     /// desktop head serializes the cache to keep startup warm). A compile-time
@@ -1038,6 +1521,9 @@ mod serde_tests {
         assert_serde::<FileStamp>();
         assert_serde::<RawTrack>();
         assert_serde::<ScanCache>();
+        assert_serde::<CacheEntry>();
+        assert_serde::<Ghost>();
+        assert_serde::<MatchRule>();
     }
 }
 

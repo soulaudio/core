@@ -1,0 +1,658 @@
+//! Reconciliation: which vanished track (or old ghost) became which newly seen
+//! path. Rules, in order, each a one-to-one assignment: (a) the move journal
+//! (exact old → new), (b) audio key + duration ±1 ms, (c) MusicBrainz recording
+//! id + duration ±1 ms, (d) same folder + same stem with another extension.
+//!
+//! The result is a pure function of the inputs **in their given order** (the
+//! importer passes them sorted by path): no `HashMap` iteration order leaks
+//! into it. Within one rule, candidates share a key (same audio key, same
+//! MBID, same folder + stem) and — for (b)/(c) — durations within 1 ms; when a
+//! key has several candidates (duplicate audio: a compilation track also on
+//! its album, a re-rip next to the original), every compatible pair is ranked
+//! by [`Affinity`] and assigned greedily best-first, so two identical files
+//! never swap uids nor merge into one:
+//!
+//! 1. same folder (the parents are equal),
+//! 2. same file name,
+//! 3. more shared trailing parent components (`Artist/Album` moved under a new
+//!    root keeps matching `…/Artist/Album`),
+//! 4. more shared leading parent components (a renamed leaf folder),
+//! 5. fewer tree steps between the two parents (`up + down`),
+//! 6. a track that vanished in this scan over an older ghost,
+//! 7. then the lower gone index, then the lower arrival index.
+//!
+//! A key with more than [`SCORED_PAIRS_MAX`] candidate pairs (thousands of
+//! copies of one recording, e.g. digital silence) is matched in linear time
+//! instead: each arrival in order takes the best still-free candidate from
+//! hash lookups by exact path, then same folder, then same file name, then
+//! any, preferring vanished tracks over ghosts, then the lower index.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+
+/// Why a vanished track was matched to a new path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MatchRule {
+    /// The organizer's move journal named the exact `old → new`.
+    Journal,
+    /// Same audio key, duration within 1 ms.
+    AudioKey,
+    /// Same MusicBrainz recording id, duration within 1 ms.
+    Mbid,
+    /// Same folder and stem, another extension (re-encode).
+    FormatChange,
+}
+
+/// A track that is no longer at its path (`ghost == false`: vanished in this
+/// scan) or an older ghost.
+pub(crate) struct Gone<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) audio_key: u64,
+    pub(crate) duration_ms: u32,
+    pub(crate) mbid: &'a str,
+    pub(crate) ghost: bool,
+}
+
+/// A path seen for the first time.
+pub(crate) struct Arrived<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) audio_key: u64,
+    pub(crate) duration_ms: u32,
+    pub(crate) mbid: &'a str,
+}
+
+/// `arrived[arrived]` is `gone[gone]`, by `rule`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Matched {
+    pub(crate) arrived: usize,
+    pub(crate) gone: usize,
+    pub(crate) rule: MatchRule,
+}
+
+/// Candidate pairs per key above which the linear fallback replaces the
+/// ranked assignment (which sorts every pair of the key).
+pub(crate) const SCORED_PAIRS_MAX: usize = 1 << 14;
+
+/// `old → new` pairs with chains (`a→b`, `b→c`) collapsed to `a→c`; linear.
+fn collapse(j: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut tail: HashMap<&Path, usize> = HashMap::new();
+    for (old, new) in j {
+        let i = match tail.remove(old.as_path()) {
+            Some(i) => {
+                out[i].1 = new.clone();
+                i
+            }
+            None => {
+                out.push((old.clone(), new.clone()));
+                out.len() - 1
+            }
+        };
+        tail.insert(new, i);
+    }
+    out
+}
+
+/// How alike two locations are; higher is closer (see the module doc).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Affinity {
+    same_folder: bool,
+    same_name: bool,
+    shared_suffix: usize,
+    shared_prefix: usize,
+    steps: Reverse<usize>,
+    vanished_now: bool,
+}
+
+fn affinity(g: &Gone<'_>, a: &Arrived<'_>) -> Affinity {
+    let (gp, ap) = (
+        g.path.parent().unwrap_or(Path::new("")),
+        a.path.parent().unwrap_or(Path::new("")),
+    );
+    let prefix = gp
+        .components()
+        .zip(ap.components())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let suffix = gp
+        .components()
+        .rev()
+        .zip(ap.components().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (gl, al) = (gp.components().count(), ap.components().count());
+    Affinity {
+        same_folder: gp == ap,
+        same_name: g.path.file_name() == a.path.file_name(),
+        shared_suffix: suffix,
+        shared_prefix: prefix,
+        steps: Reverse((gl - prefix) + (al - prefix)),
+        vanished_now: !g.ghost,
+    }
+}
+
+struct State {
+    g_used: Vec<bool>,
+    a_used: Vec<bool>,
+    out: Vec<Matched>,
+}
+
+impl State {
+    fn take(&mut self, g: usize, a: usize, rule: MatchRule, found: &mut Vec<Matched>) {
+        self.g_used[g] = true;
+        self.a_used[a] = true;
+        found.push(Matched {
+            arrived: a,
+            gone: g,
+            rule,
+        });
+    }
+}
+
+/// One rule: bucket by key, then assign within each bucket.
+fn pair<K: Hash + Eq>(
+    gone: &[Gone<'_>],
+    arrived: &[Arrived<'_>],
+    st: &mut State,
+    rule: MatchRule,
+    gkey: impl Fn(&Gone<'_>) -> Option<K>,
+    akey: impl Fn(&Arrived<'_>) -> Option<K>,
+    check_duration: bool,
+) {
+    // Buckets in first-gone order (deterministic); arrivals join only buckets
+    // that have a gone candidate.
+    let mut by: HashMap<K, usize> = HashMap::new();
+    let mut buckets: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (i, g) in gone.iter().enumerate() {
+        if st.g_used[i] {
+            continue;
+        }
+        if let Some(k) = gkey(g) {
+            let b = *by.entry(k).or_insert_with(|| {
+                buckets.push((Vec::new(), Vec::new()));
+                buckets.len() - 1
+            });
+            buckets[b].0.push(i);
+        }
+    }
+    for (i, a) in arrived.iter().enumerate() {
+        if st.a_used[i] {
+            continue;
+        }
+        if let Some(&b) = akey(a).and_then(|k| by.get(&k)) {
+            buckets[b].1.push(i);
+        }
+    }
+    let fits = |g: usize, a: usize| {
+        !check_duration || gone[g].duration_ms.abs_diff(arrived[a].duration_ms) <= 1
+    };
+    let mut found = Vec::new();
+    for (gs, arr) in &buckets {
+        if arr.is_empty() {
+            continue;
+        }
+        if gs.len().saturating_mul(arr.len()) <= SCORED_PAIRS_MAX {
+            let mut cands: Vec<(Affinity, usize, usize)> = gs
+                .iter()
+                .flat_map(|&g| arr.iter().map(move |&a| (g, a)))
+                .filter(|&(g, a)| fits(g, a))
+                .map(|(g, a)| (affinity(&gone[g], &arrived[a]), g, a))
+                .collect();
+            cands.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+            for (_, g, a) in cands {
+                if !st.g_used[g] && !st.a_used[a] {
+                    st.take(g, a, rule, &mut found);
+                }
+            }
+        } else {
+            linear(gone, arrived, gs, arr, check_duration, st, rule, &mut found);
+        }
+    }
+    found.sort_by_key(|m| m.arrived);
+    st.out.extend(found);
+}
+
+/// The best still-free candidate at the front of any of `keys`' queues.
+fn front<K: Hash + Eq>(
+    map: &mut HashMap<K, VecDeque<usize>>,
+    keys: impl Iterator<Item = K>,
+    used: &[bool],
+    gone: &[Gone<'_>],
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for k in keys {
+        let Some(q) = map.get_mut(&k) else { continue };
+        while q.front().is_some_and(|&g| used[g]) {
+            q.pop_front();
+        }
+        if let Some(&g) = q.front()
+            && best.is_none_or(|b| (gone[g].ghost, g) < (gone[b].ghost, b))
+        {
+            best = Some(g);
+        }
+    }
+    best
+}
+
+/// The linear fallback for a huge bucket (see the module doc). Durations are
+/// part of every lookup key (the arrival probes `d - 1`, `d`, `d + 1`), and
+/// each queue entry is popped at most once, so this is O(n) lookups.
+#[allow(clippy::too_many_arguments)]
+fn linear(
+    gone: &[Gone<'_>],
+    arrived: &[Arrived<'_>],
+    gs: &[usize],
+    arr: &[usize],
+    check_duration: bool,
+    st: &mut State,
+    rule: MatchRule,
+    found: &mut Vec<Matched>,
+) {
+    let dur = |d: u32| if check_duration { d } else { 0 };
+    let mut order = gs.to_vec();
+    order.sort_by_key(|&g| (gone[g].ghost, g));
+    let mut exact: HashMap<(&Path, u32), VecDeque<usize>> = HashMap::new();
+    let mut folder: HashMap<(Option<&Path>, u32), VecDeque<usize>> = HashMap::new();
+    let mut name: HashMap<(Option<&OsStr>, u32), VecDeque<usize>> = HashMap::new();
+    let mut any: HashMap<u32, VecDeque<usize>> = HashMap::new();
+    for &g in &order {
+        let (p, d) = (gone[g].path, dur(gone[g].duration_ms));
+        exact.entry((p, d)).or_default().push_back(g);
+        folder.entry((p.parent(), d)).or_default().push_back(g);
+        name.entry((p.file_name(), d)).or_default().push_back(g);
+        any.entry(d).or_default().push_back(g);
+    }
+    for &a in arr {
+        let (p, d) = (arrived[a].path, arrived[a].duration_ms);
+        let ds: Vec<u32> = if check_duration {
+            let mut v = vec![d.saturating_sub(1), d, d.saturating_add(1)];
+            v.dedup();
+            v
+        } else {
+            vec![0]
+        };
+        let used = &st.g_used;
+        let pick = front(&mut exact, ds.iter().map(|&d| (p, d)), used, gone)
+            .or_else(|| front(&mut folder, ds.iter().map(|&d| (p.parent(), d)), used, gone))
+            .or_else(|| {
+                front(
+                    &mut name,
+                    ds.iter().map(|&d| (p.file_name(), d)),
+                    used,
+                    gone,
+                )
+            })
+            .or_else(|| front(&mut any, ds.iter().copied(), used, gone));
+        if let Some(g) = pick {
+            st.take(g, a, rule, found);
+        }
+    }
+}
+
+/// One-to-one assignment of `arrived` paths to `gone` tracks, rule by rule
+/// (journal matches in journal order, then each rule's matches by arrival).
+pub(crate) fn reconcile(
+    gone: &[Gone<'_>],
+    arrived: &[Arrived<'_>],
+    journal: &[(PathBuf, PathBuf)],
+) -> Vec<Matched> {
+    let mut st = State {
+        g_used: vec![false; gone.len()],
+        a_used: vec![false; arrived.len()],
+        out: Vec::new(),
+    };
+    let by_old: HashMap<&Path, usize> = gone
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.ghost)
+        .map(|(i, g)| (g.path, i))
+        .collect();
+    let by_new: HashMap<&Path, usize> = arrived
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.path, i))
+        .collect();
+    let mut found = Vec::new();
+    for (old, new) in collapse(journal) {
+        if let (Some(&g), Some(&a)) = (by_old.get(old.as_path()), by_new.get(new.as_path()))
+            && !st.g_used[g]
+            && !st.a_used[a]
+        {
+            st.take(g, a, MatchRule::Journal, &mut found);
+        }
+    }
+    st.out.append(&mut found);
+    let key = |k: u64| (k != 0).then_some(k);
+    pair(
+        gone,
+        arrived,
+        &mut st,
+        MatchRule::AudioKey,
+        |g| key(g.audio_key),
+        |a| key(a.audio_key),
+        true,
+    );
+    let mb = |s: &str| Some(s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    pair(
+        gone,
+        arrived,
+        &mut st,
+        MatchRule::Mbid,
+        |g| mb(g.mbid),
+        |a| mb(a.mbid),
+        true,
+    );
+    let stem = |p: &Path| {
+        Some((
+            p.parent()?.to_path_buf(),
+            p.file_stem()?.to_string_lossy().to_lowercase(),
+        ))
+    };
+    pair(
+        gone,
+        arrived,
+        &mut st,
+        MatchRule::FormatChange,
+        |g| stem(g.path),
+        |a| stem(a.path),
+        false,
+    );
+    st.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn g(p: &'static str, key: u64, dur: u32, mbid: &'static str, ghost: bool) -> Gone<'static> {
+        Gone {
+            path: Path::new(p),
+            audio_key: key,
+            duration_ms: dur,
+            mbid,
+            ghost,
+        }
+    }
+    fn a(p: &'static str, key: u64, dur: u32, mbid: &'static str) -> Arrived<'static> {
+        Arrived {
+            path: Path::new(p),
+            audio_key: key,
+            duration_ms: dur,
+            mbid,
+        }
+    }
+    fn pairs(m: &[Matched]) -> Vec<(usize, usize, MatchRule)> {
+        m.iter().map(|m| (m.arrived, m.gone, m.rule)).collect()
+    }
+
+    #[test]
+    fn audio_key_needs_a_matching_duration() {
+        let gone = [g("r/A/1.flac", 7, 1000, "", false)];
+        assert_eq!(
+            pairs(&reconcile(&gone, &[a("r/B/1.flac", 7, 1001, "")], &[])),
+            [(0, 0, MatchRule::AudioKey)]
+        );
+        assert!(reconcile(&gone, &[a("r/B/1.flac", 7, 1500, "")], &[]).is_empty());
+        assert!(
+            reconcile(
+                &[g("r/A/1.flac", 0, 1000, "", false)],
+                &[a("r/B/1.flac", 0, 1000, "")],
+                &[]
+            )
+            .is_empty(),
+            "0 = no key"
+        );
+    }
+
+    #[test]
+    fn duplicate_audio_pairs_by_name_then_by_folder() {
+        let gone = [
+            g("r/A/x.flac", 7, 1000, "", false),
+            g("r/A/y.flac", 7, 1000, "", false),
+        ];
+        let arrived = [a("r/B/y.flac", 7, 1000, ""), a("r/B/x.flac", 7, 1000, "")];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 1, MatchRule::AudioKey), (1, 0, MatchRule::AudioKey)]
+        );
+    }
+
+    #[test]
+    fn the_journal_wins_and_chains_collapse() {
+        let gone = [
+            g("r/A/x.flac", 7, 1000, "", false),
+            g("r/A/y.flac", 7, 1000, "", false),
+        ];
+        let arrived = [a("r/C/1.flac", 7, 1000, ""), a("r/C/2.flac", 7, 1000, "")];
+        let j = [
+            (PathBuf::from("r/A/x.flac"), PathBuf::from("r/B/tmp.flac")),
+            (PathBuf::from("r/B/tmp.flac"), PathBuf::from("r/C/2.flac")),
+            (PathBuf::from("r/A/y.flac"), PathBuf::from("r/C/1.flac")),
+        ];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &j)),
+            [(1, 0, MatchRule::Journal), (0, 1, MatchRule::Journal)]
+        );
+    }
+
+    #[test]
+    fn mbid_then_format_change() {
+        let gone = [
+            g("r/A/1.mp3", 1, 1000, "abc", false),
+            g("r/A/02 - Two.flac", 2, 2000, "", false),
+        ];
+        let arrived = [
+            a("r/Z/one.flac", 9, 1000, "ABC"),
+            a("r/A/02 - Two.ogg", 8, 1990, ""),
+        ];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 0, MatchRule::Mbid), (1, 1, MatchRule::FormatChange)]
+        );
+    }
+
+    #[test]
+    fn a_track_lost_in_this_scan_beats_an_old_ghost() {
+        let gone = [
+            g("r/Old/1.flac", 7, 1000, "", true),
+            g("r/A/1.flac", 7, 1000, "", false),
+        ];
+        assert_eq!(
+            pairs(&reconcile(&gone, &[a("r/B/1.flac", 7, 1000, "")], &[])),
+            [(0, 1, MatchRule::AudioKey)]
+        );
+    }
+
+    #[test]
+    fn same_folder_beats_same_name() {
+        // Two copies of one recording: `A/x` renamed in place to `A/x2`, `C/x`
+        // moved to `D/x`. The rename stays in its folder; the move keeps its name.
+        let gone = [
+            g("r/A/x.flac", 7, 1000, "", false),
+            g("r/C/x.flac", 7, 1000, "", false),
+        ];
+        let arrived = [a("r/A/x2.flac", 7, 1000, ""), a("r/D/x.flac", 7, 1000, "")];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 0, MatchRule::AudioKey), (1, 1, MatchRule::AudioKey)]
+        );
+    }
+
+    #[test]
+    fn a_tree_move_pairs_by_the_shared_folder_suffix_not_input_order() {
+        // `Album/t` → `Z/Album/t` and `Comp/t` → `A/Comp/t`: the sorted order of
+        // the new paths flips, but each copy follows its own folder name.
+        let gone = [
+            g("r/Album/t.flac", 7, 1000, "", false),
+            g("r/Comp/t.flac", 7, 1000, "", false),
+        ];
+        let arrived = [
+            a("r/A/Comp/t.flac", 7, 1000, ""),
+            a("r/Z/Album/t.flac", 7, 1000, ""),
+        ];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 1, MatchRule::AudioKey), (1, 0, MatchRule::AudioKey)]
+        );
+    }
+
+    #[test]
+    fn the_best_pair_wins_even_when_a_worse_candidate_comes_first() {
+        // Arrival 0 has no name/folder affinity; arrival 1 is `A/x` by name.
+        // A per-arrival greedy pass would hand `A/x` to arrival 0.
+        let gone = [
+            g("r/A/x.flac", 7, 1000, "", false),
+            g("r/A/y.flac", 7, 1000, "", false),
+        ];
+        let arrived = [a("r/B/q.flac", 7, 1000, ""), a("r/B/x.flac", 7, 1000, "")];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 1, MatchRule::AudioKey), (1, 0, MatchRule::AudioKey)]
+        );
+    }
+
+    #[test]
+    fn a_ghost_reappearing_at_its_own_path_is_relinked_first() {
+        let gone = [
+            g("r/A/1.flac", 7, 1000, "", false),
+            g("r/B/1.flac", 7, 1000, "", true),
+        ];
+        let arrived = [a("r/B/1.flac", 7, 1000, "")];
+        assert_eq!(
+            pairs(&reconcile(&gone, &arrived, &[])),
+            [(0, 1, MatchRule::AudioKey)]
+        );
+    }
+
+    /// Owned fixtures for the large cases (`Gone`/`Arrived` borrow).
+    struct Fx {
+        gone: Vec<(PathBuf, u64, u32, bool)>,
+        arrived: Vec<(PathBuf, u64, u32)>,
+    }
+    impl Fx {
+        fn run(&self) -> Vec<Matched> {
+            let gone: Vec<Gone<'_>> = self
+                .gone
+                .iter()
+                .map(|(p, k, d, gh)| Gone {
+                    path: p,
+                    audio_key: *k,
+                    duration_ms: *d,
+                    mbid: "",
+                    ghost: *gh,
+                })
+                .collect();
+            let arrived: Vec<Arrived<'_>> = self
+                .arrived
+                .iter()
+                .map(|(p, k, d)| Arrived {
+                    path: p,
+                    audio_key: *k,
+                    duration_ms: *d,
+                    mbid: "",
+                })
+                .collect();
+            reconcile(&gone, &arrived, &[])
+        }
+    }
+
+    fn assert_one_to_one(m: &[Matched], n_gone: usize, n_arrived: usize) {
+        let mut g = vec![false; n_gone];
+        let mut a = vec![false; n_arrived];
+        for x in m {
+            assert!(
+                !std::mem::replace(&mut g[x.gone], true),
+                "gone {} twice",
+                x.gone
+            );
+            assert!(
+                !std::mem::replace(&mut a[x.arrived], true),
+                "arrived {} twice",
+                x.arrived
+            );
+        }
+    }
+
+    #[test]
+    fn a_huge_bucket_of_identical_audio_stays_one_to_one_and_name_aware() {
+        // 3,000 copies of one recording (digital silence, say) in 30 folders,
+        // every folder renamed: the bucket is far beyond the scored limit, yet
+        // each file keeps its own name and the result is one-to-one.
+        let n = 3_000;
+        let fx = Fx {
+            gone: (0..n)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("r/F{}/{i}.flac", i % 30)),
+                        7,
+                        1000,
+                        false,
+                    )
+                })
+                .collect(),
+            arrived: (0..n)
+                .rev()
+                .map(|i| (PathBuf::from(format!("r/G{}/{i}.flac", i % 30)), 7, 1000))
+                .collect(),
+        };
+        let m = fx.run();
+        assert_eq!(m.len(), n);
+        assert_one_to_one(&m, n, n);
+        for x in &m {
+            assert_eq!(
+                fx.gone[x.gone].0.file_name(),
+                fx.arrived[x.arrived].0.file_name()
+            );
+        }
+        assert_eq!(fx.run(), m, "deterministic");
+    }
+
+    #[test]
+    fn reconciling_10k_moves_is_not_quadratic() {
+        // 10k unique tracks moved to new folders + 10k copies of one recording
+        // renamed: a quadratic pass (2·10⁸ path comparisons) would take minutes
+        // in a debug build; the bucketed passes take milliseconds.
+        let n = 10_000u32;
+        let mut fx = Fx {
+            gone: Vec::new(),
+            arrived: Vec::new(),
+        };
+        for i in 0..n {
+            let (k, d) = (u64::from(i) + 1, 1000 + i);
+            fx.gone.push((
+                PathBuf::from(format!("r/Old{}/{i}.flac", i % 100)),
+                k,
+                d,
+                false,
+            ));
+            fx.arrived
+                .push((PathBuf::from(format!("r/New{}/{i}.flac", i % 97)), k, d + 1));
+            fx.gone.push((
+                PathBuf::from(format!("r/S/{i}.flac")),
+                1 << 40,
+                5000,
+                i % 2 == 0,
+            ));
+            fx.arrived
+                .push((PathBuf::from(format!("r/S/{i}-x.flac")), 1 << 40, 5000));
+        }
+        let t = std::time::Instant::now();
+        let m = fx.run();
+        let el = t.elapsed();
+        assert_eq!(m.len(), 2 * n as usize);
+        assert_one_to_one(&m, fx.gone.len(), fx.arrived.len());
+        for x in &m {
+            let (gk, ak) = (fx.gone[x.gone].1, fx.arrived[x.arrived].1);
+            assert_eq!(gk, ak);
+        }
+        assert!(
+            el < std::time::Duration::from_secs(3),
+            "20k reconcile took {el:?}"
+        );
+    }
+}
