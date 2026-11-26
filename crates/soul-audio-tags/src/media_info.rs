@@ -10,7 +10,8 @@ use soul_audio_core::SeekSource;
 use crate::locate::read_full;
 use crate::util::read_exact;
 
-/// Header facts of an image side file.
+/// Header facts of an image side file. Dimensions are as stored in the header
+/// (EXIF orientation is not applied).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageInfo {
     pub format: ImageFormat,
@@ -55,6 +56,9 @@ pub fn image_info<S: SeekSource>(src: &mut S) -> Option<ImageInfo> {
     }
     if h.starts_with(b"BM") && n >= 26 {
         let dib = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
+        if !matches!(dib, 12 | 40 | 52 | 56 | 64 | 108 | 124) {
+            return None;
+        }
         let dims = if dib == 12 {
             (
                 u32::from(u16::from_le_bytes([h[18], h[19]])),
@@ -95,10 +99,21 @@ pub fn image_info<S: SeekSource>(src: &mut S) -> Option<ImageInfo> {
         return jxl_container(src).map(|d| mk(ImageFormat::Jxl, d));
     }
     if n >= 12 && &h[4..8] == b"ftyp" {
-        let format = match &h[8..12] {
-            b"avif" | b"avis" => ImageFormat::Avif,
-            b"heic" | b"heix" | b"hevc" | b"mif1" => ImageFormat::Heic,
-            _ => return None,
+        let brand = |b: &[u8]| match b {
+            b"avif" | b"avis" => Some(ImageFormat::Avif),
+            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" => Some(ImageFormat::Heic),
+            _ => None,
+        };
+        let major = &h[8..12];
+        let format = if matches!(major, b"mif1" | b"msf1") {
+            // Generic major brand: the compatible brands (after the 4-byte
+            // minor version) say which codec.
+            h.get(16..n)
+                .unwrap_or(&[])
+                .chunks_exact(4)
+                .find_map(brand)?
+        } else {
+            brand(major)?
         };
         return Some(ImageInfo {
             format,
@@ -176,6 +191,9 @@ fn tiff<S: SeekSource>(src: &mut S, le: bool) -> Option<(u32, u32)> {
             257 => ht = v,
             _ => {}
         }
+        if w != 0 && ht != 0 {
+            break;
+        }
     }
     Some((w, ht))
 }
@@ -249,9 +267,10 @@ fn jxl_container<S: SeekSource>(src: &mut S) -> Option<(u32, u32)> {
     None
 }
 
-/// Best-effort page count: the largest `/Count N` whose dictionary (the 256
-/// bytes before it) mentions `/Pages`, scanning the first and last
-/// `scratch.len()` bytes. `0` = unknown (e.g. page tree in object streams).
+/// Best-effort page count: the largest `/Count N` that sits in a dictionary
+/// declaring `/Type /Pages` (so an outline's `/Count` never counts), scanning
+/// the first and last `scratch.len()` bytes. `0` = unknown (e.g. page tree in
+/// object streams).
 pub fn pdf_page_count<S: SeekSource>(src: &mut S, len: u64, scratch: &mut [u8]) -> u32 {
     let window = scratch.len() as u64;
     let mut best = 0u32;
@@ -270,12 +289,63 @@ pub fn pdf_page_count<S: SeekSource>(src: &mut S, len: u64, scratch: &mut [u8]) 
     best
 }
 
+/// Byte range of the innermost `<< ... >>` dictionary around `key`, or `None`
+/// when its opening `<<` is outside the window. A missing close (truncated
+/// window) extends to the end.
+fn enclosing_dict(b: &[u8], key: usize) -> Option<(usize, usize)> {
+    let mut depth = 0u32;
+    let mut i = key;
+    let start = loop {
+        if i < 2 {
+            return None;
+        }
+        match &b[i - 2..i] {
+            b">>" => depth += 1,
+            b"<<" if depth == 0 => break i,
+            b"<<" => depth -= 1,
+            _ => {}
+        }
+        i -= 1;
+    };
+    let mut depth = 0u32;
+    let mut end = b.len();
+    for (k, w) in b.windows(2).enumerate().skip(key) {
+        match w {
+            b"<<" => depth += 1,
+            b">>" if depth == 0 => {
+                end = k;
+                break;
+            }
+            b">>" => depth -= 1,
+            _ => {}
+        }
+    }
+    Some((start, end))
+}
+
+/// `/Type /Pages` (or `/Type/Pages`) in `d`; not `/Page`.
+fn declares_pages(d: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(off) = d[from..].windows(5).position(|w| w == b"/Type") {
+        let mut j = from + off + 5;
+        while j < d.len() && d[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if d[j..].starts_with(b"/Pages") && !d.get(j + 6).is_some_and(u8::is_ascii_alphanumeric) {
+            return true;
+        }
+        from += off + 5;
+    }
+    false
+}
+
 fn scan_counts(b: &[u8]) -> u32 {
     let mut best = 0u32;
     let mut i = 0;
     while let Some(off) = b[i..].windows(6).position(|w| w == b"/Count") {
         let key = i + off;
-        let mut j = key + 6;
+        i = key + 6;
+        let mut j = i;
         while j < b.len() && b[j].is_ascii_whitespace() {
             j += 1;
         }
@@ -285,14 +355,15 @@ fn scan_counts(b: &[u8]) -> u32 {
             v = v.saturating_mul(10).saturating_add(u32::from(b[j] - b'0'));
             j += 1;
         }
-        if j > digits_at
-            && b[key.saturating_sub(256)..key]
-                .windows(6)
-                .any(|w| w == b"/Pages")
+        // No digits, or a number cut off by the window end: skip.
+        if j == digits_at || j == b.len() {
+            continue;
+        }
+        if let Some((s, e)) = enclosing_dict(b, key)
+            && declares_pages(&b[s..e])
         {
             best = best.max(v);
         }
-        i = key + 6;
     }
     best
 }
@@ -482,5 +553,81 @@ mod tests {
             pdf_page_count(&mut SliceSource::new(b"/Pages /Count 5"), 15, &mut empty),
             0
         );
+    }
+
+    #[test]
+    fn pdf_count_binds_to_its_own_pages_dictionary() {
+        let mut scratch = [0u8; 4096];
+        let mut pdf = b"%PDF-1.4\n2 0 obj << /Type /Pages /Kids [".to_vec();
+        for k in 0..40 {
+            pdf.extend_from_slice(std::format!("{} 0 R ", 10 + k).as_bytes());
+        }
+        pdf.extend_from_slice(b"] /Count 40 >> endobj\n%%EOF");
+        assert_eq!(
+            pdf_page_count(&mut SliceSource::new(&pdf), pdf.len() as u64, &mut scratch),
+            40
+        );
+        let o = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >> endobj\n\
+                  9 0 obj << /Type/Outlines /Count 40 >> endobj\n\
+                  2 0 obj << /Type/Pages /Resources << /Font << >> >> /Count 3 /Kids [3 0 R] >> endobj";
+        assert_eq!(
+            pdf_page_count(&mut SliceSource::new(o), o.len() as u64, &mut scratch),
+            3
+        );
+        let inline = b"<< /Type /Catalog /Pages 2 0 R /Outlines << /Count 40 >> >>";
+        assert_eq!(
+            pdf_page_count(
+                &mut SliceSource::new(inline),
+                inline.len() as u64,
+                &mut scratch
+            ),
+            0
+        );
+        let cut = b"<< /Type /Pages /Count 12";
+        assert_eq!(
+            pdf_page_count(&mut SliceSource::new(cut), cut.len() as u64, &mut scratch),
+            0,
+            "truncated number"
+        );
+    }
+
+    #[test]
+    fn bmp_needs_a_valid_dib_header() {
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0; 12]);
+        bmp.extend_from_slice(&7u32.to_le_bytes());
+        bmp.extend_from_slice(&[1; 12]);
+        assert_eq!(info(&bmp), None);
+    }
+
+    #[test]
+    fn ftyp_generic_brands_use_compatible_brands() {
+        let mk = |major: &[u8; 4], compat: &[u8; 4]| {
+            let mut a = std::vec![0, 0, 0, 24];
+            a.extend_from_slice(b"ftyp");
+            a.extend_from_slice(major);
+            a.extend_from_slice(&[0; 4]);
+            a.extend_from_slice(compat);
+            a
+        };
+        assert_eq!(info(&mk(b"mif1", b"avif")), Some((ImageFormat::Avif, 0, 0)));
+        assert_eq!(info(&mk(b"msf1", b"heic")), Some((ImageFormat::Heic, 0, 0)));
+        assert_eq!(info(&mk(b"mif1", b"heim")), Some((ImageFormat::Heic, 0, 0)));
+        assert_eq!(info(&mk(b"mif1", b"xxxx")), None);
+    }
+
+    #[test]
+    fn tiff_stops_once_both_sizes_are_known() {
+        // Claims 50 entries but the file ends after the two size entries.
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&50u16.to_le_bytes());
+        for (tag, val) in [(256u16, 800u16), (257, 600)] {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&3u16.to_le_bytes());
+            t.extend_from_slice(&1u32.to_le_bytes());
+            t.extend_from_slice(&u32::from(val).to_le_bytes());
+        }
+        assert_eq!(info(&t), Some((ImageFormat::Tiff, 800, 600)));
     }
 }

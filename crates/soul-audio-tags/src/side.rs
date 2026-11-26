@@ -176,7 +176,8 @@ fn has_stamp(t: &[u8], open: u8) -> bool {
     })
 }
 
-/// [`LYRICS_SYNCED`] / [`LYRICS_WORD_SYNC`] bits for a lyrics text.
+/// [`LYRICS_SYNCED`] / [`LYRICS_WORD_SYNC`] bits for a lyrics text (only its
+/// first [`HEADER_CAP`] bytes are examined).
 pub fn lyrics_flags(text: &[u8]) -> u8 {
     let text = &text[..text.len().min(HEADER_CAP)];
     let mut f = 0;
