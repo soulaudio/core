@@ -591,3 +591,96 @@ fn locators_route_to_one_source() {
         "an image is no whole-file track"
     );
 }
+
+// --- Follow-up 1: ambiguous / stale refs, ghost + journal identity ---------
+
+#[test]
+fn a_duplicate_source_uid_never_resolves_to_another_members_track() {
+    let multi = MultiCatalog::new(vec![member(42, "One", 5), member(42, "Two", 5)]);
+    let r = multi.persistent_ref(pack(1, 0)).unwrap();
+    assert_eq!(
+        r,
+        PersistentRef {
+            source_uid: 42,
+            uid: 5
+        }
+    );
+    assert_eq!(multi.resolve_persistent(r), None, "ambiguous source_uid");
+    // One member with that source_uid among others still resolves.
+    let multi = MultiCatalog::new(vec![member(41, "One", 5), member(42, "Two", 5)]);
+    assert_eq!(multi.resolve_persistent(r), Some(pack(1, 0)));
+}
+
+#[test]
+fn ghosts_and_journal_entries_name_their_source() {
+    let multi = MultiCatalog::new(vec![
+        Box::new(bake(&rich(7, "a", 100))),
+        Box::new(bake(&rich(9, "b", 200))),
+    ]);
+    let refs: Vec<_> = (0..multi.ghost_count())
+        .map(|i| multi.ghost_ref(i))
+        .collect();
+    let pr = |source_uid, uid| Some(PersistentRef { source_uid, uid });
+    assert_eq!(refs, [pr(7, 190), pr(7, 191), pr(9, 290), pr(9, 291)]);
+    assert_eq!(multi.ghost_ref(multi.ghost_count()), None);
+    let srcs: Vec<_> = (0..multi.journal_len())
+        .map(|i| multi.journal_source(i))
+        .collect();
+    assert_eq!(srcs, [Some(7), Some(7), Some(9), Some(9)]);
+    assert_eq!(multi.journal_source(multi.journal_len()), None);
+
+    // An ephemeral source (source_uid 0) has no durable identity.
+    let eph = MultiCatalog::new(vec![Box::new(bake(&rich(0, "a", 100)))]);
+    assert_eq!(eph.ghost_ref(0), None);
+    assert_eq!(eph.journal_source(0), None);
+}
+
+#[test]
+fn stale_refs_resolve_to_none() {
+    let (a, b) = (rich(7, "a", 100), rich(9, "b", 200));
+    let multi = MultiCatalog::new(vec![Box::new(bake(&a)), Box::new(bake(&b))]);
+    // A ghosted uid is no live track.
+    let ghost = multi.ghost_ref(0).unwrap();
+    assert_eq!(multi.resolve_persistent(ghost), None);
+    // A ref into a source that is no longer selected.
+    let r = multi.persistent_ref(pack(0, 0)).unwrap();
+    assert_eq!(multi.resolve_persistent(r), Some(pack(0, 0)));
+    let without_a = MultiCatalog::new(vec![Box::new(bake(&b))]);
+    assert_eq!(without_a.resolve_persistent(r), None);
+}
+
+#[test]
+fn the_same_relative_path_in_two_sources_resolves_first_wins() {
+    let mk = |s: u64, title: &str| CatalogInput {
+        tracks: vec![TrackInput {
+            title: title.into(),
+            file_name: "01.flac".into(),
+            uid: 1,
+            folder: 0,
+            disc_no: 1,
+            track_no: 1,
+            ..Default::default()
+        }],
+        artists: vec!["A".into()],
+        genres: vec!["G".into()],
+        albums: vec![AlbumMeta {
+            title: "X".into(),
+            disc_count: 1,
+            ..Default::default()
+        }],
+        folders: vec![FolderInput {
+            path: "Artist/Album".into(),
+            parent: NO_FOLDER,
+        }],
+        source_uid: s,
+        ..Default::default()
+    };
+    let multi = MultiCatalog::new(vec![
+        Box::new(bake(&mk(1, "one"))),
+        Box::new(bake(&mk(2, "two"))),
+    ]);
+    let key = "artist/album/01.flac";
+    assert_eq!(multi.resolve_locator(key), Some(pack(0, 0)), "first wins");
+    assert_eq!(multi.resolve_locator_at(key, None), Some(pack(0, 0)));
+    assert_eq!(multi.resolve_locator_in(1, key, None), Some(pack(1, 0)));
+}

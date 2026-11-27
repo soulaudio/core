@@ -27,7 +27,19 @@
 //! sources). The durable identity of a track is [`PersistentRef`] —
 //! `(source_uid, uid)` — see [`MultiCatalog::persistent_ref`] /
 //! [`MultiCatalog::resolve_persistent`]. A bare uid is ambiguous across
-//! sources, so [`Catalog::id_for_uid`] on an aggregate is always `None`.
+//! sources, so [`Catalog::id_for_uid`] on an aggregate is always `None`; so is
+//! a `source_uid` shared by several members (a copied root), which then never
+//! resolves. Ghosts and journal entries name their source through
+//! [`MultiCatalog::ghost_ref`] / [`MultiCatalog::journal_source`].
+//!
+//! # Locators: first source wins
+//!
+//! A locator key is relative to a source root, and the aggregate does not know
+//! the roots. [`Catalog::resolve_locator`] / [`Catalog::resolve_locator_at`]
+//! therefore try the members in source order and return the **first** match:
+//! when the same relative path exists under two roots, the lower source wins.
+//! A caller that knows the root resolves in that source only with
+//! [`MultiCatalog::resolve_locator_in`].
 //!
 //! # Browse order
 //!
@@ -37,10 +49,16 @@
 //! **integer global entity ranks** — every artist sort name, album title,
 //! folder path and genre name is collated once and ranked over
 //! `(key, source, local)`, exactly the rank the baker would assign in the
-//! union — packed with `(disc, track)` into one `u64`, as the baker does. Only
-//! the Title axis compares collation keys (one per track). Ties break by
+//! union — packed with `(disc, track)` into one `u64`, as the baker does.
+//! Ties break by
 //! source; within one source the member's frozen stream order stands. The
 //! merged order therefore equals baking the union.
+//!
+//! The Title axis needs no ranks: each member's titles are read once into
+//! owned buffers, the 16-byte prefixes of their collation keys (the baker's
+//! `prefix16`) are computed on worker threads, and the merge compares
+//! prefixes, refining by full keys only where prefixes tie. Ranks are built
+//! on the first rank-axis materialization (a failed build is cached).
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
 
@@ -131,7 +149,9 @@ struct Ranks {
 /// Lazily built merge state, guarded by one mutex.
 struct Cache {
     orders: [Option<Vec<u32>>; AXIS_COUNT],
-    ranks: Option<Ranks>,
+    /// Built on the first rank-axis materialization; a failure is kept too
+    /// (re-reading every entity name per call would not heal it).
+    ranks: Option<Result<Ranks, CatalogError>>,
 }
 
 type Member = Box<dyn Catalog + Send>;
@@ -263,17 +283,44 @@ impl MultiCatalog {
     }
 
     /// The current compound id of `r`, or `None` when its source is not a
-    /// member or the uid is unknown there.
+    /// member, the uid is not a live track there (unknown, or a ghost), or
+    /// **several** members share `r.source_uid` (a copied library root): an
+    /// ambiguous source never resolves, so a ref can never land on another
+    /// member's track.
     #[must_use]
     pub fn resolve_persistent(&self, r: PersistentRef) -> Option<TrackId> {
         if r.source_uid == 0 {
             return None;
         }
-        let s = self
-            .members
-            .iter()
-            .position(|m| m.source_uid() == r.source_uid)?;
+        let mut owners =
+            (0..self.members.len()).filter(|&s| self.members[s].source_uid() == r.source_uid);
+        let s = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
         try_pack(s as u32, self.members[s].id_for_uid(r.uid)?).ok()
+    }
+
+    /// The durable identity of ghost `i` (in [`Catalog::ghost`] numbering):
+    /// its source's `source_uid` and its uid. `None` when `i` is out of range,
+    /// the ghost cannot be read, the source is ephemeral (`source_uid == 0`)
+    /// or the ghost has no uid.
+    #[must_use]
+    pub fn ghost_ref(&self, i: u32) -> Option<PersistentRef> {
+        let (_, local, m) = self.route_seq(i, |m| m.ghost_count()).ok()?;
+        let source_uid = m.source_uid();
+        let uid = m.ghost(local).ok()?.uid;
+        (source_uid != 0 && uid != 0).then_some(PersistentRef { source_uid, uid })
+    }
+
+    /// The `source_uid` of the source whose journal holds entry `i` (in
+    /// [`Catalog::journal_entry`] numbering): its locators are relative to
+    /// that source's root. `None` when `i` is out of range or the source is
+    /// ephemeral (`source_uid == 0`).
+    #[must_use]
+    pub fn journal_source(&self, i: u32) -> Option<u64> {
+        let (_, _, m) = self.route_seq(i, |m| m.journal_len()).ok()?;
+        Some(m.source_uid()).filter(|&u| u != 0)
     }
 
     /// [`Catalog::resolve_locator_at`] in one source only — for a caller that
@@ -375,7 +422,75 @@ impl MultiCatalog {
         })
     }
 
-    /// Materialize the merged order for `axis` (k > 1) as compound ids: a
+    /// Materialize the merged Title order (k > 1). Titles are read serially
+    /// per member into owned buffers (members are `!Sync`); the 16-byte
+    /// prefixes of their collation keys are computed on worker threads over
+    /// that owned data; the k-way merge compares prefixes and computes full
+    /// keys only for heads whose prefixes tie. No entity ranks are needed.
+    fn materialize_title(&self) -> Result<Vec<u32>, CatalogError> {
+        let streams: Vec<TitleStream> = self
+            .members
+            .iter()
+            .map(|m| TitleStream::read(&**m))
+            .collect::<Result<_, _>>()?;
+        let total: usize = streams.iter().map(|t| t.locals.len()).sum();
+        let mut prefixes: Vec<Vec<u128>> =
+            streams.iter().map(|t| vec![0; t.locals.len()]).collect();
+        let chunk = total.div_ceil(workers()).max(1);
+        std::thread::scope(|sc| {
+            let mut jobs = Vec::new();
+            for (st, pre) in streams.iter().zip(prefixes.iter_mut()) {
+                for (c, part) in pre.chunks_mut(chunk).enumerate() {
+                    jobs.push(sc.spawn(move || -> Result<(), CatalogError> {
+                        let (mut key, mut lower) = (Vec::new(), String::new());
+                        for (j, slot) in part.iter_mut().enumerate() {
+                            key_into(st.title(c * chunk + j)?, &mut key, &mut lower);
+                            *slot = prefix16(&key);
+                        }
+                        Ok(())
+                    }));
+                }
+            }
+            jobs.into_iter()
+                .try_for_each(|h| h.join().expect("title key worker panicked"))
+        })?;
+
+        let k = streams.len();
+        let mut out = Vec::with_capacity(total);
+        let mut cur = vec![0usize; k];
+        let (mut ka, mut kb, mut lower) = (Vec::new(), Vec::new(), String::new());
+        loop {
+            let mut best: Option<usize> = None;
+            for s in 0..k {
+                if cur[s] >= prefixes[s].len() {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some(b) => {
+                        let (ps, pb) = (prefixes[s][cur[s]], prefixes[b][cur[b]]);
+                        if ps != pb {
+                            ps < pb
+                        } else {
+                            // Equal prefixes: refine by the full keys.
+                            key_into(streams[s].title(cur[s])?, &mut ka, &mut lower);
+                            key_into(streams[b].title(cur[b])?, &mut kb, &mut lower);
+                            ka < kb
+                        }
+                    }
+                };
+                if better {
+                    best = Some(s);
+                }
+            }
+            let Some(s) = best else { break };
+            out.push(try_pack(s as u32, streams[s].locals[cur[s]])?);
+            cur[s] += 1;
+        }
+        Ok(out)
+    }
+
+    /// Materialize the merged order for a rank `axis` (k > 1) as compound ids: a
     /// k-way merge of the members' streams. `k ≤ 16`, so the minimum is a
     /// linear scan over the heads (no heap), and per-source key buffers are
     /// reused (no allocation per track).
@@ -385,13 +500,8 @@ impl MultiCatalog {
         let mut cursor = vec![0u32; k];
         // `(int key, local)` of each source's head; `None` = stream exhausted.
         let mut heads: Vec<Option<(u64, u32)>> = vec![None; k];
-        let mut keys: Vec<Vec<u8>> = vec![Vec::new(); k];
-        let (mut lower, mut text) = (String::new(), Vec::new());
-        let title = axis == BrowseAxis::Title;
-
         let mut advance = |s: usize,
-                           heads: &mut [Option<(u64, u32)>],
-                           keys: &mut [Vec<u8>]|
+                           heads: &mut [Option<(u64, u32)>]|
          -> Result<(), CatalogError> {
             let m = &*self.members[s];
             if cursor[s] >= m.order_len(axis) {
@@ -403,14 +513,7 @@ impl MultiCatalog {
             let t = m.track(local)?;
             let (d, n) = (t.disc_no, t.track_no);
             let int = match axis {
-                BrowseAxis::Title => {
-                    text.resize(usize::from(t.title.len), 0);
-                    let len = m.resolve_str(t.title, &mut text)?;
-                    let name =
-                        std::str::from_utf8(&text[..len]).map_err(|_| CatalogError::Corrupt)?;
-                    key_into(name, &mut keys[s], &mut lower);
-                    0
-                }
+                BrowseAxis::Title => unreachable!("Title is merged by materialize_title"),
                 BrowseAxis::ArtistAlbumTrack => pack_key(rank_of(&r.album_aat, s, t.album)?, d, n),
                 BrowseAxis::Album => pack_key(rank_of(&r.album, s, t.album)?, d, n),
                 BrowseAxis::Folder => pack_key(rank_of(&r.folder, s, t.folder)?, d, n),
@@ -420,31 +523,70 @@ impl MultiCatalog {
             Ok(())
         };
         for s in 0..k {
-            advance(s, &mut heads, &mut keys)?;
+            advance(s, &mut heads)?;
         }
-        loop {
-            // The minimum head by (int key, title key, source).
-            let mut best: Option<usize> = None;
-            for s in 0..k {
-                let Some((int, _)) = heads[s] else { continue };
-                let better = match best {
-                    None => true,
-                    Some(b) => {
-                        let (bint, _) = heads[b].expect("best is live");
-                        if title { keys[s] < keys[b] } else { int < bint }
-                    }
-                };
-                if better {
-                    best = Some(s);
-                }
-            }
-            let Some(s) = best else { break };
-            let (_, local) = heads[s].expect("best is live");
+        // The minimum head by (int key, source); ties keep the lower source.
+        while let Some((s, (_, local))) = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(s, h)| h.map(|h| (s, h)))
+            .min_by_key(|&(s, (int, _))| (int, s))
+        {
             out.push(try_pack(s as u32, local)?);
-            advance(s, &mut heads, &mut keys)?;
+            advance(s, &mut heads)?;
         }
         Ok(out)
     }
+}
+
+/// One member's Title stream, read into owned memory: the stream's track
+/// ids and their titles (concatenated UTF-8, `ends[i]` = end of title `i`).
+struct TitleStream {
+    locals: Vec<u32>,
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl TitleStream {
+    fn read(m: &dyn Catalog) -> Result<Self, CatalogError> {
+        let n = m.order_len(BrowseAxis::Title) as usize;
+        let mut st = TitleStream {
+            locals: Vec::with_capacity(n),
+            text: Vec::with_capacity(n * 32),
+            ends: Vec::with_capacity(n),
+        };
+        for i in 0..n as u32 {
+            let local = m.order(BrowseAxis::Title, i)?;
+            let t = m.track(local)?;
+            let at = st.text.len();
+            st.text.resize(at + usize::from(t.title.len), 0);
+            let len = m.resolve_str(t.title, &mut st.text[at..])?;
+            st.text.truncate(at + len);
+            st.locals.push(local);
+            st.ends.push(st.text.len());
+        }
+        Ok(st)
+    }
+
+    fn title(&self, i: usize) -> Result<&str, CatalogError> {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        std::str::from_utf8(&self.text[start..self.ends[i]]).map_err(|_| CatalogError::Corrupt)
+    }
+}
+
+/// First 16 bytes of a collation key, zero-padded, big-endian (the baker's
+/// prefix): ordering by it agrees with ordering by the full key wherever the
+/// prefixes differ; equal prefixes are refined by the full keys.
+fn prefix16(key: &[u8]) -> u128 {
+    let mut b = [0u8; 16];
+    let n = key.len().min(16);
+    b[..n].copy_from_slice(&key[..n]);
+    u128::from_be_bytes(b)
+}
+
+/// Worker threads for the Title key pass.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8))
 }
 
 /// Resolve a heap `StrRef` (exact length known) into an owned `String`.
@@ -581,11 +723,16 @@ impl Catalog for MultiCatalog {
         let mut cache = self.cache.lock().expect("order-cache mutex poisoned");
         let Cache { orders, ranks } = &mut *cache;
         if orders[ax].is_none() {
-            if ranks.is_none() {
-                *ranks = Some(self.build_ranks()?);
-            }
-            let r = ranks.as_ref().expect("built above");
-            orders[ax] = Some(self.materialize(axis, r)?);
+            let order = if axis == BrowseAxis::Title {
+                self.materialize_title()?
+            } else {
+                let r = ranks
+                    .get_or_insert_with(|| self.build_ranks())
+                    .as_ref()
+                    .map_err(|e| *e)?;
+                self.materialize(axis, r)?
+            };
+            orders[ax] = Some(order);
         }
         orders[ax]
             .as_ref()
