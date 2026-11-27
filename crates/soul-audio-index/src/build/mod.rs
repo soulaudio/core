@@ -11,9 +11,13 @@ use soul_audio_catalog::{
 
 pub use crate::layout::JOURNAL_CAP;
 
+#[doc(hidden)]
+pub mod benchkit;
 mod emit;
 mod heap;
 mod order;
+#[doc(hidden)]
+pub mod synth;
 
 /// One track. `artist`/`album`/`genre`/`folder` are dense ids into the
 /// [`CatalogInput`] tables; `file_name` is the leaf (`01 - Aria.flac`).

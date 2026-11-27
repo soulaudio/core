@@ -51,3 +51,10 @@ required-features = ["build"]
 name = "reader"
 harness = false
 required-features = ["build"]
+
+# Bake budgets (spec §5) for `cargo xtask bench-check`: in-memory bake time,
+# allocator-counted peak, to-file equality, bytes/track over `build::synth`.
+[[bench]]
+name = "bake"
+harness = false
+required-features = ["build"]

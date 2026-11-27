@@ -53,3 +53,20 @@ jobs:
             git fetch --no-tags origin "$target"
             cargo xtask verify --base "origin/$target"
           fi
+
+  # Release benches against the .soulidx v9 budgets (bake time + peak memory,
+  # MultiCatalog merge, warm rescan, bytes/track, DAP block reads). Its own job,
+  # never part of `cargo xtask ci`: it builds the release profile and runs for
+  # minutes. Only for what lands on `main` (pushes to main, PRs into main).
+  bench-check:
+    name: bench budgets
+    if: github.ref_name == 'main' || github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Bench budgets
+        run: cargo xtask bench-check

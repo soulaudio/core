@@ -24,3 +24,9 @@ soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
 # e2e only: real filesystem scan + bake of on-disk fixtures (dev-dep, so it does
 # not enter this crate's normal-dependency surface or shift its tier).
 soul-audio-import = { path = "../soul-audio-import" }
+
+# MultiCatalog merge budget (spec §5) for `cargo xtask bench-check`: every
+# browse axis materialized over 1M synthetic tracks, k = 4 and the k = 1 fast path.
+[[bench]]
+name = "merge"
+harness = false

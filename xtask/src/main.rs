@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::process::{Command, exit};
 
+mod bench_check;
 mod commit_msg;
 mod filterbank_tables;
 mod gate;
@@ -17,7 +18,7 @@ mod sbr_tables;
 mod silk_tables;
 mod vorbis_tables;
 
-const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|check-commit-msg <file>|gen-resample-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
+const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|bench-check|check-commit-msg <file>|gen-resample-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -39,6 +40,8 @@ fn main() {
             "--ignored",
             "--nocapture",
         ]),
+        // Release benches vs the v9 budgets (spec §5); its own CI job, never part of `ci`.
+        "bench-check" => bench_check::run(),
         "check-commit-msg" => commit_msg::check(std::env::args().nth(2)),
         "gen-resample-tables" => resample_tables::run(),
         "check-resample-tables" => resample_tables::check(),
