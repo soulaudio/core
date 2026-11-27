@@ -166,6 +166,21 @@ playback, organizer image handling) needs no new format version:
 - Budgets enforced by benches in CI (`cargo xtask bench-check`, generous margins to avoid flakiness): 1M bake ≤ 2 s and
   peak ≤ 250 MB (measured with a counting allocator); 100k bake ≤ 250 ms; 1M MultiCatalog k=4 ≤ 2 s; DAP model: cold
   screen ≤ 8 blocks, random track 1 block; index size per track ≤ 125 B at 1M synthetic.
+- **Amended 2026-11-27 (user decision): the gate is the realistic synthetic library** (`build::synth`: the assessment's
+  distribution — feat. artists, CJK and long titles, multi-disc albums, MBIDs, loudness, side files, ghosts), not the
+  uniform reader-bench data the numbers above were set on. On realistic data the uniform-data targets are not
+  reachable without format work, so the budgets become:
+  - cold 20-row Album screen at 1M: **≤ 16 blocks** (absolute cap) **and never worse than v8 on the same data** —
+    v8 was baked once from a v8 port of the generator (base `ad1b171`, identical data fingerprint) and recorded: first
+    screen 14, mean over 500 start rows 17.13 (v9: 12 and 14.77); **≤ 8 blocks stays gated on the uniform data**
+    (v9: 8, v8: 10);
+  - index size: **≤ 135 B/track** at 1M realistic synthetic with every section (measured 124.8; the device core,
+    without uids/keys/side files, is reported); the **real library is gated at ≤ 100 B/track** by
+    `cargo xtask real-lib-check` (measured 88.3);
+  - unchanged: 1M in-memory bake ≤ 3000 ms (2 s × 1.5), 100k ≤ 375 ms, streamed 1M peak ≤ 250 MB, 1M k=4 merge
+    ≤ 3000 ms, random track ≤ 1.1 blocks; added: k=1 merge ≤ 250 ms, warm rescan opens 0 files / reads 0 side headers,
+    to-file bake byte-equal to the in-memory one (loose 15 s limit).
+  - `bench-check` is its own CI job (pushes and PRs to `main`), not part of `cargo xtask ci`.
 
 ## 6. API changes (consumers: ng in Phase 0b, firmware)
 - `Catalog`: `track_uid(id)`, `audio_key(id)`, `segment(id)`, `id_for_uid(uid)` (binary search over a uid→id permutation section),

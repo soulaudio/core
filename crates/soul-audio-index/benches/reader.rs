@@ -33,7 +33,7 @@ use embedded_io::{ErrorType, Read, Seek, SeekFrom};
 use soul_audio_catalog::{BrowseAxis, Catalog};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
-use soul_audio_index::build::{CatalogInput, write_index};
+use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput, write_index};
 
 /// SD read granularity — the FS/card transfers at least a 512-byte block.
 const BLOCK: u64 = 512;
@@ -100,6 +100,70 @@ fn strider(n: u32) -> impl Fn() -> u32 {
 /// uids/keys/side files), so the DAP numbers see real-shaped rows and names.
 fn synth(n: u32) -> CatalogInput {
     soul_audio_index::build::synth::synth(n, 7, false)
+}
+
+/// v8 on the SAME data (`synth(1M, 7, false)`), recorded once with the v8
+/// baker and this bench's screen model (base `ad1b171`, a v8 port of
+/// `build::synth`, identical `the_v8_baseline_data_is_frozen` fingerprint):
+/// the first cold Album screen and its mean over the 500 start rows below.
+const V8_COLD_SCREEN_1M: f64 = 14.0;
+const V8_COLD_SCREEN_MEAN_1M: f64 = 17.13;
+
+/// The uniform pre-v9 reader-bench library (one artist per album, 12
+/// tracks/album, `Track NNNNNN - …` titles): the shape behind the spec's
+/// "cold screen <= 8 blocks (v8: 12)".
+fn synth_uniform(n: u32) -> CatalogInput {
+    let albums = n.div_ceil(12);
+    let artists = (albums / 4).max(1);
+    CatalogInput {
+        artists: (0..artists).map(|a| format!("Artist {a:05}")).collect(),
+        folders: (0..albums)
+            .map(|f| FolderInput {
+                path: format!("Music/Artist {:05}/Album {f:05}", f % artists),
+                parent: soul_audio_catalog::NO_FOLDER,
+            })
+            .collect(),
+        albums: (0..albums)
+            .map(|a| AlbumMeta {
+                title: format!("Album {a:05}"),
+                album_artist: a % artists,
+                original_date: soul_audio_catalog::PackedDate::from_year(1960 + (a % 60) as u16),
+                folder: a,
+                disc_count: 1,
+                ..Default::default()
+            })
+            .collect(),
+        tracks: (0..n)
+            .map(|i| {
+                let album = i / 12;
+                TrackInput {
+                    title: format!("Track {i:06} - a representative title"),
+                    artist: album % artists,
+                    album,
+                    folder: album,
+                    track_no: (i % 12 + 1) as u16,
+                    disc_no: 1,
+                    duration_ms: 180_000 + (i % 120_000),
+                    sample_rate: 44_100,
+                    channels: 2,
+                    file_name: format!("{:02} - Track {i:06}.flac", i % 12 + 1),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        genres: vec!["Genre".into()],
+        ..Default::default()
+    }
+}
+
+/// Cold blocks of the first 20-row Album screen of `bytes`.
+fn cold_first_screen(bytes: &[u8]) -> u64 {
+    let m = Rc::new(Meter::default());
+    let r: Reader = IndexReader::new(Metered::new(bytes, m.clone()));
+    let len = r.order_len(BrowseAxis::Album);
+    m.reset(0);
+    render_screen(&r, BrowseAxis::Album, 0, 20, len);
+    m.misses.get()
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +354,11 @@ fn dap_io_model(n: u32) {
     );
 
     if n == 1_000_000 {
-        println!("BENCH dap_cold_screen_blocks_1m {}", cold_screen);
+        println!("BENCH dap_cold_screen_blocks_1m {cold_screen}");
+        println!(
+            "BENCH dap_cold_screen_over_v8_1m {}",
+            cold_screen as f64 - V8_COLD_SCREEN_1M
+        );
         // A random track: its row, from a cold cache each time (a 28 B row
         // straddles a 512 B block boundary ~5% of the time).
         const SAMPLES: u32 = 10_000;
@@ -305,8 +373,8 @@ fn dap_io_model(n: u32) {
             "BENCH dap_random_track_blocks_1m {:.3}",
             misses as f64 / f64::from(SAMPLES)
         );
-        // Reported: the cold Album screen averaged over spread start rows
-        // (the gated number above is the first screen only).
+        // The cold Album screen averaged over spread start rows (gated
+        // against v8's mean on the same data).
         const SCREENS: u32 = 500;
         let mut total = 0u64;
         for k in 0..SCREENS {
@@ -315,9 +383,16 @@ fn dap_io_model(n: u32) {
             render_screen(&r, BrowseAxis::Album, start, ROWS, len);
             total += m.misses.get();
         }
+        let mean = total as f64 / f64::from(SCREENS);
+        println!("BENCH dap_cold_screen_blocks_1m_mean {mean:.2}");
         println!(
-            "BENCH dap_cold_screen_blocks_1m_mean {:.2}",
-            total as f64 / f64::from(SCREENS)
+            "BENCH dap_cold_screen_mean_over_v8_1m {:.2}",
+            mean - V8_COLD_SCREEN_MEAN_1M
+        );
+        let uniform = write_index(&synth_uniform(n)).unwrap();
+        println!(
+            "BENCH dap_cold_screen_blocks_1m_uniform {}",
+            cold_first_screen(&uniform)
         );
     }
 

@@ -48,10 +48,29 @@ pub(crate) const BUDGETS: &[(&str, f64, &str)] = &[
         250.0,
         "MultiCatalog k=1 fast path: no merge",
     ),
+    // Cold 20-row Album screen at 1M on the realistic synthetic library (user
+    // decision 2026-11-27): an absolute cap, never worse than v8 on the same
+    // data (v8 recorded once, see `V8_COLD_SCREEN_*` in the reader bench), and
+    // the spec's 8 blocks on the uniform reader data.
     (
         "dap_cold_screen_blocks_1m",
+        16.0,
+        "cold 20-row screen (realistic data) <= 16 blocks",
+    ),
+    (
+        "dap_cold_screen_over_v8_1m",
+        0.0,
+        "cold first screen: v9 - v8 on the same data <= 0",
+    ),
+    (
+        "dap_cold_screen_mean_over_v8_1m",
+        0.0,
+        "cold screen over 500 start rows: v9 - v8 mean <= 0",
+    ),
+    (
+        "dap_cold_screen_blocks_1m_uniform",
         8.0,
-        "cold 20-row screen <= 8 blocks",
+        "cold 20-row screen (uniform data) <= 8 blocks",
     ),
     (
         "dap_random_track_blocks_1m",
@@ -60,8 +79,8 @@ pub(crate) const BUDGETS: &[(&str, f64, &str)] = &[
     ),
     (
         "bytes_per_track_1m",
-        125.0,
-        "index <= 125 B/track at 1M, every section present",
+        135.0,
+        "index <= 135 B/track at 1M synthetic, every section (real library: <= 100 via real-lib-check)",
     ),
     (
         "warm_rescan_files_opened",
@@ -277,9 +296,14 @@ mod tests {
         assert_eq!(get("bake_100k_ms"), 375.0);
         assert_eq!(get("bake_1m_peak_mb"), 250.0);
         assert_eq!(get("multi_1m_k4_ms"), 3000.0);
-        assert_eq!(get("dap_cold_screen_blocks_1m"), 8.0);
+        // Realistic synthetic library (user decision 2026-11-27): absolute
+        // cap 16, never worse than v8 on the same data, spec 8 on uniform data.
+        assert_eq!(get("dap_cold_screen_blocks_1m"), 16.0);
+        assert_eq!(get("dap_cold_screen_over_v8_1m"), 0.0);
+        assert_eq!(get("dap_cold_screen_mean_over_v8_1m"), 0.0);
+        assert_eq!(get("dap_cold_screen_blocks_1m_uniform"), 8.0);
         assert_eq!(get("dap_random_track_blocks_1m"), 1.1);
-        assert_eq!(get("bytes_per_track_1m"), 125.0);
+        assert_eq!(get("bytes_per_track_1m"), 135.0);
     }
 
     #[test]

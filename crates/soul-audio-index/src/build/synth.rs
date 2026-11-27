@@ -657,3 +657,47 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod frozen {
+    use super::synth;
+
+    /// FNV-1a over what the cold-screen model reads (titles, artist names,
+    /// album titles, AAT inputs) of the reader bench's data.
+    fn fingerprint(n: u32, seed: u64) -> u64 {
+        let c = synth(n, seed, false);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |b: &[u8]| {
+            for &x in b {
+                h = (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for t in &c.tracks {
+            eat(t.title.as_bytes());
+            eat(c.artists[t.artist as usize].as_bytes());
+            eat(&[
+                t.album as u8,
+                (t.album >> 8) as u8,
+                t.disc_no as u8,
+                t.track_no as u8,
+            ]);
+        }
+        for a in &c.albums {
+            eat(a.title.as_bytes());
+        }
+        h
+    }
+
+    /// The reader bench gates the cold screen against v8 numbers recorded
+    /// on `synth(1M, 7, false)` (`V8_COLD_SCREEN_*` in `benches/reader.rs`).
+    /// If the generator changes, those numbers must be re-recorded with the
+    /// v8 baker (see the task-15 report, "Follow-up 1").
+    #[test]
+    fn the_v8_baseline_data_is_frozen() {
+        assert_eq!(
+            fingerprint(20_000, 7),
+            12_595_667_374_135_415_594,
+            "re-record the v8 cold-screen baseline"
+        );
+    }
+}
