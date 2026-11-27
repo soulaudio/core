@@ -6,8 +6,11 @@ synthetic 10k/100k/1M), web research on library identity (Roon, Navidrome, beets
 a survey of 743k Soulseek paths (64k album folders) for side-file conventions.
 
 ## 1. Goals
-1. **Leanest footprint that scales**: ≤ 122 B/track at 1M with every v9 feature present (v8: 225 B/track, 215 MiB);
-   ≤ 92 B/track for the device core. A random track stays 1 block on the DAP; a cold 20-row screen ≤ 8 blocks (v8: 12).
+1. **Leanest footprint that scales**: ~~≤ 122 B/track~~ at 1M with every v9 feature present (v8: 225 B/track, 215 MiB);
+   ≤ 92 B/track for the device core. A random track stays 1 block on the DAP; a cold 20-row screen ~~≤ 8 blocks~~ (v8: 12).
+   (The ≤ 122 B/track and ≤ 8-block figures were set on uniform reader-bench data and are **superseded by the §5
+   "Amended 2026-11-27" gate**: ≤ 135 B/track full and a ≤ 16-block cold screen on the realistic synthetic library — the
+   single normative statement; ≤ 8 blocks stays gated on the uniform data only.)
 2. **Move-proof identity**: a moved/renamed/retagged file keeps its identity, so user data keyed on it survives.
    Unmatched missing tracks become **ghosts** (kept, never auto-purged).
 3. **Side files indexed**: scans, PDF booklets, info (txt/nfo/log/cue) and lyrics are records with a kind and a role,
@@ -163,9 +166,10 @@ playback, organizer image handling) needs no new format version:
   the 4 axes; streamed writer (sections written as produced, temp file + atomic rename).
 - MultiCatalog: k = 1 fast path (no merge); merge via k-way heap over each source's pre-sorted orders using the same u64
   prefixes; StrRef/id packing checks bounds and errors instead of masking.
-- Budgets enforced by benches in CI (`cargo xtask bench-check`, generous margins to avoid flakiness): 1M bake ≤ 2 s and
+- _Original uniform-data budgets — **superseded by the Amended 2026-11-27 note below**; kept only as "the numbers above"
+  that note refers to._ Benches (`cargo xtask bench-check`, generous margins to avoid flakiness) targeted: 1M bake ≤ 2 s and
   peak ≤ 250 MB (measured with a counting allocator); 100k bake ≤ 250 ms; 1M MultiCatalog k=4 ≤ 2 s; DAP model: cold
-  screen ≤ 8 blocks, random track 1 block; index size per track ≤ 125 B at 1M synthetic.
+  screen ~~≤ 8 blocks~~, random track 1 block; index size per track ~~≤ 125 B~~ at 1M synthetic.
 - **Amended 2026-11-27 (user decision): the gate is the realistic synthetic library** (`build::synth`: the assessment's
   distribution — feat. artists, CJK and long titles, multi-disc albums, MBIDs, loudness, side files, ghosts), not the
   uniform reader-bench data the numbers above were set on. On realistic data the uniform-data targets are not
