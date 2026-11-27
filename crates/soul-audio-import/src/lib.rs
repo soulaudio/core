@@ -768,10 +768,21 @@ pub const SCAN_CACHE_VERSION: u32 = 6;
 /// derivation needs either that fallback to suffice or a migration that
 /// rewrites the recorded keys (and an `IDENTITY_VERSION` bump).
 ///
-/// v1: `source_uid`, `next_uid`, `path → TrackIdentity`, ghosts. Cue images
-/// added `TrackIdentity::segments` and `Ghost::cue_track` as defaulted
-/// fields: a v1 identity written before them loads unchanged (no images, no
-/// virtual ghosts), so the version did not change.
+/// **Versioning rules** (the byte format of [`Identity::encode`]):
+/// - Any change to the v1 body (a field added, removed, retyped or
+///   reordered, in `Identity`, `TrackIdentity`, `SegmentIdentity` or
+///   `Ghost`) bumps this version. The encoder destructures every struct, so
+///   a new field does not compile until it is placed in a new version.
+/// - `decode_body_v1` stays frozen forever (`testdata/identity-v1.bin` must
+///   keep decoding to the same identity).
+/// - An older version is read by its own `decode_body_vN` and then migrated
+///   to the current schema in [`Identity::decode`]; never discarded.
+/// - A newer version than this build knows is
+///   [`IdentityDecodeError::NewerVersion`], never a silent discard.
+///
+/// v1: `source_uid`, `next_uid`, `max_issued`, `path -> TrackIdentity` (with
+/// cue-image `segments`), ghosts (with `cue_track`, `image_key`), the move
+/// log: the first core-owned binary format.
 pub const IDENTITY_VERSION: u32 = 1;
 
 /// The identity of one live track: its uid and album uid, plus what

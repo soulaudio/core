@@ -181,3 +181,12 @@ SNR vs ffmpeg (`tests/decode.rs` `realmusic_*`). Native-DSD real music is not
 committed — no CC0 native-DSD recording exists (2L/NativeDSD/Blue Coast are
 commercial); the DSD decode path is covered by the synthetic `tone.dsf`/`.dff`
 and the `dst-slice.dff` conformance slice.
+
+## Identity golden file
+
+`identity-v1.bin` is a v1 library identity (`soul_audio_import::Identity::encode`)
+pinned forever: `identity_codec::tests::the_golden_v1_identity_decodes_forever`
+decodes it to a hard-coded identity and checks the current encoder still writes
+the same bytes. Never regenerate it for a layout change (bump `IDENTITY_VERSION`
+and add a v2 file instead); it was written once by the ignored `write_golden_v1`
+test (`SOUL_WRITE_IDENTITY_GOLDEN=1`).
