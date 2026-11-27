@@ -17,7 +17,7 @@ mod sbr_tables;
 mod silk_tables;
 mod vorbis_tables;
 
-const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|check-commit-msg <file>|gen-resample-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
+const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|check-commit-msg <file>|gen-resample-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -28,6 +28,17 @@ fn main() {
         "ci" => verify(),
         "precommit" => gate::precommit(),
         "qa-audio" => qa_audio(),
+        // Read-only scan + bake of a real library (SOUL_REAL_LIB); never part of `ci`.
+        "real-lib-check" => run(&[
+            "test",
+            "-p",
+            "soul-audio-import",
+            "--test",
+            "real_library",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ]),
         "check-commit-msg" => commit_msg::check(std::env::args().nth(2)),
         "gen-resample-tables" => resample_tables::run(),
         "check-resample-tables" => resample_tables::check(),
