@@ -220,6 +220,20 @@ pub fn read_owned<S: SeekSource>(src: &mut S) -> Result<(Tags, StreamFacts), Tag
 pub fn read_picture_bytes<S: SeekSource>(src: &mut S, p: &Picture) -> Result<Vec<u8>, TagError> {
     match p.encoding {
         DataEncoding::Raw => {
+            // `data_len` is a u32 copied verbatim from the file's own PICTURE/
+            // APIC header (up to ~4 GiB). We scan untrusted Soulseek files, so a
+            // crafted block must never force a huge zeroed pre-allocation. Bound
+            // the declared length by what the source can actually provide (the
+            // bytes between `data_offset` and end-of-source): a length the source
+            // cannot satisfy is a lie — refuse it (`Malformed`) rather than
+            // pre-allocate or return truncated bytes, so an unreadable embedded
+            // picture still falls back to a sidecar cover. A valid picture then
+            // allocates exactly its real size, bounded by the file length.
+            let end = src.seek(SeekFrom::End(0)).map_err(|_| TagError::Io)?;
+            let avail = end.saturating_sub(p.data_offset);
+            if u64::from(p.data_len) > avail {
+                return Err(TagError::Malformed);
+            }
             src.seek(SeekFrom::Start(p.data_offset))
                 .map_err(|_| TagError::Io)?;
             let mut buf = alloc::vec![0u8; p.data_len as usize];
@@ -314,6 +328,34 @@ mod tests {
         let mut src2 = SliceSource::new(&bytes);
         let pic_bytes = read_picture_bytes(&mut src2, &tags.pictures[0]).unwrap();
         assert_eq!(pic_bytes, b"\xFF\xD8\xFF\xEE");
+    }
+
+    #[test]
+    fn read_picture_bytes_refuses_a_data_len_the_source_cannot_satisfy() {
+        // Security (untrusted-input OOM): a crafted FLAC/APIC whose PICTURE
+        // `data_len` claims ~4 GiB while only a handful of real bytes follow must
+        // never force a multi-GB zeroed pre-allocation on the cover-scan path.
+        // A declared length the source cannot satisfy is a lie: it is refused
+        // (`Malformed`) with no allocation — so an unreadable embedded picture
+        // still falls back to a sidecar cover — never a huge alloc / OOM / panic.
+        let bytes = flac_fixture(&["TITLE=x"]);
+        let (tags, _facts) = read_owned(&mut SliceSource::new(&bytes)).unwrap();
+        assert_eq!(tags.pictures.len(), 1);
+
+        let mut lying = tags.pictures[0];
+        assert_eq!(lying.encoding, DataEncoding::Raw);
+        lying.data_len = u32::MAX; // 0xFFFF_FFFF ≈ 4 GiB claimed, 4 real bytes
+
+        let mut src = SliceSource::new(&bytes);
+        assert!(matches!(
+            read_picture_bytes(&mut src, &lying),
+            Err(TagError::Malformed)
+        ));
+
+        // A valid picture (honest `data_len`) still returns its exact bytes.
+        let mut src = SliceSource::new(&bytes);
+        let got = read_picture_bytes(&mut src, &tags.pictures[0]).unwrap();
+        assert_eq!(got, b"\xFF\xD8\xFF\xEE");
     }
 
     #[test]
