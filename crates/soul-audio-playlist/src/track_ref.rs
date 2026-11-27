@@ -1,5 +1,6 @@
-//! Stable, catalog-independent track identity for playlist entries (.soulidx
-//! v9): a [`TrackRef`] names a track by its library's random `source_uid` and
+//! Stable track identity for playlist entries (.soulidx v9): a [`TrackRef`]
+//! (defined in `soul-audio-catalog`, shared with the aggregate's
+//! `persistent_ref`) names a track by its library's random `source_uid` and
 //! the track's per-library `uid`, both of which survive rescans, moves and
 //! re-aggregation (unlike a catalog's internal track id). [`HexU64`] carries a
 //! track's audio key.
@@ -11,52 +12,13 @@
 use core::fmt;
 use core::str::FromStr;
 
-/// A track's stable identity: `(source_uid, uid)`. `source_uid` is the random
-/// id of the library (root) the track lives in; `uid` is the track's uid
-/// within it (minted once, never reused). Text form: `"<16 hex>:<uid>"`,
-/// e.g. `"00abcdef01234567:42"`.
-// unify with multicatalog::PersistentRef at merge
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TrackRef {
-    pub source_uid: u64,
-    pub uid: u32,
-}
+use soul_audio_catalog::parse_hex16;
+pub use soul_audio_catalog::{ParseRefError, TrackRef};
 
 /// A `u64` written as exactly 16 lower-case hex digits (e.g. an audio key),
 /// so it survives formats whose integers are `i64` (TOML).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct HexU64(pub u64);
-
-/// Why a [`TrackRef`] / [`HexU64`] string did not parse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParseRefError {
-    /// Not `<16 hex>` (exactly 16 hex digits, nothing else).
-    Hex,
-    /// The `:` separating the source from the uid is missing (or repeated).
-    Separator,
-    /// The uid is not a plain decimal `u32`.
-    Uid,
-}
-
-impl fmt::Display for ParseRefError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ParseRefError::Hex => "expected exactly 16 hex digits",
-            ParseRefError::Separator => "expected \"<16 hex>:<uid>\"",
-            ParseRefError::Uid => "the uid is not a decimal u32",
-        })
-    }
-}
-
-impl core::error::Error for ParseRefError {}
-
-/// Exactly 16 hex digits (either case) -> `u64`.
-fn parse_hex16(s: &str) -> Result<u64, ParseRefError> {
-    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ParseRefError::Hex);
-    }
-    u64::from_str_radix(s, 16).map_err(|_| ParseRefError::Hex)
-}
 
 impl fmt::Display for HexU64 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,29 +30,6 @@ impl FromStr for HexU64 {
     type Err = ParseRefError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         parse_hex16(s).map(HexU64)
-    }
-}
-
-impl fmt::Display for TrackRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:016x}:{}", self.source_uid, self.uid)
-    }
-}
-
-impl FromStr for TrackRef {
-    type Err = ParseRefError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (src, uid) = s.split_once(':').ok_or(ParseRefError::Separator)?;
-        if uid.contains(':') {
-            return Err(ParseRefError::Separator);
-        }
-        let source_uid = parse_hex16(src)?;
-        // Digits only: `u32::from_str` would also take a leading `+`.
-        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ParseRefError::Uid);
-        }
-        let uid = uid.parse().map_err(|_| ParseRefError::Uid)?;
-        Ok(TrackRef { source_uid, uid })
     }
 }
 
@@ -183,8 +122,6 @@ where
 }
 
 #[cfg(feature = "serde")]
-serde_as_str!(TrackRef, "a track ref string \"<16 hex>:<uid>\"");
-#[cfg(feature = "serde")]
 serde_as_str!(HexU64, "a 16-digit hex string");
 
 #[cfg(test)]
@@ -194,65 +131,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn track_ref_displays_as_16_hex_colon_uid_and_parses_back() {
-        let r = TrackRef {
-            source_uid: 0x00ab_cdef_0123_4567,
-            uid: 42,
+    fn the_playlist_track_ref_is_the_catalog_one() {
+        let r: soul_audio_catalog::TrackRef = TrackRef {
+            source_uid: 1,
+            uid: 2,
         };
-        assert_eq!(r.to_string(), "00abcdef01234567:42");
-        assert_eq!("00abcdef01234567:42".parse::<TrackRef>(), Ok(r));
-        // Upper-case hex reads too; the canonical form is lower-case.
-        assert_eq!("00ABCDEF01234567:42".parse::<TrackRef>(), Ok(r));
-    }
-
-    #[test]
-    fn track_ref_round_trips_the_extremes() {
-        for r in [
-            TrackRef {
-                source_uid: u64::MAX,
-                uid: u32::MAX,
-            },
-            TrackRef {
-                source_uid: 0,
-                uid: 1,
-            },
-            TrackRef {
-                source_uid: 1 << 63,
-                uid: 7,
-            },
-        ] {
-            assert_eq!(r.to_string().parse::<TrackRef>(), Ok(r), "{r}");
-        }
-        assert_eq!(
-            TrackRef {
-                source_uid: u64::MAX,
-                uid: u32::MAX
-            }
-            .to_string(),
-            "ffffffffffffffff:4294967295"
-        );
-    }
-
-    #[test]
-    fn malformed_track_refs_are_rejected() {
-        for bad in [
-            "",
-            ":",
-            "00abcdef01234567",
-            "00abcdef01234567:",
-            ":42",
-            "00abcdef0123456:42",   // 15 digits
-            "00abcdef012345670:42", // 17 digits
-            "00abcdef0123456g:42",
-            "+0abcdef01234567:42",
-            "00abcdef01234567:-1",
-            "00abcdef01234567:+1",
-            "00abcdef01234567:4294967296", // > u32::MAX
-            "00abcdef01234567:4:2",
-            " 00abcdef01234567:42",
-        ] {
-            assert!(bad.parse::<TrackRef>().is_err(), "{bad:?} must not parse");
-        }
+        assert_eq!(r.to_string(), "0000000000000001:2");
     }
 
     #[test]

@@ -24,7 +24,7 @@
 //! # Persistent references
 //!
 //! A packed id is positional (it changes on a re-bake and with the selected
-//! sources). The durable identity of a track is [`PersistentRef`] —
+//! sources). The durable identity of a track is [`TrackRef`] —
 //! `(source_uid, uid)` — see [`MultiCatalog::persistent_ref`] /
 //! [`MultiCatalog::resolve_persistent`]. A bare uid is ambiguous across
 //! sources, so [`Catalog::id_for_uid`] on an aggregate is always `None`; so is
@@ -71,6 +71,9 @@ use soul_audio_catalog::{
 };
 use soul_audio_index::collation::key_into;
 
+/// A track's durable `(source_uid, uid)` (shared with playlists).
+pub use soul_audio_catalog::TrackRef;
+
 /// Bits of a packed id reserved for the source index.
 pub const SOURCE_BITS: u32 = 4;
 /// Bits of a packed id reserved for the local id / string-heap offset.
@@ -115,14 +118,13 @@ pub fn unpack(id: u32) -> (u32, u32) {
     (id >> PAYLOAD_BITS, id & PAYLOAD_MASK)
 }
 
-/// A persistent, bake-independent reference to a track in an aggregate: the
-/// owning source's [`Catalog::source_uid`] and the track's
-/// [`Catalog::track_uid`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PersistentRef {
-    pub source_uid: u64,
-    pub uid: u32,
-}
+/// The former name of [`TrackRef`] (a track's `(source_uid, uid)`): the
+/// aggregate's persistent refs ([`MultiCatalog::persistent_ref`],
+/// [`MultiCatalog::resolve_persistent`]) are the shared
+/// [`soul_audio_catalog::TrackRef`] that playlists store too. Kept as an
+/// alias so existing callers (incl. struct literals) still compile.
+#[deprecated(note = "use soul_audio_catalog::TrackRef (re-exported here as TrackRef)")]
+pub type PersistentRef = TrackRef;
 
 fn axis_index(a: BrowseAxis) -> usize {
     match a {
@@ -269,14 +271,14 @@ impl MultiCatalog {
     /// The durable reference of track `id`: `None` when its source has no
     /// stable identity (`source_uid == 0`) or mints no uids.
     #[must_use]
-    pub fn persistent_ref(&self, id: TrackId) -> Option<PersistentRef> {
+    pub fn persistent_ref(&self, id: TrackId) -> Option<TrackRef> {
         let (s, l) = unpack(id);
         let m = self.member(s).ok()?;
         let source_uid = m.source_uid();
         if source_uid == 0 {
             return None;
         }
-        Some(PersistentRef {
+        Some(TrackRef {
             source_uid,
             uid: m.track_uid(l)?,
         })
@@ -288,7 +290,7 @@ impl MultiCatalog {
     /// ambiguous source never resolves, so a ref can never land on another
     /// member's track.
     #[must_use]
-    pub fn resolve_persistent(&self, r: PersistentRef) -> Option<TrackId> {
+    pub fn resolve_persistent(&self, r: TrackRef) -> Option<TrackId> {
         if r.source_uid == 0 {
             return None;
         }
@@ -306,11 +308,11 @@ impl MultiCatalog {
     /// the ghost cannot be read, the source is ephemeral (`source_uid == 0`)
     /// or the ghost has no uid.
     #[must_use]
-    pub fn ghost_ref(&self, i: u32) -> Option<PersistentRef> {
+    pub fn ghost_ref(&self, i: u32) -> Option<TrackRef> {
         let (_, local, m) = self.route_seq(i, |m| m.ghost_count()).ok()?;
         let source_uid = m.source_uid();
         let uid = m.ghost(local).ok()?.uid;
-        (source_uid != 0 && uid != 0).then_some(PersistentRef { source_uid, uid })
+        (source_uid != 0 && uid != 0).then_some(TrackRef { source_uid, uid })
     }
 
     /// The `source_uid` of the source whose journal holds entry `i` (in
