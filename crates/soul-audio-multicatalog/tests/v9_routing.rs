@@ -12,7 +12,9 @@ use soul_audio_index::build::{
     AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
     write_index,
 };
-use soul_audio_multicatalog::{MAX_LOCAL_ID, MultiCatalog, PersistentRef, pack, try_pack, unpack};
+#[allow(deprecated)]
+use soul_audio_multicatalog::PersistentRef;
+use soul_audio_multicatalog::{MAX_LOCAL_ID, MultiCatalog, TrackRef, pack, try_pack, unpack};
 
 fn bake(input: &CatalogInput) -> IndexReader<SliceSource<'static>> {
     let b: &'static [u8] = Box::leak(write_index(input).unwrap().into_boxed_slice());
@@ -81,14 +83,14 @@ fn persistent_refs_round_trip_across_sources() {
     let r = multi.persistent_ref(id).unwrap();
     assert_eq!(
         r,
-        PersistentRef {
+        TrackRef {
             source_uid: 9,
             uid: 5
         }
     );
     assert_eq!(multi.resolve_persistent(r), Some(id));
     assert_eq!(
-        multi.resolve_persistent(PersistentRef {
+        multi.resolve_persistent(TrackRef {
             source_uid: 8,
             uid: 5
         }),
@@ -600,7 +602,7 @@ fn a_duplicate_source_uid_never_resolves_to_another_members_track() {
     let r = multi.persistent_ref(pack(1, 0)).unwrap();
     assert_eq!(
         r,
-        PersistentRef {
+        TrackRef {
             source_uid: 42,
             uid: 5
         }
@@ -620,7 +622,7 @@ fn ghosts_and_journal_entries_name_their_source() {
     let refs: Vec<_> = (0..multi.ghost_count())
         .map(|i| multi.ghost_ref(i))
         .collect();
-    let pr = |source_uid, uid| Some(PersistentRef { source_uid, uid });
+    let pr = |source_uid, uid| Some(TrackRef { source_uid, uid });
     assert_eq!(refs, [pr(7, 190), pr(7, 191), pr(9, 290), pr(9, 291)]);
     assert_eq!(multi.ghost_ref(multi.ghost_count()), None);
     let srcs: Vec<_> = (0..multi.journal_len())
@@ -683,4 +685,15 @@ fn the_same_relative_path_in_two_sources_resolves_first_wins() {
     assert_eq!(multi.resolve_locator(key), Some(pack(0, 0)), "first wins");
     assert_eq!(multi.resolve_locator_at(key, None), Some(pack(0, 0)));
     assert_eq!(multi.resolve_locator_in(1, key, None), Some(pack(1, 0)));
+}
+
+#[test]
+#[allow(deprecated)]
+fn persistent_ref_is_the_catalog_track_ref() {
+    let r: soul_audio_catalog::TrackRef = PersistentRef {
+        source_uid: u64::MAX,
+        uid: 7,
+    };
+    assert_eq!(r.to_string(), "ffffffffffffffff:7");
+    assert_eq!("ffffffffffffffff:7".parse(), Ok(r));
 }

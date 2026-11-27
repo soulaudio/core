@@ -14,7 +14,9 @@
 #![deny(unconditional_recursion)]
 
 mod side;
+mod track_ref;
 pub use side::{ImageFormat, InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
+pub use track_ref::{ParseRefError, TRACK_REF_MAX_LEN, TrackRef, parse_hex16};
 
 // (The `alloc`/`std` features are reserved for a future desktop in-RAM model +
 // grouping logic; the ports + record shapes here are no-alloc.)
