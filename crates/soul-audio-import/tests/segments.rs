@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use soul_audio_catalog::{Catalog, SideDetail, SideKind};
 use soul_audio_core::SliceSource;
 use soul_audio_import::{
-    RawTrack, ScanCache, ScanOutcome, SegmentSpec, scan_incremental, scan_incremental_with,
+    RawTrack, ScanCache, ScanOutcome, SegmentSpec, Segmenter, scan_incremental,
+    scan_incremental_with,
 };
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::write_index;
@@ -103,7 +104,18 @@ fn segmenter(
 }
 
 fn scan_seg(r: &Path, prior: &ScanCache, calls: &AtomicUsize) -> ScanOutcome {
-    scan_incremental_with(r, prior, 2, &mut |_| {}, &segmenter(calls)).unwrap()
+    let cut = segmenter(calls);
+    let seg = Segmenter {
+        id: "segs-test/1",
+        cut: &cut,
+    };
+    scan_incremental_with(r, prior, 2, &mut |_| {}, seg).unwrap()
+}
+
+fn with<'a>(
+    cut: &'a (dyn Fn(&Path, &RawTrack) -> Option<Vec<SegmentSpec>> + Sync),
+) -> Segmenter<'a> {
+    Segmenter { id: "test", cut }
 }
 
 fn seg_uid(o: &ScanOutcome, title: &str) -> u32 {
@@ -361,13 +373,20 @@ fn an_invalid_segment_table_leaves_a_whole_file_track() {
             },
         ])
     };
-    let s = scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, &overlapping).unwrap();
+    let s = scan_incremental_with(
+        &r,
+        &ScanCache::default(),
+        1,
+        &mut |_| {},
+        with(&overlapping),
+    )
+    .unwrap();
     assert_eq!(s.input.tracks.len(), 1);
     assert!(s.input.tracks[0].segment.is_none());
     write_index(&s.input).unwrap();
     // An empty table is no table either.
     let empty = |_: &Path, _: &RawTrack| Some(Vec::new());
-    let s = scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, &empty).unwrap();
+    let s = scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, with(&empty)).unwrap();
     assert_eq!(s.input.tracks.len(), 1);
 }
 
@@ -397,7 +416,8 @@ fn performer_and_embedded_cue_without_a_side_file() {
             },
         ])
     };
-    let s = scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, &embedded).unwrap();
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, with(&embedded)).unwrap();
     let artist = |i: usize| s.input.artists[s.input.tracks[i].artist as usize].as_str();
     assert_eq!((artist(0), artist(1)), ("Guest", "Tester"));
     let seg = s.input.tracks[0].segment.unwrap();
@@ -470,4 +490,111 @@ fn a_cue_whose_tracks_would_not_be_consecutive_stays_unlinked() {
     let bytes = write_index(&s.input).unwrap();
     let rdr = IndexReader::new(SliceSource::new(&bytes));
     assert!(rdr.resolve_locator_at("img/album.flac", Some(3)).is_some());
+}
+
+#[test]
+fn an_image_back_from_offline_with_an_edited_cue_keeps_every_uid() {
+    let r = root("segs-offline-edit");
+    let calls = AtomicUsize::new(0);
+    put(&r, "Img/Album.flac", &flac("ignored", "Img", 1, 300));
+    put(&r, "Img/Album.segs", b"1 0 A1\n2 2646000 A2\n3 5512500 A3");
+    let s0 = scan_seg(&r, &ScanCache::default(), &calls);
+    let u = [seg_uid(&s0, "A1"), seg_uid(&s0, "A2"), seg_uid(&s0, "A3")];
+    // Offline for one scan: all three become ghosts.
+    let away = r.with_extension("offline");
+    fs::rename(r.join("Img"), &away).unwrap();
+    let s1 = scan_seg(&r, &s0.cache, &calls);
+    assert_eq!(s1.ghosts.len(), 3);
+    // Back at the same path, track 2's start edited (A2's virtual key changes).
+    fs::rename(&away, r.join("Img")).unwrap();
+    put(&r, "Img/Album.segs", b"1 0 A1\n2 2700000 A2\n3 5512500 A3");
+    let s2 = scan_seg(&r, &s1.cache, &calls);
+    assert_eq!(
+        [seg_uid(&s2, "A1"), seg_uid(&s2, "A2"), seg_uid(&s2, "A3")],
+        u
+    );
+    assert!(s2.cache.ghosts().is_empty());
+    // A ghost carries its image key (the cue TRACK fallback's key).
+    assert!(
+        s1.cache
+            .ghosts()
+            .iter()
+            .all(|g| g.image_key != 0 && g.cue_track.is_some())
+    );
+}
+
+#[test]
+fn a_cue_in_the_album_root_re_segments_its_disc_folders() {
+    let r = root("segs-parent-cue");
+    let calls = AtomicUsize::new(0);
+    put(&r, "Box/CD1/Disc.flac", &flac("Disc", "Box", 1, 300));
+    put(&r, "Box/CD1/Extra.flac", &flac("Extra", "Box", 2, 3));
+    // The "cue" lives in the album root, above the image.
+    let cut = |p: &Path, _: &RawTrack| {
+        if p.file_name()? != "Disc.flac" {
+            return None;
+        }
+        let cue = p.parent()?.parent()?.join("Box.cue");
+        let text = fs::read_to_string(&cue).ok()?;
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(
+            text.lines()
+                .map(|l| {
+                    let mut it = l.splitn(3, ' ');
+                    let n: u8 = it.next().unwrap().parse().unwrap();
+                    let start: u64 = it.next().unwrap().parse().unwrap();
+                    SegmentSpec {
+                        start_sample: start,
+                        end_sample: 0,
+                        cue_track: n,
+                        title: it.next().unwrap().into(),
+                        performer: None,
+                        flags: 0,
+                        cue: Some(cue.clone()),
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let seg = Segmenter {
+        id: "parent",
+        cut: &cut,
+    };
+    let s0 = scan_incremental_with(&r, &ScanCache::default(), 1, &mut |_| {}, seg).unwrap();
+    assert_eq!(s0.input.tracks.len(), 2);
+    put(&r, "Box/Box.cue", b"1 0 Whole");
+    let s1 = scan_incremental_with(&r, &s0.cache, 1, &mut |_| {}, seg).unwrap();
+    assert!(
+        s1.input
+            .tracks
+            .iter()
+            .any(|t| t.title == "Whole" && t.segment.is_some()),
+        "a new cue in the album root re-runs the segmenter below it"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_new_segmenter_re_segments_an_unchanged_library() {
+    let r = root("segs-new-segmenter");
+    let calls = AtomicUsize::new(0);
+    put(&r, "Img/Album.flac", &flac("Whole", "Img", 1, 300));
+    put(&r, "Img/Album.segs", b"1 0 Intro\n2 2646000 Middle");
+    // Built with the default hook (no segments) ...
+    let s0 = scan_incremental(&r, &ScanCache::default(), 1, &mut |_| {}).unwrap();
+    assert_eq!(s0.input.tracks.len(), 1);
+    // ... a scan with a real segmenter re-segments the unchanged file once.
+    let s1 = scan_seg(&r, &s0.cache, &calls);
+    assert_eq!(
+        (s1.input.tracks.len(), calls.load(Ordering::SeqCst)),
+        (2, 1)
+    );
+    let s2 = scan_seg(&r, &s1.cache, &calls);
+    assert_eq!(
+        (s2.input.tracks.len(), calls.load(Ordering::SeqCst)),
+        (2, 1)
+    );
+    // And back to the default hook: whole-file again.
+    let s3 = scan_incremental(&r, &s2.cache, 1, &mut |_| {}).unwrap();
+    assert_eq!(s3.input.tracks.len(), 1);
 }

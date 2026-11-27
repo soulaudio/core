@@ -60,6 +60,9 @@ pub enum MatchRule {
     /// Same folder and stem, another extension, duration within
     /// [`FORMAT_CHANGE_TOLERANCE_MS`] (re-encode).
     FormatChange,
+    /// A virtual track: same image audio key and cue TRACK (its start sample
+    /// was edited, so its own key changed).
+    CueTrack,
 }
 
 /// A track that is no longer at its path (`ghost == false`: vanished in this
@@ -74,6 +77,9 @@ pub(crate) struct Gone<'a> {
     pub(crate) missing_since_s: u32,
     /// An image file (its tracks are segments), not a whole-file track.
     pub(crate) image: bool,
+    /// A virtual track: its image's audio key and cue TRACK (the
+    /// [`MatchRule::CueTrack`] key of [`reconcile_segments`]).
+    pub(crate) segment: Option<(u64, u8)>,
 }
 
 /// A path seen for the first time.
@@ -84,6 +90,8 @@ pub(crate) struct Arrived<'a> {
     pub(crate) mbid: &'a str,
     /// An image file (see [`Gone::image`]).
     pub(crate) image: bool,
+    /// See [`Gone::segment`].
+    pub(crate) segment: Option<(u64, u8)>,
 }
 
 /// `arrived[arrived]` is `gone[gone]`, by `rule`.
@@ -229,6 +237,18 @@ impl State {
     }
 }
 
+/// What a candidate pair must satisfy beyond sharing the rule's key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Durations within 1 ms (audio key, MBID).
+    Duration,
+    /// Both durations known and within [`FORMAT_CHANGE_TOLERANCE_MS`], other
+    /// extensions.
+    FormatChange,
+    /// Nothing: the key pins the recording (virtual tracks).
+    Any,
+}
+
 /// One rule: bucket by key, then assign within each bucket.
 fn pair<K: Hash + Eq>(
     gone: &[Gone<'_>],
@@ -237,7 +257,7 @@ fn pair<K: Hash + Eq>(
     rule: MatchRule,
     gkey: impl Fn(&Gone<'_>) -> Option<K>,
     akey: impl Fn(&Arrived<'_>) -> Option<K>,
-    format_change: bool,
+    fit: Fit,
 ) {
     // Buckets in first-gone order (deterministic); arrivals join only buckets
     // that have a gone candidate.
@@ -268,11 +288,13 @@ fn pair<K: Hash + Eq>(
     // extension.
     let fits = |g: usize, a: usize| {
         let (g, a) = (&gone[g], &arrived[a]);
-        if format_change {
-            close(g.duration_ms, a.duration_ms, FORMAT_CHANGE_TOLERANCE_MS)
-                && other_extension(g.path, a.path)
-        } else {
-            g.duration_ms.abs_diff(a.duration_ms) <= 1
+        match fit {
+            Fit::FormatChange => {
+                close(g.duration_ms, a.duration_ms, FORMAT_CHANGE_TOLERANCE_MS)
+                    && other_extension(g.path, a.path)
+            }
+            Fit::Duration => g.duration_ms.abs_diff(a.duration_ms) <= 1,
+            Fit::Any => true,
         }
     };
     let mut found = Vec::new();
@@ -281,7 +303,7 @@ fn pair<K: Hash + Eq>(
             continue;
         }
         let n = gs.len().saturating_mul(arr.len());
-        if format_change || (n <= SCORED_PAIRS_MAX && st.scored + n <= SCORED_TOTAL_MAX) {
+        if fit != Fit::Duration || (n <= SCORED_PAIRS_MAX && st.scored + n <= SCORED_TOTAL_MAX) {
             st.scored += n;
             let mut cands: Vec<(Affinity, usize, usize)> = gs
                 .iter()
@@ -459,7 +481,7 @@ pub(crate) fn reconcile_report(
         MatchRule::AudioKey,
         |g| key(g.audio_key),
         |a| key(a.audio_key),
-        false,
+        Fit::Duration,
     );
     let mb = |s: &str| Some(s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     pair(
@@ -469,7 +491,7 @@ pub(crate) fn reconcile_report(
         MatchRule::Mbid,
         |g| mb(g.mbid),
         |a| mb(a.mbid),
-        false,
+        Fit::Duration,
     );
     let stem = |p: &Path| {
         Some((
@@ -484,16 +506,18 @@ pub(crate) fn reconcile_report(
         MatchRule::FormatChange,
         |g| stem(g.path),
         |a| stem(a.path),
-        true,
+        Fit::FormatChange,
     );
     (st.out, st.scored, ignored)
 }
 
 /// Virtual tracks (segments of images) that vanished or are ghosts × those
-/// seen for the first time, matched by audio key + duration ±1 ms only: a
-/// virtual key derives from its image's key and start sample, so equal keys
-/// mean the same cut of the same audio. No journal (it is file-level), no
-/// MBID, no format change (every segment of an image shares its path).
+/// seen for the first time, by (a) audio key — a virtual key derives from its
+/// image's key and start sample, so it pins the cut by itself and durations
+/// are not compared (an edited end moves the duration, not the identity) —
+/// then (b) image key + cue TRACK ([`Gone::segment`], [`MatchRule::CueTrack`]:
+/// an edited start). No journal (it is file-level), no MBID, no format change
+/// (every segment of an image shares its path).
 pub(crate) fn reconcile_segments(gone: &[Gone<'_>], arrived: &[Arrived<'_>]) -> Vec<Matched> {
     let mut st = State {
         g_used: vec![false; gone.len()],
@@ -509,7 +533,17 @@ pub(crate) fn reconcile_segments(gone: &[Gone<'_>], arrived: &[Arrived<'_>]) -> 
         MatchRule::AudioKey,
         |g| key(g.audio_key),
         |a| key(a.audio_key),
-        false,
+        Fit::Any,
+    );
+    let seg = |s: Option<(u64, u8)>| s.filter(|s| s.0 != 0);
+    pair(
+        gone,
+        arrived,
+        &mut st,
+        MatchRule::CueTrack,
+        |g| seg(g.segment),
+        |a| seg(a.segment),
+        Fit::Any,
     );
     st.out
 }
@@ -528,6 +562,7 @@ mod tests {
             ghost,
             missing_since_s: 0,
             image: false,
+            segment: None,
         }
     }
     fn a(p: &'static str, key: u64, dur: u32, mbid: &'static str) -> Arrived<'static> {
@@ -537,6 +572,7 @@ mod tests {
             duration_ms: dur,
             mbid,
             image: false,
+            segment: None,
         }
     }
     fn pairs(m: &[Matched]) -> Vec<(usize, usize, MatchRule)> {
@@ -770,6 +806,7 @@ mod tests {
                     ghost: *gh,
                     missing_since_s: 0,
                     image: false,
+                    segment: None,
                 })
                 .collect();
             let arrived: Vec<Arrived<'_>> = self
@@ -781,6 +818,7 @@ mod tests {
                     duration_ms: *d,
                     mbid: "",
                     image: false,
+                    segment: None,
                 })
                 .collect();
             reconcile_counted(&gone, &arrived, &[])

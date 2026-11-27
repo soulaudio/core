@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
     FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
-    InfoKind, NO_FOLDER, SideDetail, SideKind,
+    InfoKind, NO_FOLDER, SideKind,
 };
 use soul_audio_index::build::{
     AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
@@ -28,12 +28,18 @@ mod cover;
 mod identity;
 pub mod journal;
 mod keys;
+mod segments;
 mod sidefiles;
 mod walk;
 
 pub use cover::CoverChoice;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use keys::{KIND_FLAC_MD5, content_key};
+use segments::{
+    CachedSegment, SegGone, carry_segments, link_cues, segment_duration_ms, segment_tables,
+    virtual_track,
+};
+pub use segments::{SegmentIdentity, SegmentSpec, Segmenter};
 pub use sidefiles::SideMeta;
 use walk::{WalkCtx, Walked};
 
@@ -456,63 +462,6 @@ impl RawTrack {
     pub fn duration_ms(&self) -> u32 {
         self.duration_ms
     }
-}
-
-/// One virtual track of an image file, as a [`Segmenter`] reports it (cue
-/// sheet TRACK + INDEX 01 positions, Phase 0c). Sample positions are per
-/// channel at the image's sample rate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SegmentSpec {
-    pub start_sample: u64,
-    /// `0` = to the end of the file.
-    pub end_sample: u64,
-    /// The cue sheet's TRACK number.
-    pub cue_track: u8,
-    pub title: String,
-    /// The track's artist; `None` = the image's.
-    pub performer: Option<String>,
-    /// `soul_audio_catalog::SEGMENT_*` bits.
-    pub flags: u8,
-    /// The cue sheet file (absolute); `None` for an embedded CUESHEET. A
-    /// walked side file named here becomes a cue-image side row.
-    pub cue: Option<PathBuf>,
-}
-
-/// Cuts an audio file into virtual tracks: `Some(table)` makes the file an
-/// **image** (it is then never a whole-file track), `None` leaves it a
-/// whole-file track. A table that is empty, or not ordered and disjoint
-/// (sorted by start sample, cue TRACK numbers strictly rising, each segment
-/// ending at or before the next starts, only the last running to the end of
-/// the file, positions below 2^40), counts as `None`. Called during the scan
-/// for a file read in that scan, a file whose cached table's cue sheet
-/// changed or vanished, and every file of a folder with a new or changed
-/// `.cue`; otherwise the cached table is reused. The default
-/// ([`scan_incremental`]) returns `None`; Phase 0c plugs the cue parser in.
-pub type Segmenter<'a> = &'a (dyn Fn(&Path, &RawTrack) -> Option<Vec<SegmentSpec>> + Sync);
-
-/// A segment table entry as cached in the [`Metadata`]: the spec and the
-/// stamp its cue sheet had when it was parsed (`None`: no cue file, or not
-/// walked).
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct CachedSegment {
-    spec: SegmentSpec,
-    cue_stamp: Option<FileStamp>,
-}
-
-/// The identity of one virtual track of an image ([`TrackIdentity::segments`]).
-/// Its audio key is derived (`keys::segment_key(image key, start_sample)`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SegmentIdentity {
-    pub uid: u32,
-    pub start_sample: u64,
-    pub cue_track: u8,
-    pub duration_ms: u32,
-    /// Ghost snapshot.
-    pub title: String,
-    pub artist: String,
 }
 
 /// Read + derive one file's [`RawTrack`] — the single file-opening step. Pure
@@ -975,6 +924,9 @@ pub struct Metadata {
     /// file's header is never read again.
     #[cfg_attr(feature = "serde", serde(default))]
     sides: HashMap<PathBuf, (FileStamp, SideMeta)>,
+    /// The [`Segmenter::id`] the cached segment tables were made with.
+    #[cfg_attr(feature = "serde", serde(default))]
+    segmenter: String,
 }
 
 impl Metadata {
@@ -1015,6 +967,10 @@ pub struct Ghost {
     /// track.
     #[cfg_attr(feature = "serde", serde(default))]
     pub cue_track: Option<u8>,
+    /// For a virtual track: its image's audio key (with `cue_track`, the
+    /// fallback match when the segment's start moved). `0` otherwise.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub image_key: u64,
 }
 
 /// A vanished track matched to a new path (`uid` kept). For an image that
@@ -1344,7 +1300,7 @@ pub fn scan_incremental(
     threads: usize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    scan_incremental_with(root, prior, threads, progress, &no_segments)
+    scan_incremental_with(root, prior, threads, progress, Segmenter::NONE)
 }
 
 /// [`scan_incremental`] with a [`Segmenter`] that cuts image files into
@@ -1371,11 +1327,6 @@ pub fn scan_incremental_with(
     )
 }
 
-/// The default [`Segmenter`]: no file is an image.
-fn no_segments(_: &Path, _: &RawTrack) -> Option<Vec<SegmentSpec>> {
-    None
-}
-
 /// Like [`scan_incremental`], but the extraction parallelism follows a **live**
 /// `target` (clamped to `1..=max_threads`) that the caller may change *during* the
 /// scan — so a desktop head can throttle an in-flight scan when the machine gets
@@ -1388,7 +1339,7 @@ pub fn scan_incremental_throttled(
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    scan_incremental_inner(root, prior, max_threads, target, progress, &no_segments)
+    scan_incremental_inner(root, prior, max_threads, target, progress, Segmenter::NONE)
 }
 
 /// Whether the file now at a path still holds the recording its identity
@@ -1503,19 +1454,9 @@ fn scan_incremental_inner(
         raw.push(r);
     }
 
-    // 3b. Segment tables (cue images). The segmenter runs for a file read in
-    //     this scan, a file whose cached table's cue changed or vanished, and
-    //     every file of a folder whose `.cue` is new or changed; otherwise the
-    //     cached table (or "no table") is reused.
-    let segs = segment_tables(
-        &current,
-        &raw,
-        &from_cache,
-        pmeta,
-        &walked,
-        prior,
-        segmenter,
-    );
+    // 3b. Segment tables (cue images): cached unless something they depend
+    //     on changed (see `Segmenter`).
+    let segs = segment_tables(&current, &raw, &from_cache, &walked, root, prior, segmenter);
     let is_image = |i: usize| segs[i].is_some();
 
     // 4. Identity: the uid counter, then vanished × arrived reconciliation.
@@ -1568,6 +1509,7 @@ fn scan_incremental_inner(
             ghost: false,
             missing_since_s: 0,
             image: t.is_image(),
+            segment: None,
         })
         .collect();
     gone.extend(file_ghosts.iter().map(|&k| {
@@ -1580,6 +1522,7 @@ fn scan_incremental_inner(
             ghost: true,
             missing_since_s: g.missing_since_s,
             image: false,
+            segment: None,
         }
     }));
     let arrived_at: Vec<usize> = (0..current.len()).filter(|&i| arriving[i]).collect();
@@ -1591,6 +1534,7 @@ fn scan_incremental_inner(
             duration_ms: raw[i].duration_ms,
             mbid: &raw[i].mbid,
             image: is_image(i),
+            segment: None,
         })
         .collect();
     let (matched, _, mut journal_ignored) = identity::reconcile_report(&gone, &arrived, &journal);
@@ -1743,6 +1687,7 @@ fn scan_incremental_inner(
                 ghost: false,
                 missing_since_s: 0,
                 image: false,
+                segment: Some((g.image.audio_key, g.seg.cue_track)),
             })
             .chain(virtual_ghosts.iter().map(|&k| {
                 let g = &pid.ghosts[k];
@@ -1754,6 +1699,7 @@ fn scan_incremental_inner(
                     ghost: true,
                     missing_since_s: g.missing_since_s,
                     image: false,
+                    segment: g.cue_track.map(|n| (g.image_key, n)),
                 }
             }))
             .collect();
@@ -1767,6 +1713,7 @@ fn scan_incremental_inner(
                     duration_ms: segment_duration_ms(spec, &raw[i]),
                     mbid: "",
                     image: false,
+                    segment: Some((raw[i].audio_key, spec.cue_track)),
                 }
             })
             .collect();
@@ -1840,6 +1787,7 @@ fn scan_incremental_inner(
             artist: text(&t.artist, |r| &r.artist_name),
             album: text(&t.album, |r| &r.album_name),
             cue_track: None,
+            image_key: 0,
         });
     }
     for (g, _) in seg_gone.iter().zip(&seg_gone_taken).filter(|(_, t)| !**t) {
@@ -1864,6 +1812,7 @@ fn scan_incremental_inner(
             artist: g.seg.artist.clone(),
             album: g.image.album.clone(),
             cue_track: Some(g.seg.cue_track),
+            image_key: g.image.audio_key,
         });
     }
 
@@ -1872,7 +1821,10 @@ fn scan_incremental_inner(
     //    not itself a track. A uid already taken in this scan (only a
     //    corrupt cache can repeat one) is replaced by a fresh one rather
     //    than baked twice.
-    let mut metadata = Metadata::default();
+    let mut metadata = Metadata {
+        segmenter: segmenter.id.to_owned(),
+        ..Metadata::default()
+    };
     let mut tracks_raw: Vec<RawTrack> = Vec::with_capacity(current.len());
     // Per baked track: uid, prior album uid, segment (virtual tracks).
     let mut uids = Vec::with_capacity(current.len());
@@ -2034,217 +1986,6 @@ fn scan_incremental_inner(
         stats,
         covers,
     })
-}
-
-/// A segment of an image that vanished (with its image) or was dropped
-/// from its image's table.
-struct SegGone<'a> {
-    /// The image's (last) path.
-    path: &'a Path,
-    image: &'a TrackIdentity,
-    seg: &'a SegmentIdentity,
-}
-
-impl SegGone<'_> {
-    fn key(&self) -> u64 {
-        keys::segment_key(self.image.audio_key, self.seg.start_sample)
-    }
-}
-
-fn is_cue_sheet(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue"))
-}
-
-/// Every file's segment table (`None`: a whole-file track), reusing the
-/// cached one unless the file was read in this scan, its cue sheet's stamp
-/// changed (or it vanished), or its folder has a new or changed `.cue`.
-fn segment_tables(
-    current: &[(PathBuf, FileStamp)],
-    raw: &[RawTrack],
-    from_cache: &[bool],
-    pmeta: &HashMap<PathBuf, MetaEntry>,
-    walked: &Walked,
-    prior: &ScanCache,
-    segmenter: Segmenter<'_>,
-) -> Vec<Option<Vec<CachedSegment>>> {
-    let side_stamp: HashMap<&Path, FileStamp> =
-        walked.side.iter().map(|(p, s)| (p.as_path(), *s)).collect();
-    let cue_dirs: HashSet<&Path> = walked
-        .side
-        .iter()
-        .filter(|(p, s)| {
-            is_cue_sheet(p) && prior.metadata.sides.get(p).is_none_or(|(old, _)| old != s)
-        })
-        .filter_map(|(p, _)| p.parent())
-        .collect();
-    let stamp_of_cue = |c: &SegmentSpec| c.cue.as_deref().and_then(|q| side_stamp.get(q).copied());
-    current
-        .iter()
-        .enumerate()
-        .map(|(i, (p, _))| {
-            let cached = pmeta.get(p).filter(|_| from_cache[i]).map(|e| &e.segments);
-            let stale = cached.is_some_and(|c| {
-                c.iter()
-                    .any(|s| s.spec.cue.is_some() && stamp_of_cue(&s.spec) != s.cue_stamp)
-            });
-            let in_cue_dir = p.parent().is_some_and(|d| cue_dirs.contains(d));
-            if cached.is_none() || stale || in_cue_dir {
-                let table = valid_segments(segmenter(p, &raw[i])?)?;
-                Some(
-                    table
-                        .into_iter()
-                        .map(|spec| CachedSegment {
-                            cue_stamp: stamp_of_cue(&spec),
-                            spec,
-                        })
-                        .collect(),
-                )
-            } else {
-                cached.filter(|c| !c.is_empty()).cloned()
-            }
-        })
-        .collect()
-}
-
-/// The table sorted by start sample if it is non-empty, ordered and
-/// disjoint (the baker's rules, see [`Segmenter`]); else `None`.
-fn valid_segments(mut v: Vec<SegmentSpec>) -> Option<Vec<SegmentSpec>> {
-    const LIMIT: u64 = soul_audio_index::layout::SEGMENT_SAMPLE_LIMIT;
-    v.sort_by_key(|s| s.start_sample);
-    let own = |s: &SegmentSpec| {
-        s.start_sample < LIMIT
-            && s.end_sample < LIMIT
-            && (s.end_sample == 0 || s.end_sample > s.start_sample)
-    };
-    let ordered = v.windows(2).all(|p| {
-        p[0].end_sample != 0
-            && p[0].end_sample <= p[1].start_sample
-            && p[0].cue_track < p[1].cue_track
-    });
-    (!v.is_empty() && v.iter().all(own) && ordered).then_some(v)
-}
-
-/// A virtual track's length: its sample range at the image's rate (to the
-/// image's end for `end_sample == 0`); `0` when the rate is unknown.
-fn segment_duration_ms(spec: &SegmentSpec, image: &RawTrack) -> u32 {
-    let rate = u64::from(image.sample_rate);
-    if rate == 0 {
-        return 0;
-    }
-    let ms = if spec.end_sample != 0 {
-        (spec.end_sample - spec.start_sample).saturating_mul(1000) / rate
-    } else {
-        u64::from(image.duration_ms).saturating_sub(spec.start_sample.saturating_mul(1000) / rate)
-    };
-    u32::try_from(ms).unwrap_or(u32::MAX)
-}
-
-/// The track row of one segment of `image`: the image's tags with the
-/// segment's title, performer (else the image's artist), cue TRACK as track
-/// number, length and virtual audio key. The image's recording MBID names
-/// the whole file, so a virtual track has none.
-fn virtual_track(image: &RawTrack, spec: &SegmentSpec) -> RawTrack {
-    let mut v = image.clone();
-    v.title = spec.title.clone();
-    if let Some(p) = &spec.performer {
-        v.artist_name = p.clone();
-        v.artist_sort = None;
-    }
-    v.track_no = u16::from(spec.cue_track);
-    v.duration_ms = segment_duration_ms(spec, image);
-    v.audio_key = keys::segment_key(image.audio_key, spec.start_sample);
-    v.mbid = String::new();
-    v
-}
-
-/// Segment uids carried from an image's old table to its new one: equal
-/// start sample first, then equal cue TRACK, one-to-one, in table order.
-/// `out[new] = Some(old index)`.
-fn carry_segments(new: &[CachedSegment], old: &[SegmentIdentity]) -> Vec<Option<usize>> {
-    let mut out = vec![None; new.len()];
-    let mut used = vec![false; old.len()];
-    let rules: [fn(&SegmentSpec, &SegmentIdentity) -> bool; 2] = [
-        |n, o| n.start_sample == o.start_sample,
-        |n, o| n.cue_track == o.cue_track,
-    ];
-    for rule in rules {
-        for (n, slot) in new.iter().zip(out.iter_mut()) {
-            if slot.is_some() {
-                continue;
-            }
-            if let Some(k) = (0..old.len()).find(|&k| !used[k] && rule(&n.spec, &old[k])) {
-                used[k] = true;
-                *slot = Some(k);
-            }
-        }
-    }
-    out
-}
-
-/// Point each virtual track at its cue sheet's side row (`cues[track]`) and
-/// make that row a cue-image row naming them. Skipped — the tracks keep no
-/// cue, the row its classification — when the cue is not a side row of the
-/// tracks' album, drives more than 255 tracks, or its tracks would not be
-/// consecutive in TrackId order (another track of the album sorts between
-/// them: within an album TrackIds follow disc, track number, input order).
-fn link_cues(input: &mut CatalogInput, side_paths: &[PathBuf], cues: &[Option<&Path>]) {
-    let row_of: HashMap<&Path, usize> = side_paths
-        .iter()
-        .enumerate()
-        .map(|(k, p)| (p.as_path(), k))
-        .collect();
-    let mut drives: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (t, cue) in cues.iter().enumerate() {
-        if let Some(&row) = cue.and_then(|c| row_of.get(c)) {
-            drives.entry(row).or_default().push(t);
-        }
-    }
-    if drives.is_empty() {
-        return;
-    }
-    let albums: HashSet<u32> = drives
-        .values()
-        .flat_map(|m| m.iter().map(|&t| input.tracks[t].album))
-        .collect();
-    let mut by_album: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (k, t) in input.tracks.iter().enumerate() {
-        if albums.contains(&t.album) {
-            by_album.entry(t.album).or_default().push(k);
-        }
-    }
-    for v in by_album.values_mut() {
-        v.sort_by_key(|&k| (input.tracks[k].disc_no, input.tracks[k].track_no, k));
-    }
-    for (row, members) in drives {
-        let album = input.tracks[members[0]].album;
-        let same_album = input.side_files[row].album == album
-            && members.iter().all(|&m| input.tracks[m].album == album);
-        let Ok(count) = u8::try_from(members.len()) else {
-            continue;
-        };
-        if !same_album {
-            continue;
-        }
-        let set: HashSet<usize> = members.iter().copied().collect();
-        let order = &by_album[&album];
-        let pos: Vec<usize> = (0..order.len())
-            .filter(|&p| set.contains(&order[p]))
-            .collect();
-        if pos[pos.len() - 1] - pos[0] + 1 != pos.len() {
-            continue;
-        }
-        let sf = &mut input.side_files[row];
-        sf.kind = SideKind::Info;
-        sf.detail = SideDetail::CueImage {
-            first_track: order[pos[0]] as u32,
-            count,
-        };
-        for &m in &members {
-            if let Some(s) = &mut input.tracks[m].segment {
-                s.cue_side = Some(row as u32);
-            }
-        }
-    }
 }
 
 /// Each album's cover candidates, chosen from the walk alone (no file is
@@ -2468,6 +2209,7 @@ pub fn relink(
             artist: old.artist,
             album: old.album,
             cue_track: None,
+            image_key: 0,
         });
     }
     Ok(displaced)
@@ -2583,6 +2325,7 @@ mod uid_tests {
             artist: String::new(),
             album: String::new(),
             cue_track: None,
+            image_key: 0,
         });
         let before = c.identity.clone();
         assert_eq!(relink(&mut c, u1, &p0), Err(RelinkError::UidInUse(p1)));
@@ -2610,6 +2353,7 @@ mod uid_tests {
             artist: String::new(),
             album: String::new(),
             cue_track: None,
+            image_key: 0,
         });
         assert_eq!(purge_ghosts(&mut c, &[top + 5000]), 1);
         c.identity.next_uid = 0;
@@ -2673,6 +2417,7 @@ mod uid_tests {
             artist: String::new(),
             album: String::new(),
             cue_track: None,
+            image_key: 0,
         };
         c.identity.ghosts = vec![ghost(2), ghost(77), ghost(77)];
         let s1 = scan(&root, &c).unwrap();
@@ -2892,7 +2637,13 @@ mod serde_tests {
             };
             Some(vec![s(0, 100, 1), s(100, 0, 2)])
         };
-        let scan = |c: &ScanCache| super::scan_incremental_with(&dir, c, 1, &mut |_| {}, &seg);
+        let scan = |c: &ScanCache| {
+            let s = super::Segmenter {
+                id: "serde-test",
+                cut: &seg,
+            };
+            super::scan_incremental_with(&dir, c, 1, &mut |_| {}, s)
+        };
         let s0 = scan(&ScanCache::default()).unwrap();
         assert_eq!(
             (s0.input.tracks.len(), calls.load(Ordering::SeqCst)),
@@ -2925,7 +2676,8 @@ mod serde_tests {
             assert!(t.as_object_mut().unwrap().remove("segments").is_some());
         }
         for g in v["ghosts"].as_array_mut().unwrap() {
-            assert!(g.as_object_mut().unwrap().remove("cue_track").is_some());
+            let g = g.as_object_mut().unwrap();
+            assert!(g.remove("cue_track").is_some() && g.remove("image_key").is_some());
         }
         let old: Identity = serde_json::from_value(v).unwrap();
         assert_eq!(&old, plain.cache.identity());
