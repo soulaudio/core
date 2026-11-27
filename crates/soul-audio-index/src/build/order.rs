@@ -84,18 +84,98 @@ pub(crate) fn title_order_with(tracks: &[super::TrackInput], budget: usize) -> V
         }
     });
     v.sort_unstable();
-    let mut i = 0;
-    while i < v.len() {
-        let mut j = i + 1;
-        while j < v.len() && v[j].0 == v[i].0 {
+    // Tie runs whose keys fit one worker's share of the budget are refined in
+    // parallel (one key arena per worker); larger runs go through
+    // `refine_run`'s chunked merge, one run at a time.
+    let w = workers();
+    let per_worker = budget / w;
+    let title = |k: u32| tracks[k as usize].title.as_str();
+    let mut small: Vec<&mut [(u128, u32)]> = Vec::new();
+    let mut large: Vec<&mut [(u128, u32)]> = Vec::new();
+    let mut small_len = 0usize;
+    let mut rest: &mut [(u128, u32)] = &mut v;
+    while !rest.is_empty() {
+        let mut j = 1;
+        while j < rest.len() && rest[j].0 == rest[0].0 {
             j += 1;
         }
-        if j - i > 1 {
-            refine_run(tracks, &mut v[i..j], budget);
+        let (run, tail) = rest.split_at_mut(j);
+        rest = tail;
+        if run.len() < 2 {
+            continue;
         }
-        i = j;
+        let est: usize = run.iter().map(|e| key_estimate(title(e.1))).sum();
+        if est < per_worker {
+            small_len += run.len();
+            small.push(run);
+        } else {
+            large.push(run);
+        }
+    }
+    // Balance the small runs over the workers by entry count.
+    let share = small_len.div_ceil(w).max(1);
+    let mut groups: Vec<Vec<&mut [(u128, u32)]>> = Vec::with_capacity(w);
+    let mut acc = share;
+    for run in small {
+        if acc >= share {
+            groups.push(Vec::new());
+            acc = 0;
+        }
+        acc += run.len();
+        groups.last_mut().expect("a group was pushed").push(run);
+    }
+    std::thread::scope(|s| {
+        for group in groups {
+            s.spawn(move || {
+                let mut arena = SortArena::default();
+                for run in group {
+                    arena.sort_run(tracks, run);
+                }
+            });
+        }
+    });
+    for run in large {
+        refine_run(tracks, run, budget);
     }
     v.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Estimated bytes of a title's full collation key plus its entry (about
+/// twice the title: the article-stripped primary + the full name).
+fn key_estimate(title: &str) -> usize {
+    2 * title.len() + 2 + core::mem::size_of::<(Vec<u8>, u32)>()
+}
+
+/// Reused buffers for sorting a small tie run by (full key, index) without
+/// a per-entry allocation.
+#[derive(Default)]
+struct SortArena {
+    keys: Vec<u8>,
+    spans: Vec<(u32, u32, u32)>,
+    key: Vec<u8>,
+    lower: String,
+}
+
+impl SortArena {
+    fn sort_run(&mut self, tracks: &[super::TrackInput], run: &mut [(u128, u32)]) {
+        self.keys.clear();
+        self.spans.clear();
+        for &(_, k) in run.iter() {
+            collation::key_into(&tracks[k as usize].title, &mut self.key, &mut self.lower);
+            let start = self.keys.len() as u32;
+            self.keys.extend_from_slice(&self.key);
+            self.spans.push((start, self.keys.len() as u32, k));
+        }
+        let keys = &self.keys;
+        self.spans.sort_unstable_by(|a, b| {
+            keys[a.0 as usize..a.1 as usize]
+                .cmp(&keys[b.0 as usize..b.1 as usize])
+                .then(a.2.cmp(&b.2))
+        });
+        for (slot, span) in run.iter_mut().zip(&self.spans) {
+            slot.1 = span.2;
+        }
+    }
 }
 
 /// Order a run of equal-prefix entries by (full key, index) holding about
@@ -110,8 +190,7 @@ fn refine_run(tracks: &[super::TrackInput], run: &mut [(u128, u32)], budget: usi
     let title = |k: u32| tracks[k as usize].title.as_str();
     let w = workers();
     let per_chunk = budget / w;
-    // A key is about twice its title (article-stripped primary + full name).
-    let est = |k: u32| 2 * title(k).len() + 2 + core::mem::size_of::<(Vec<u8>, u32)>();
+    let est = |k: u32| key_estimate(title(k));
     let mut bounds: Vec<usize> = Vec::new(); // chunk ends
     let mut acc = 0usize;
     for (p, e) in run.iter().enumerate() {
@@ -278,15 +357,15 @@ pub(crate) fn compute(input: &CatalogInput) -> Orders {
 
 /// Folder ids sorted by normalized path bytes (`norm_locator_byte`), then id.
 pub(crate) fn folder_locator(input: &CatalogInput) -> Vec<u32> {
-    let mut ids: Vec<u32> = (0..input.folders.len() as u32).collect();
-    let norm = |f: u32| {
-        input.folders[f as usize]
-            .path
-            .bytes()
-            .map(norm_locator_byte)
-    };
-    ids.sort_by(|&a, &b| norm(a).cmp(norm(b)).then(a.cmp(&b)));
-    ids
+    // Normalize each path once (not per comparison), then sort (key, id).
+    let mut keyed: Vec<(Vec<u8>, u32)> = input
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(f, fi)| (fi.path.bytes().map(norm_locator_byte).collect(), f as u32))
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, f)| f).collect()
 }
 
 #[cfg(test)]

@@ -543,22 +543,33 @@ impl<'a> Plan<'a> {
         // Optional sections (each written only when non-empty).
         let mut uid_index = Vec::new();
         if input.tracks.iter().any(|t| t.uid != 0) {
-            uid_index = (0..n as u32).collect();
-            uid_index.sort_unstable_by_key(|&tid| input.tracks[o.aat[tid as usize] as usize].uid);
+            // Sorted `(uid, tid)` pairs (uids are distinct): a cache-friendly
+            // sort instead of a random-access key per comparison.
+            let mut pairs: Vec<(u32, u32)> = input
+                .tracks
+                .iter()
+                .zip(&o.id_of)
+                .map(|(t, &tid)| (t.uid, tid))
+                .collect();
+            pairs.sort_unstable();
+            uid_index = pairs.into_iter().map(|(_, tid)| tid).collect();
         }
         let has_audio_keys = input.tracks.iter().any(|t| t.audio_key != 0);
         let has_album_uids = input.albums.iter().any(|a| a.uid != 0);
+        // Walk the tracks in input order (sequential string reads), then sort
+        // the sparse rows by TrackId (distinct keys).
         let (mut track_mbids, mut loud) = (Vec::new(), Vec::new());
-        for (tid, &i) in o.aat.iter().enumerate() {
-            let t = &input.tracks[i as usize];
+        for (t, &tid) in input.tracks.iter().zip(&o.id_of) {
             if let Some(m) = Mbid::parse(&t.mbid) {
-                track_mbids.push((tid as u32, m.0));
+                track_mbids.push((tid, m.0));
             }
             if let Some(l) = t.loudness {
                 let v = [l.integrated_lufs, l.lra, l.true_peak_dbtp, l.plr, l.dr].map(centi);
-                loud.push((tid as u32, v));
+                loud.push((tid, v));
             }
         }
+        track_mbids.sort_unstable_by_key(|e| e.0);
+        loud.sort_unstable_by_key(|e| e.0);
         let album_mbids: Vec<(u32, [u8; 16])> = input
             .albums
             .iter()
