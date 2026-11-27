@@ -1,32 +1,20 @@
-//! The library walk, gated by folder mtimes: a folder that held no audio last
-//! time and whose mtime is unchanged is not listed again — its cached entries
-//! are reused (artwork-only `Scans/`, `Artwork/` and parent folders on a warm
-//! rescan). Folders with audio are always listed, so every audio file is
-//! `stat`ed on every scan.
+//! The library walk: every folder is listed on every scan, and each file's
+//! stamp comes from its listing (no extra `stat`). A warm rescan stays cheap
+//! because what follows the walk is gated by those stamps (tag reads, side-file
+//! header reads) and the cover choice is made from the walk itself.
 //!
-//! A folder's mtime changes when an entry is added, removed or renamed in it,
-//! not when a file inside it is rewritten in place: a reused folder keeps the
-//! cached stamps of its files until something is added, removed or renamed.
+//! Folder-mtime gating (reusing an unchanged artwork folder's listing) was
+//! tried and dropped: it measured slower on a warm walk (+21% on the real
+//! library) and served stale stamps after an in-place rewrite, which does not
+//! change a folder's mtime on NTFS.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::{FileStamp, ScanPhase, ScanProgress, Skips, is_supported, stamp_of};
 
 /// Last-resort recursion guard against a pathological tree.
 const MAX_DEPTH: usize = 64;
-
-/// One directory as last listed.
-#[derive(Clone, Debug, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DirListing {
-    /// The folder's mtime when listed; 0 = never reuse this listing.
-    mtime_ns: u128,
-    /// It held a file with an audio extension (always re-listed then).
-    had_audio: bool,
-    /// `(name, is_dir, stamp)`, sorted by name.
-    entries: Vec<(String, bool, FileStamp)>,
-}
 
 /// What a walk found: the audio files to import and the side files, each with
 /// its stamp (from the directory listing, no extra `stat`), plus every folder
@@ -41,10 +29,9 @@ pub(crate) struct Walked {
     pub(crate) unreadable: HashSet<PathBuf>,
 }
 
-/// The walk's state: the prior listings, the listings to keep, the result.
-pub(crate) struct WalkCtx<'a> {
-    pub(crate) prior: &'a HashMap<PathBuf, DirListing>,
-    pub(crate) next: HashMap<PathBuf, DirListing>,
+/// The walk's state and result.
+#[derive(Default)]
+pub(crate) struct WalkCtx {
     pub(crate) out: Walked,
     pub(crate) skips: Skips,
     pub(crate) visited: HashSet<PathBuf>,
@@ -52,154 +39,72 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) dirs_listed: usize,
 }
 
-impl<'a> WalkCtx<'a> {
-    pub(crate) fn new(prior: &'a HashMap<PathBuf, DirListing>) -> Self {
-        Self {
-            prior,
-            next: HashMap::new(),
-            out: Walked::default(),
-            skips: Skips::default(),
-            visited: HashSet::new(),
-            dirs_listed: 0,
-        }
-    }
+/// Skip dotfiles / dot-dirs (macOS `._*` AppleDouble sidecars, `.DS_Store`, …).
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'))
 }
 
-/// The mtime of `path` by a `stat` (0 when it cannot be read).
-pub(crate) fn mtime_of(path: &Path) -> u128 {
-    std::fs::metadata(path).map_or(0, |m| stamp_of(&m).mtime_ns)
-}
-
-/// One listed entry: its name (lossy when not UTF-8), whether it is a
-/// directory, and its stamp.
-struct Entry {
-    name: std::ffi::OsString,
-    is_dir: bool,
-    stamp: FileStamp,
-}
-
-/// List `dir`, sorted by name. Returns the entries and whether the listing
-/// may be cached (no non-UTF-8 name, no entry whose metadata failed).
-/// Importable audio files whose metadata fails are recorded as unreadable.
-fn list(dir: &Path, out: &mut Walked) -> std::io::Result<(Vec<Entry>, bool, bool)> {
-    let mut entries = Vec::new();
-    let mut cacheable = true;
-    let mut had_audio = false;
-    for e in std::fs::read_dir(dir)?.filter_map(Result::ok) {
-        let name = e.file_name();
-        let path = dir.join(&name);
-        let utf8 = name.to_str();
-        if utf8.is_none() {
-            cacheable = false; // a non-UTF-8 name: never cache this listing
-        }
-        // The listing's metadata, except through a symlink (followed).
-        let meta = match e.file_type() {
-            Ok(t) if t.is_symlink() => std::fs::metadata(&path),
-            _ => e.metadata(),
-        };
-        let Ok(meta) = meta else {
-            cacheable = false;
-            if !is_hidden(&name) && is_supported(&path) {
-                out.unreadable.insert(path);
-            }
-            continue;
-        };
-        if !meta.is_dir()
-            && utf8.is_some_and(|n| !n.starts_with('.') && soul_audio_tags::side::is_audio_name(n))
-        {
-            had_audio = true;
-        }
-        entries.push(Entry {
-            name,
-            is_dir: meta.is_dir(),
-            stamp: stamp_of(&meta),
-        });
-    }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok((entries, cacheable, had_audio))
-}
-
-fn is_hidden(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.starts_with('.'))
-}
-
-/// Recursively collect files under `dir` (whose own mtime, by a `stat`, is
-/// `mtime_ns`), sorted for deterministic ids.
+/// Recursively collect files under `dir`, sorted for deterministic ids.
 /// Robust like the desktop service scan: symlink cycles terminate (canonical
 /// visited-set), an unreadable subdir is skipped with a warning, and only the
 /// root's own failure propagates. One [`Discovering`](ScanPhase::Discovering)
-/// event per walked folder.
+/// event per listed folder.
 pub(crate) fn walk(
     dir: &Path,
-    mtime_ns: u128,
-    cx: &mut WalkCtx<'_>,
+    cx: &mut WalkCtx,
     depth: usize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<()> {
     if depth >= MAX_DEPTH || !cx.visited.insert(std::fs::canonicalize(dir)?) {
         return Ok(());
     }
-    let reuse = cx
-        .prior
-        .get(dir)
-        .filter(|p| mtime_ns != 0 && p.mtime_ns == mtime_ns && !p.had_audio);
-    let (entries, listing) = match reuse {
-        Some(p) => {
-            let entries = p
-                .entries
-                .iter()
-                .map(|(n, d, s)| Entry {
-                    name: n.into(),
-                    is_dir: *d,
-                    stamp: *s,
-                })
-                .collect();
-            (entries, p.clone())
-        }
-        None => {
-            cx.dirs_listed += 1;
-            let (entries, cacheable, had_audio) = list(dir, &mut cx.out)?;
-            let listing = DirListing {
-                mtime_ns: if cacheable { mtime_ns } else { 0 },
-                had_audio,
-                entries: entries
-                    .iter()
-                    .filter_map(|e| Some((e.name.to_str()?.to_owned(), e.is_dir, e.stamp)))
-                    .collect(),
-            };
-            (entries, listing)
-        }
-    };
-    for e in &entries {
-        if is_hidden(&e.name) {
+    let listing = std::fs::read_dir(dir)?;
+    cx.dirs_listed += 1;
+    let mut entries: Vec<std::fs::DirEntry> = listing.filter_map(Result::ok).collect();
+    entries.sort_by_cached_key(std::fs::DirEntry::path);
+    for entry in entries {
+        let path = entry.path();
+        if is_hidden(&path) {
             continue;
         }
-        let path = dir.join(&e.name);
-        if e.is_dir {
-            // `stat`ed, never taken from the listing: a reused listing is
-            // stale, and on Windows even a fresh one is (NTFS updates a
-            // folder's entry in its parent lazily).
-            if let Err(err) = walk(&path, mtime_of(&path), cx, depth + 1, progress) {
-                eprintln!("import: skipping unreadable dir {path:?}: {err}");
+        // The listing's metadata, except through a symlink (followed: a
+        // symlinked file is stamped, and sized, by its target).
+        let meta = match entry.file_type() {
+            Ok(t) if t.is_symlink() => std::fs::metadata(&path),
+            _ => entry.metadata(),
+        };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(_) => {
+                if is_supported(&path) {
+                    cx.out.unreadable.insert(path);
+                }
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            if let Err(e) = walk(&path, cx, depth + 1, progress) {
+                eprintln!("import: skipping unreadable dir {path:?}: {e}");
             }
             continue;
         }
-        let name = e.name.to_str().unwrap_or("");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if soul_audio_tags::side::is_audio_name(name) {
+            cx.out.audio_dirs.insert(dir.to_path_buf());
+        }
         if is_supported(&path) {
-            cx.out.audio.push((path, e.stamp));
+            cx.out.audio.push((path, stamp_of(&meta)));
         } else if soul_audio_tags::side::is_audio_name(name) {
             // Not imported — tell the caller why, so the app can say so rather
             // than leaving the user to wonder where their files went.
             cx.skips.record(&path);
         } else if !soul_audio_tags::side::is_junk(name) {
-            cx.out.side.push((path, e.stamp));
+            cx.out.side.push((path, stamp_of(&meta)));
         }
     }
-    if listing.had_audio {
-        cx.out.audio_dirs.insert(dir.to_path_buf());
-    }
-    cx.next.insert(dir.to_path_buf(), listing);
-    // One event per walked folder: the audio files found so far (the total
+    // One event per listed folder: the audio files found so far (the total
     // is not known until the walk ends).
     progress(ScanProgress {
         phase: ScanPhase::Discovering,

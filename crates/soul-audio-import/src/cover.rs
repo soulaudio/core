@@ -1,10 +1,10 @@
 //! Per-album cover-art choice (desktop-only; the `.soulidx` baker never
 //! looks at art — it just stores whatever bytes the importer hands it).
 //!
-//! The choice is made from the walk alone ([`choose_cover`]: the
+//! The candidates are chosen from the walk alone ([`choose_cover`]: the
 //! representative track's `has_art` flag and the walked side files with their
-//! sizes), so a scan never opens a file or lists a folder for it; the bytes
-//! are read only by [`load_cover`] (`scan`/`export`).
+//! sizes), so a scan never opens a file or lists a folder for them; the bytes
+//! are read only by [`load_first`] (`scan`/`export`), first readable wins.
 //!
 //! Ported from `soul-player-ng`'s `art` module, with one deliberate deviation
 //! for the desktop importer's per-*album* call site (rather than per-*track*):
@@ -32,7 +32,7 @@ const COVER_STEMS: &[&str] = &["cover", "folder", "front", "album", "artwork"];
 /// Image extensions we accept as cover art (lower-cased comparison).
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
-/// Where an album's cover comes from; bytes are read only by
+/// One cover candidate of an album; bytes are read only by
 /// [`load_covers`](crate::load_covers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -93,9 +93,11 @@ impl FromIterator<(PathBuf, Vec<(String, u64)>)> for DirFiles {
 }
 
 /// The largest file in `dir` whose lower-cased `(stem, ext)` pass `ok`.
-/// Equal sizes go to the name that sorts first ignoring ASCII case — the
-/// order Windows lists a folder in, which the scan-time discovery this
-/// replaces followed. Hidden `.`-prefixed names never qualify.
+/// Sizes are the walk's stamps, which follow symlinks: a symlinked image is
+/// sized by its target. Equal sizes go to the name that sorts first
+/// upper-cased (ASCII), then by bytes — the order NTFS lists a folder in,
+/// which the scan-time discovery this replaces followed. Hidden `.`-prefixed
+/// names never qualify.
 fn best(files: &DirFiles, dir: &Path, ok: impl Fn(&str, &str) -> bool) -> Option<PathBuf> {
     let mut best: Option<(u64, String, &String)> = None;
     for (name, size) in files.files.get(dir)? {
@@ -106,11 +108,15 @@ fn best(files: &DirFiles, dir: &Path, ok: impl Fn(&str, &str) -> bool) -> Option
         let Some((stem, ext)) = lower.rsplit_once('.') else {
             continue;
         };
-        let wins = |(b, bl, bn): &(u64, String, &String)| {
-            *size > *b || (*size == *b && (&lower, name) < (bl, *bn))
+        if !ok(stem, ext) {
+            continue;
+        }
+        let upper = name.to_ascii_uppercase();
+        let wins = |(b, bu, bn): &(u64, String, &String)| {
+            *size > *b || (*size == *b && (&upper, name) < (bu, *bn))
         };
-        if ok(stem, ext) && best.as_ref().is_none_or(wins) {
-            best = Some((*size, lower, name));
+        if best.as_ref().is_none_or(wins) {
+            best = Some((*size, upper, name));
         }
     }
     best.map(|(_, _, n)| dir.join(n))
@@ -133,40 +139,46 @@ fn scans_front(files: &DirFiles, dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Choose one cover for an album: the embedded picture of `rep_track` (any
-/// one track of the album) when it has one, else the first sidecar found, in
-/// order:
+/// An album's cover candidates, best first, one per rule level that has a
+/// winner: the embedded picture of `rep_track` (any one track of the album)
+/// when it has one, then, in order:
 /// 1. the best cover-named image in the album root `album_dir`;
 /// 2. the largest `Front*` scan in the album root's `Scans/` folder;
 /// 3. when the track sits in a disc folder below the album root (`Box/CD1/`):
 ///    the best cover-named image in that disc folder, then its `Scans/Front*`;
 /// 4. the best cover-named image in the album root's immediate parent — only
 ///    while that parent is still inside `root`.
+///
+/// The cover is the first candidate whose bytes can be read ([`load_first`]),
+/// so an unreadable embedded picture or a vanished file falls through to the
+/// next level, as the scan-time discovery did.
 pub(crate) fn choose_cover(
     album_dir: &Path,
     rep_track: &Path,
     rep_has_art: bool,
     root: &Path,
     files: &DirFiles,
-) -> Option<CoverChoice> {
-    if rep_has_art {
-        return Some(CoverChoice::Embedded(rep_track.to_path_buf()));
-    }
+) -> Vec<CoverChoice> {
     let track_dir = rep_track.parent().unwrap_or(album_dir);
-    cover_named(files, album_dir)
-        .or_else(|| scans_front(files, album_dir))
-        .or_else(|| {
-            (track_dir != album_dir)
-                .then(|| cover_named(files, track_dir).or_else(|| scans_front(files, track_dir)))
-                .flatten()
-        })
-        .or_else(|| {
-            album_dir
-                .parent()
-                .filter(|p| p.starts_with(root))
-                .and_then(|p| cover_named(files, p))
-        })
-        .map(CoverChoice::File)
+    let disc = track_dir != album_dir;
+    let parent = album_dir.parent().filter(|p| p.starts_with(root));
+    let embedded = rep_has_art.then(|| CoverChoice::Embedded(rep_track.to_path_buf()));
+    let files = [
+        cover_named(files, album_dir),
+        scans_front(files, album_dir),
+        disc.then(|| cover_named(files, track_dir)).flatten(),
+        disc.then(|| scans_front(files, track_dir)).flatten(),
+        parent.and_then(|p| cover_named(files, p)),
+    ];
+    embedded
+        .into_iter()
+        .chain(files.into_iter().flatten().map(CoverChoice::File))
+        .collect()
+}
+
+/// The bytes of the first candidate that yields them (`None` when none does).
+pub(crate) fn load_first(candidates: &[CoverChoice]) -> Option<Vec<u8>> {
+    candidates.iter().find_map(load_cover)
 }
 
 /// Read the bytes of a chosen cover. `None` when the read fails — cover art is
@@ -334,6 +346,8 @@ mod tests {
         f: &DirFiles,
     ) -> Option<CoverChoice> {
         choose_cover(Path::new(album), Path::new(track), art, Path::new(root), f)
+            .into_iter()
+            .next()
     }
 
     #[test]
@@ -476,6 +490,55 @@ mod tests {
         assert_eq!(
             choose("r/A", "r/A/1.flac", false, "r", &f),
             file("r/A/cover.jpg")
+        );
+        // Upper-cased, as NTFS orders a listing: `A` (0x41) sorts before `_` (0x5F).
+        let f = files(&[
+            ("r/A", &[]),
+            ("r/A/Scans", &[("Front_1.jpg", 7), ("FrontA.jpg", 7)]),
+        ]);
+        assert_eq!(
+            choose("r/A", "r/A/1.flac", false, "r", &f),
+            file("r/A/Scans/FrontA.jpg")
+        );
+    }
+
+    #[test]
+    fn candidates_follow_the_rule_order_one_per_level() {
+        let f = files(&[
+            ("r", &[("folder.jpg", 1)]),
+            ("r/Box", &[("cover.jpg", 2), ("front.png", 9)]),
+            ("r/Box/Scans", &[("Front.jpg", 3)]),
+            ("r/Box/CD1", &[("folder.jpg", 4)]),
+            ("r/Box/CD1/Scans", &[("Front.jpg", 5), ("Back.jpg", 99)]),
+        ]);
+        let all = choose_cover(
+            Path::new("r/Box"),
+            Path::new("r/Box/CD1/1.flac"),
+            true,
+            Path::new("r"),
+            &f,
+        );
+        assert_eq!(
+            all,
+            [
+                CoverChoice::Embedded(PathBuf::from("r/Box/CD1/1.flac")),
+                CoverChoice::File(PathBuf::from("r/Box/front.png")),
+                CoverChoice::File(PathBuf::from("r/Box/Scans/Front.jpg")),
+                CoverChoice::File(PathBuf::from("r/Box/CD1/folder.jpg")),
+                CoverChoice::File(PathBuf::from("r/Box/CD1/Scans/Front.jpg")),
+                CoverChoice::File(PathBuf::from("r/folder.jpg")),
+            ]
+        );
+        let f = files(&[("r/A", &[("notes.txt", 1)])]);
+        assert!(
+            choose_cover(
+                Path::new("r/A"),
+                Path::new("r/A/1.flac"),
+                false,
+                Path::new("r"),
+                &f
+            )
+            .is_empty()
         );
     }
 }

@@ -8,7 +8,7 @@ use soul_audio_catalog::{
     Catalog, ImageFormat, InfoKind, LYRICS_SYNCED, SideDetail, SideKind, SideRole,
 };
 use soul_audio_core::SliceSource;
-use soul_audio_import::{ScanCache, scan_incremental};
+use soul_audio_import::{CoverChoice, ScanCache, scan_incremental};
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::write_index;
 
@@ -456,18 +456,15 @@ fn a_side_file_that_cannot_be_opened_is_retried_next_scan() {
 }
 
 #[test]
-fn a_warm_rescan_opens_no_file_and_skips_unchanged_artwork_folders() {
-    let r = tree("gating");
+fn a_warm_rescan_opens_no_file() {
+    let r = tree("warm-opens");
     let cold = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
-    assert!(cold.covers.iter().any(Option::is_some));
+    assert!(cold.covers.iter().any(|c| !c.is_empty()));
     let warm = scan_incremental(&r, &cold.cache, 2, &mut |_| {}).unwrap();
     assert_eq!(
-        warm.stats.files_opened, 0,
+        (warm.stats.files_opened, warm.stats.side_headers_read),
+        (0, 0),
         "no tag, header or cover read on a warm rescan"
-    );
-    assert!(
-        warm.stats.dirs_listed < cold.stats.dirs_listed,
-        "Scans/ folders are not re-listed"
     );
     assert_eq!(warm.input.side_files.len(), cold.input.side_files.len());
     assert_eq!(warm.covers, cold.covers);
@@ -476,6 +473,64 @@ fn a_warm_rescan_opens_no_file_and_skips_unchanged_artwork_folders() {
     assert_eq!(
         after.input.side_files.len(),
         cold.input.side_files.len() + 1,
-        "a changed Scans/ mtime re-lists it"
+        "a new scan is found"
+    );
+}
+
+/// A JPEG of `w`×`h` padded to `len` bytes.
+fn jpeg_len(w: u16, h: u16, len: usize) -> Vec<u8> {
+    let mut v = jpeg(w, h);
+    v.resize(len, 0);
+    v
+}
+
+#[test]
+fn an_in_place_rewrite_in_an_artwork_folder_updates_the_row_and_the_cover() {
+    let r = tree("in-place");
+    // `Box` has no root cover: its `Scans/Front*` decides, largest wins.
+    put(&r, "Artist/Box/Scans/Front.jpg", &jpeg_len(300, 300, 100));
+    put(&r, "Artist/Box/Scans/Front-2.jpg", &jpeg_len(500, 500, 200));
+    let box_cover = |o: &soul_audio_import::ScanOutcome| {
+        let a = o
+            .input
+            .albums
+            .iter()
+            .position(|a| a.title == "Box")
+            .unwrap();
+        o.covers[a].first().cloned()
+    };
+    let front = |o: &soul_audio_import::ScanOutcome| {
+        o.input
+            .side_files
+            .iter()
+            .find(|s| s.name == "Scans/Front.jpg")
+            .map(|s| (s.size, s.detail))
+            .unwrap()
+    };
+    let cold = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
+    assert_eq!(
+        box_cover(&cold),
+        Some(CoverChoice::File(r.join("Artist/Box/Scans/Front-2.jpg")))
+    );
+    let warm = scan_incremental(&r, &cold.cache, 2, &mut |_| {}).unwrap();
+    // Rewritten in place (same name, new bytes): the folder's mtime is unchanged.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    put(&r, "Artist/Box/Scans/Front.jpg", &jpeg_len(2000, 1500, 400));
+    let after = scan_incremental(&r, &warm.cache, 2, &mut |_| {}).unwrap();
+    assert_eq!(
+        front(&after),
+        (
+            400,
+            SideDetail::Image {
+                format: Some(ImageFormat::Jpeg),
+                width: 2000,
+                height: 1500
+            }
+        )
+    );
+    assert_eq!(after.stats.side_headers_read, 1);
+    assert_eq!(
+        box_cover(&after),
+        Some(CoverChoice::File(r.join("Artist/Box/Scans/Front.jpg")))
     );
 }

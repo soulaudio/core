@@ -35,7 +35,6 @@ pub use cover::CoverChoice;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use keys::{KIND_FLAC_MD5, content_key};
 pub use sidefiles::SideMeta;
-pub use walk::DirListing;
 use walk::{WalkCtx, Walked};
 
 /// Extensions the decoders support (lower-cased comparison). Together with
@@ -668,14 +667,13 @@ pub fn scan(root: &Path) -> std::io::Result<CatalogInput> {
     Ok(input)
 }
 
-/// Read the bytes of each chosen cover ([`ScanOutcome::covers`]), aligned to
-/// the choices; a failed read is `None` (cover art is best-effort).
+/// Read each album's cover ([`ScanOutcome::covers`]): the bytes of its first
+/// candidate that can be read (an unreadable embedded picture or a vanished
+/// file falls through to the next), `None` when none can (cover art is
+/// best-effort).
 #[must_use]
-pub fn load_covers(choices: &[Option<CoverChoice>]) -> Vec<Option<Vec<u8>>> {
-    choices
-        .iter()
-        .map(|c| c.as_ref().and_then(cover::load_cover))
-        .collect()
+pub fn load_covers(candidates: &[Vec<CoverChoice>]) -> Vec<Option<Vec<u8>>> {
+    candidates.iter().map(|c| cover::load_first(c)).collect()
 }
 
 /// Scan `root` and bake the `.soulidx` `index.sidx` bytes.
@@ -876,10 +874,6 @@ pub struct Metadata {
     /// file's header is never read again.
     #[cfg_attr(feature = "serde", serde(default))]
     sides: HashMap<PathBuf, (FileStamp, SideMeta)>,
-    /// Folder listings, so a folder without audio whose mtime is unchanged
-    /// is not listed again (see [`DirListing`]).
-    #[cfg_attr(feature = "serde", serde(default))]
-    dirs: HashMap<PathBuf, DirListing>,
 }
 
 impl Metadata {
@@ -1052,10 +1046,10 @@ pub struct ScanProgress {
 /// header reads (an unchanged file is never opened twice).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanStats {
-    /// `read_dir` calls (a folder without audio whose mtime is unchanged is
-    /// not listed again).
+    /// `read_dir` calls: every folder is listed on every scan.
     pub dirs_listed: usize,
-    /// Every file the scan opened: tag reads and side-file header reads. The
+    /// Every file the scan opened: tag reads and side-file header reads
+    /// (both gated by the file's stamp, so a warm rescan opens none). The
     /// cover choice opens none (it comes from the walk); cover bytes are read
     /// only by [`load_covers`], outside the scan.
     pub files_opened: usize,
@@ -1105,9 +1099,10 @@ pub struct ScanOutcome {
     pub skipped: Vec<SkippedGroup>,
     /// What the scan touched on disk.
     pub stats: ScanStats,
-    /// Each album's chosen cover, aligned to `input.albums` (`None` = no
-    /// cover). Bytes are not read: pass this to [`load_covers`].
-    pub covers: Vec<Option<CoverChoice>>,
+    /// Each album's cover candidates, best first, aligned to `input.albums`
+    /// (empty = no cover). Bytes are not read: pass this to [`load_covers`],
+    /// which takes the first candidate that can be read.
+    pub covers: Vec<Vec<CoverChoice>>,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -1284,10 +1279,9 @@ fn scan_incremental_inner(
     // 1. Discovery: walk (sorted, deterministic); stamps come from the
     //    listing. A file whose metadata cannot be read is treated as not
     //    present (it may become a ghost with reason `Unreadable`).
-    let mut cx = WalkCtx::new(&prior.metadata.dirs);
-    walk::walk(root, walk::mtime_of(root), &mut cx, 0, progress)?;
+    let mut cx = WalkCtx::default();
+    walk::walk(root, &mut cx, 0, progress)?;
     let WalkCtx {
-        next: dirs,
         out: mut walked,
         skips,
         dirs_listed,
@@ -1600,7 +1594,6 @@ fn scan_incremental_inner(
     );
     input.side_files = sides.rows;
     metadata.sides = sides.cache;
-    metadata.dirs = dirs;
     let covers = choose_covers(root, &walked, &album_dirs, &raw);
     for (i, t) in input.tracks.iter_mut().enumerate() {
         t.uid = uids[i];
@@ -1656,13 +1649,14 @@ fn scan_incremental_inner(
     })
 }
 
-/// Each album's cover, chosen from the walk alone (no file is opened).
+/// Each album's cover candidates, chosen from the walk alone (no file is
+/// opened).
 fn choose_covers(
     root: &Path,
     walked: &Walked,
     dirs: &AlbumDirs,
     raw: &[RawTrack],
-) -> Vec<Option<CoverChoice>> {
+) -> Vec<Vec<CoverChoice>> {
     let mut files = cover::DirFiles::default();
     for (p, stamp) in &walked.side {
         if let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
@@ -2181,8 +2175,8 @@ mod uid_tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::{
-        CoverChoice, DirListing, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack,
-        ScanCache, SideMeta, TrackIdentity,
+        CoverChoice, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache,
+        SideMeta, TrackIdentity,
     };
 
     /// The persistable cache types derive serde under the `serde` feature (the
@@ -2200,14 +2194,12 @@ mod serde_tests {
         assert_serde::<Ghost>();
         assert_serde::<MatchRule>();
         assert_serde::<SideMeta>();
-        assert_serde::<DirListing>();
         assert_serde::<CoverChoice>();
     }
 
-    /// Side-file header facts and folder listings persist with the metadata
-    /// (a warm scan from the round-tripped metadata reads no side header and
-    /// does not re-list the artwork folder), and metadata written before side
-    /// files existed still loads.
+    /// Side-file header facts persist with the metadata (a warm scan from
+    /// the round-tripped metadata reads no side header), and metadata written
+    /// before side files existed still loads.
     #[test]
     fn side_meta_round_trips_with_the_metadata() {
         let dir = std::env::temp_dir().join(format!("import-serde-side-{}", std::process::id()));
@@ -2227,11 +2219,6 @@ mod serde_tests {
         let s1 = super::scan_incremental(&dir, &ScanCache::from_parts(id, back), 1, &mut |_| {})
             .unwrap();
         assert_eq!(s1.stats.side_headers_read, 0);
-        assert_eq!(
-            s1.stats.dirs_listed,
-            s0.stats.dirs_listed - 2,
-            "root and Scans/ reused"
-        );
         assert_eq!(s1.input.side_files.len(), 2);
         assert_eq!(s1.covers, s0.covers);
         let old: Metadata = serde_json::from_str(r#"{"entries":{}}"#).unwrap();
@@ -2782,9 +2769,8 @@ mod cover_parity_tests {
         let out = scan_incremental(root, &ScanCache::ephemeral(), 4, &mut |_| {}).unwrap();
         let new = load_covers(&out.covers);
         // The albums' dirs and representative tracks, as the scan saw them.
-        let empty = HashMap::new();
-        let mut cx = WalkCtx::new(&empty);
-        walk::walk(root, walk::mtime_of(root), &mut cx, 0, &mut |_| {}).unwrap();
+        let mut cx = WalkCtx::default();
+        walk::walk(root, &mut cx, 0, &mut |_| {}).unwrap();
         let raw: Vec<RawTrack> = cx
             .out
             .audio
@@ -2891,6 +2877,9 @@ mod cover_parity_tests {
         track(&r, "Tie/01.flac", "tagged.flac");
         put(&r, "Tie/cover.jpg", &img("tie-a", 7));
         put(&r, "Tie/folder.jpg", &img("tie-b", 7));
+        track(&r, "Tie Upper/01.flac", "tagged.flac");
+        put(&r, "Tie Upper/Scans/Front_1.jpg", &img("tie-u1", 7));
+        put(&r, "Tie Upper/Scans/FrontA.jpg", &img("tie-ua", 7));
         track(&r, "Tie Case/01.flac", "tagged.flac");
         put(&r, "Tie Case/Folder.jpg", &img("tie-c", 7));
         put(&r, "Tie Case/cover.jpg", &img("tie-d", 7));
@@ -2922,9 +2911,64 @@ mod cover_parity_tests {
         put(&r, "Artist/cover.jpg", &img("artist", 30));
         track(&r, "Deep/Nothing/01.flac", "tagged.flac");
         put(&r, "Deep/Nothing/Thumbs.db", b"junk");
-        // 20 albums (`Mixed` holds two: its tracks carry different album
+        // 21 albums (`Mixed` holds two: its tracks carry different album
         // tags): all but `Deep/Nothing` resolve one (`Scans C` via the root).
-        assert_parity(&r, 19);
+        assert_parity(&r, 20);
+    }
+
+    /// `arted.flac` with its PICTURE block's `data_len` pointing past EOF:
+    /// the tags still list the picture, its bytes cannot be read.
+    fn unreadable_picture_flac() -> Vec<u8> {
+        let mut b = std::fs::read(testdata("arted.flac")).unwrap();
+        let be =
+            |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let mut at = 4;
+        loop {
+            let (kind, len) = (b[at] & 0x7F, be(&b, at) & 0x00FF_FFFF);
+            if kind == 6 {
+                let mut q = at + 4 + 4; // picture type
+                q += 4 + be(&b, q); // MIME
+                q += 4 + be(&b, q); // description
+                q += 16; // width, height, depth, colors
+                let far = u32::try_from(b.len() * 4).unwrap();
+                b[q..q + 4].copy_from_slice(&far.to_be_bytes());
+                return b;
+            }
+            assert_eq!(b[at] & 0x80, 0, "arted.flac has a PICTURE block");
+            at += 4 + len;
+        }
+    }
+
+    #[test]
+    fn an_unreadable_embedded_picture_falls_back_to_the_sidecar() {
+        let r = fresh("bad-picture");
+        put(&r, "A/01.flac", &unreadable_picture_flac());
+        put(&r, "A/cover.jpg", &img("sidecar", 20));
+        assert!(
+            extract_raw(&r.join("A/01.flac")).has_art,
+            "the tags list the picture"
+        );
+        assert_parity(&r, 1);
+        let out = scan_incremental(&r, &ScanCache::ephemeral(), 1, &mut |_| {}).unwrap();
+        assert!(matches!(out.covers[0][0], CoverChoice::Embedded(_)));
+        assert_eq!(load_covers(&out.covers), [Some(img("sidecar", 20))]);
+    }
+
+    #[test]
+    fn a_vanished_choice_falls_back_to_the_next_level() {
+        let r = fresh("vanished");
+        track(&r, "A/01.flac", "tagged.flac");
+        put(&r, "A/cover.jpg", &img("cover", 20));
+        put(&r, "A/Scans/Front.jpg", &img("scan", 30));
+        put(&r, "folder.jpg", &img("parent", 40));
+        let out = scan_incremental(&r, &ScanCache::ephemeral(), 1, &mut |_| {}).unwrap();
+        assert_eq!(out.covers[0].len(), 3);
+        std::fs::remove_file(r.join("A/cover.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [Some(img("scan", 30))]);
+        std::fs::remove_file(r.join("A/Scans/Front.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [Some(img("parent", 40))]);
+        std::fs::remove_file(r.join("folder.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [None]);
     }
 
     #[test]
