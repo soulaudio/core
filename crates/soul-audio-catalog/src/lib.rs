@@ -609,6 +609,8 @@ pub enum CatalogError {
     Corrupt,
     /// Underlying I/O failure (SD read, etc.).
     Io,
+    /// A value does not fit the aggregate's packed id/offset space.
+    Overflow,
 }
 
 #[cfg(test)]
