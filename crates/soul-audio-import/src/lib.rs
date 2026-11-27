@@ -26,6 +26,7 @@ use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
 mod identity;
+mod identity_codec;
 pub mod journal;
 mod keys;
 mod segments;
@@ -34,6 +35,7 @@ mod walk;
 
 pub use cover::CoverChoice;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
+pub use identity_codec::{IDENTITY_MAGIC, IdentityDecodeError};
 pub use keys::{KIND_FLAC_MD5, content_key};
 use segments::{
     CachedSegment, SegGone, carry_segments, link_cues, segment_duration_ms, segment_tables,
@@ -751,9 +753,11 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// [`Metadata`]; metadata entries are `{stamp, raw}`.
 pub const SCAN_CACHE_VERSION: u32 = 6;
 
-/// Version of the persisted [`Identity`]. Bump only for a change to the
-/// identity schema itself — and then migrate it, never discard it: user data
-/// (playlists, loudness, covers, play counts) hangs off these uids.
+/// Version of the persisted [`Identity`] (the header of
+/// [`Identity::encode`]'s bytes). Bump only for a change to the identity
+/// schema itself — and then migrate it in [`Identity::decode`], never discard
+/// it: user data (playlists, loudness, covers, play counts) hangs off these
+/// uids.
 ///
 /// The **audio-key derivation** (`keys::audio_key`: FLAC MD5 / XXH3-64 of the
 /// payload regions) is part of this schema: recorded keys are compared with
@@ -811,7 +815,10 @@ impl TrackIdentity {
 /// its `source_uid`, the uid counter, every live path's [`TrackIdentity`] and
 /// the ghosts. Survives any [`SCAN_CACHE_VERSION`] bump (see there).
 ///
-/// **Persisting it.** Write it atomically (temp file + rename) after every
+/// **Persisting it.** Use [`Identity::encode`] / [`Identity::decode`] (the
+/// core-owned, versioned, migrating format; the serde derives stay for
+/// heads that need them, but a non-self-describing serde format cannot
+/// follow schema changes). Write it atomically (temp file + rename) after every
 /// scan and *before* publishing that scan's bake or handing its uids to
 /// anyone: if a bake carrying freshly minted uids is published and the
 /// identity write is then lost, the next scan starts from the older counter
