@@ -47,6 +47,13 @@ pub struct Summary {
     /// ([`OrganizePlan::prune_dirs`](crate::OrganizePlan::prune_dirs)). Not
     /// part of the per-entry tally.
     pub pruned_dirs: usize,
+    /// `(source, destination)` of every entry that actually moved — audio
+    /// and side files alike, a rewritten cue and the cross-volume copy +
+    /// delete path included — in apply order. A failed, skipped or copied
+    /// entry is never listed, so a head can record exact move-journal entries
+    /// without inferring success from the filesystem. `moved_files.len()`
+    /// equals [`moved`](Self::moved).
+    pub moved_files: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Execute `plan` — the only call in this crate that mutates the filesystem.
@@ -150,12 +157,12 @@ fn do_move_with(
         return;
     }
     match rename(&entry.src, &entry.dst) {
-        Ok(()) => summary.moved += 1,
+        Ok(()) => record_move(entry, summary),
         // Another volume: copy, verify, and only then remove the source.
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
             match copy_across(&entry.src, &entry.dst) {
                 Ok(()) => match std::fs::remove_file(&entry.src) {
-                    Ok(()) => summary.moved += 1,
+                    Ok(()) => record_move(entry, summary),
                     Err(e) => summary.failed.push((
                         entry.src.clone(),
                         format!(
@@ -171,6 +178,15 @@ fn do_move_with(
         // failure: the source stays where it is.
         Err(e) => summary.failed.push((entry.src.clone(), e.to_string())),
     }
+}
+
+/// `entry` is now at its destination and its source is gone: count it and
+/// record the exact pair.
+fn record_move(entry: &PlanEntry, summary: &mut Summary) {
+    summary.moved += 1;
+    summary
+        .moved_files
+        .push((entry.src.clone(), entry.dst.clone()));
 }
 
 /// A cross-volume Move's copy: create `dst` (never over an existing file),
@@ -301,7 +317,7 @@ fn source_matches(entry: &PlanEntry) -> bool {
 /// The rewritten cue is in place: remove the (verified) source of a Move.
 fn remove_source(entry: &PlanEntry, summary: &mut Summary) {
     match std::fs::remove_file(&entry.src) {
-        Ok(()) => summary.moved += 1,
+        Ok(()) => record_move(entry, summary),
         Err(e) => summary.failed.push((
             entry.src.clone(),
             format!(
@@ -584,11 +600,13 @@ mod tests {
         let p = cue_plan(&src, &dst, Action::Move, NEW);
         let s = apply(&p, |_| {}).unwrap();
         assert_eq!((s.copied, s.moved, s.skipped), (0, 1, 0));
+        assert_eq!(s.moved_files, vec![(src.clone(), dst.clone())]);
         assert_eq!(std::fs::read(&dst).unwrap(), NEW);
         assert!(!src.exists());
         // Re-applying the same plan is a no-op.
         let again = apply(&p, |_| {}).unwrap();
         assert_eq!((again.moved, again.skipped), (0, 1));
+        assert!(again.moved_files.is_empty(), "a skip is not a move");
         assert!(again.failed.is_empty(), "{:?}", again.failed);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -732,6 +750,7 @@ FILE \"a.flac\" WAVE
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         });
         assert_eq!((s.moved, s.failed.len()), (0, 1), "{:?}", s.failed);
+        assert!(s.moved_files.is_empty(), "a failed move is not recorded");
         assert_eq!(std::fs::read(&src).unwrap(), b"audio bytes");
         assert!(!dst.exists(), "no copy fallback");
         let _ = std::fs::remove_dir_all(&dir);
@@ -755,6 +774,7 @@ FILE \"a.flac\" WAVE
         });
         assert!(s.failed.is_empty(), "{:?}", s.failed);
         assert_eq!(s.moved, 1);
+        assert_eq!(s.moved_files, vec![(src.clone(), dst.clone())]);
         assert_eq!(std::fs::read(&dst).unwrap(), b"audio bytes");
         assert!(!src.exists());
         let meta = std::fs::metadata(&dst).unwrap();
@@ -877,6 +897,48 @@ FILE \"a.flac\" WAVE
         assert_cue_kept_when_unremovable(&dir, &src, move || {
             Box::new(move || std::fs::set_permissions(&unlock, mode(0o755)).unwrap())
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn moved_files_lists_every_actual_move_in_apply_order_and_no_failure() {
+        // Audio + side file moved, one entry failing (source gone), one
+        // skipped (destination already there), one copied: only the two real
+        // moves are reported, as (src, dst), in plan order.
+        let dir = unique_dir("mv-files");
+        let a = dir.join("a.flac");
+        let gone = dir.join("gone.flac");
+        let log = dir.join("rip.log");
+        let kept = dir.join("kept.flac");
+        let copied = dir.join("c.flac");
+        for f in [&a, &log, &kept, &copied] {
+            std::fs::write(f, b"bytes").unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("kept.flac"), b"already there").unwrap();
+        let e = |src: &Path, name: &str, action: Action, kind: EntryKind| {
+            PlanEntry::new(src, out.join(name), action, kind)
+        };
+        let p = OrganizePlan {
+            entries: vec![
+                e(&a, "01 - A.flac", Action::Move, EntryKind::Audio),
+                e(&gone, "02 - Gone.flac", Action::Move, EntryKind::Audio),
+                e(&kept, "kept.flac", Action::Move, EntryKind::Audio),
+                e(&copied, "c.flac", Action::Copy, EntryKind::Audio),
+                e(&log, "rip.log", Action::Move, EntryKind::SideFile),
+            ],
+            ..Default::default()
+        };
+        let s = apply(&p, |_| {}).unwrap();
+        assert_eq!((s.moved, s.copied, s.skipped), (2, 1, 1));
+        assert_eq!(s.failed.len(), 1, "{:?}", s.failed);
+        assert_eq!(
+            s.moved_files,
+            vec![
+                (a.clone(), out.join("01 - A.flac")),
+                (log.clone(), out.join("rip.log")),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
