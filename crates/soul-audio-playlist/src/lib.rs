@@ -5,7 +5,8 @@
 //! server + relative path) independent of any catalog's volatile internal
 //! id, which can shift on rescan or re-aggregation. A [`Playlist`] is an
 //! ordered list of [`PlaylistEntry`] (a locator plus a point-in-time
-//! [`TrackSnapshot`]), with pure reorder/remove editing and a `slugify`
+//! [`TrackSnapshot`]) and, since .soulidx v9, the track's stable [`TrackRef`]
+//! and audio key, with pure reorder/remove editing and a `slugify`
 //! helper for a legible on-disk name. [`select_cover`]/[`choose_playlist_cover`]
 //! pick a playlist's thumbnail (mosaic/single/placeholder/custom) from
 //! caller-resolved entries; this crate never touches the filesystem or a live
@@ -25,6 +26,7 @@ mod cover;
 mod locator;
 mod model;
 mod resolve;
+mod track_ref;
 
 pub use cover::{
     PlaylistCover, choose_playlist_cover, entries_fingerprint, first_distinct_album_indices,
@@ -32,4 +34,5 @@ pub use cover::{
 };
 pub use locator::{TrackLocator, TrackSnapshot};
 pub use model::{Playlist, PlaylistEntry, PlaylistId, slugify};
-pub use resolve::{ResolvedPlaylist, resolve_locator_ids};
+pub use resolve::{CatalogTrack, ResolvedBy, ResolvedPlaylist, resolve_locator_ids};
+pub use track_ref::{HexU64, ParseRefError, TrackRef};

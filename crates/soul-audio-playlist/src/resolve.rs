@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 
 use crate::locator::TrackLocator;
 use crate::model::PlaylistEntry;
+use crate::track_ref::{HexU64, TrackRef};
 
 /// A playlist's entries resolved against a catalog: the view-model the desktop
 /// detail page and the DAP both render from, meant to be computed **once** per
@@ -37,6 +38,8 @@ use crate::model::PlaylistEntry;
 /// - `total_secs` sums each entry's **live** duration where it resolves, falling
 ///   back to the entry snapshot's captured duration otherwise, so the header total
 ///   stays stable even while some tracks are unavailable.
+/// - `matched_by[i]` / `ambiguous[i]` say how entry `i` resolved, so a head can
+///   heal entries that resolved by a fallback ([`Self::healable`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedPlaylist {
     /// Per-entry current id, `None` = unavailable. Same length/order as the entries.
@@ -47,7 +50,79 @@ pub struct ResolvedPlaylist {
     pub play_index_of: Vec<Option<usize>>,
     /// Total duration in seconds (live where resolved, else the snapshot's).
     pub total_secs: f64,
+    /// Per entry, the rule that resolved it ([`ResolvedBy::Snapshot`] = it did
+    /// not resolve). Same length/order as the entries.
+    pub matched_by: Vec<ResolvedBy>,
+    /// Per entry, whether its fallback match was not unique (more than one
+    /// catalog track had its audio key / MBID; the first in stream order is
+    /// used). Never set for a ref or locator match.
+    pub ambiguous: Vec<bool>,
 }
+
+/// Which rule resolved a playlist entry, in [`ResolvedPlaylist::resolve_with`]'s
+/// order. A head heals an entry resolved by a fallback (rewrites its
+/// `track_ref`, `audio_key` and `locator` from the matched track) when the
+/// match is unique: see [`ResolvedPlaylist::healable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedBy {
+    /// The entry's [`TrackRef`] (no catalog stream).
+    Ref,
+    /// The locator key (same path).
+    Locator,
+    /// The audio key, with the live duration within 1 s of the snapshot's.
+    AudioKey,
+    /// The MusicBrainz recording id (case-insensitive).
+    Mbid,
+    /// Nothing matched: the entry is unavailable and renders from its snapshot.
+    Snapshot,
+}
+
+/// One catalog track as streamed to [`ResolvedPlaylist::resolve_with`]: what
+/// the fallback rules match on. An `audio_key` of `None`/`Some(0)` and an
+/// empty `mbid` never match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogTrack<S> {
+    /// [`TrackLocator::key`](crate::TrackLocator::key) of the track's locator.
+    pub locator_key: S,
+    /// The catalog's (per-bake) track id.
+    pub id: u32,
+    /// Tag duration in seconds (`None` = unknown).
+    pub duration_secs: Option<f64>,
+    /// The track's audio key (`None` or `0` = none).
+    pub audio_key: Option<u64>,
+    /// MusicBrainz recording id, as text (any case).
+    pub mbid: Option<S>,
+}
+
+/// One entry's fallback candidate: the first match `(id, duration)` in stream
+/// order, and whether another track matched too.
+#[derive(Clone, Copy, Default)]
+struct Candidate {
+    first: Option<(u32, Option<f64>)>,
+    ambiguous: bool,
+}
+
+impl Candidate {
+    fn offer(&mut self, id: u32, dur: Option<f64>) {
+        match self.first {
+            None => self.first = Some((id, dur)),
+            Some((first, _)) if first != id => self.ambiguous = true,
+            Some(_) => {}
+        }
+    }
+}
+
+/// Whether a live duration agrees with the snapshot's whole seconds (±1 s).
+/// Unknown on either side (live `None`, snapshot `0`) does not block a match.
+fn duration_agrees(live: Option<f64>, snapshot_secs: u32) -> bool {
+    match live {
+        Some(d) if snapshot_secs > 0 => (d - f64::from(snapshot_secs)).abs() <= 1.0,
+        _ => true,
+    }
+}
+
+/// An entry's current `(id, live duration)`, `None` = unresolved.
+type Hit = (Option<u32>, Option<f64>);
 
 impl ResolvedPlaylist {
     /// Resolve `entries` by streaming the catalog ONCE. `tracks` yields every catalog
@@ -59,6 +134,9 @@ impl ResolvedPlaylist {
     /// keys are held (so a RAM-limited DAP can stream a huge SD-card index straight
     /// through), and nothing from the stream is retained past the pass, which stops
     /// early once every entry has resolved.
+    ///
+    /// Locator only: every entry reports [`ResolvedBy::Locator`] or
+    /// [`ResolvedBy::Snapshot`]. See [`Self::resolve_with`] for the v9 order.
     #[must_use]
     pub fn resolve<K, I>(entries: &[PlaylistEntry], tracks: I) -> Self
     where
@@ -75,13 +153,152 @@ impl ResolvedPlaylist {
         }
 
         let matched = match_catalog(&wanted, n, tracks);
+        let matched_by = matched
+            .iter()
+            .map(|(id, _)| {
+                if id.is_some() {
+                    ResolvedBy::Locator
+                } else {
+                    ResolvedBy::Snapshot
+                }
+            })
+            .collect();
+        Self::build(entries, &matched, matched_by, vec![false; n])
+    }
 
+    /// Resolve `entries` by their v9 identity first, then the fallbacks, in
+    /// this order (the first rule that matches wins and is reported in
+    /// [`matched_by`](Self::matched_by)):
+    ///
+    /// 1. **ref**: `by_ref(track_ref)` for every entry with a [`TrackRef`],
+    ///    returning the current `(id, duration_secs)` or `None`. A head
+    ///    answers it from the catalog of that `source_uid` (its
+    ///    `Catalog::id_for_uid`, or `MultiCatalog::resolve_persistent`); a
+    ///    source it does not have, or a uid that is gone (a ghost), is `None`
+    ///    and falls through.
+    /// 2. **locator** key, 3. **audio key** (live duration within 1 s of the
+    ///    snapshot's), 4. **MBID** (case-insensitive): matched against
+    ///    `tracks`, which is streamed **once, and only if** some entry is left
+    ///    after step 1 (a fully healed playlist never touches the catalog),
+    ///    holding only those entries' keys (O(playlist) memory, as
+    ///    [`resolve`](Self::resolve)). The stream stops early once every
+    ///    leftover has matched by locator.
+    /// 5. **snapshot**: unavailable; the row renders from its snapshot.
+    ///
+    /// An audio key / MBID shared by several catalog tracks resolves to the
+    /// first in stream order and is flagged in [`ambiguous`](Self::ambiguous)
+    /// (so it is not [`healable`](Self::healable)).
+    #[must_use]
+    pub fn resolve_with<S, I, F>(entries: &[PlaylistEntry], mut by_ref: F, tracks: I) -> Self
+    where
+        S: AsRef<str>,
+        I: IntoIterator<Item = CatalogTrack<S>>,
+        F: FnMut(TrackRef) -> Option<(u32, Option<f64>)>,
+    {
+        let n = entries.len();
+        let mut matched: Vec<Hit> = vec![(None, None); n];
+        let mut matched_by = vec![ResolvedBy::Snapshot; n];
+        let mut ambiguous = vec![false; n];
+
+        // 1. By ref; every other entry is a leftover for the stream.
+        let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_audio: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut by_mbid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut leftovers = 0usize;
+        for (i, e) in entries.iter().enumerate() {
+            if let Some((id, dur)) = e.track_ref.and_then(&mut by_ref) {
+                matched[i] = (Some(id), dur);
+                matched_by[i] = ResolvedBy::Ref;
+                continue;
+            }
+            leftovers += 1;
+            by_key.entry(e.locator.key()).or_default().push(i);
+            if let Some(HexU64(k)) = e.audio_key
+                && k != 0
+            {
+                by_audio.entry(k).or_default().push(i);
+            }
+            if let Some(m) = e.mbid.as_deref()
+                && !m.is_empty()
+            {
+                by_mbid.entry(m.to_ascii_lowercase()).or_default().push(i);
+            }
+        }
+        if leftovers == 0 {
+            return Self::build(entries, &matched, matched_by, ambiguous);
+        }
+
+        // 2-4. One pass over the catalog, collecting every fallback candidate.
+        let mut loc: Vec<Option<(u32, Option<f64>)>> = vec![None; n];
+        let mut audio = vec![Candidate::default(); n];
+        let mut mbid = vec![Candidate::default(); n];
+        let mut loc_missing = leftovers;
+        for t in tracks {
+            if let Some(idxs) = by_key.get(t.locator_key.as_ref()) {
+                for &i in idxs {
+                    if loc[i].is_none() {
+                        loc[i] = Some((t.id, t.duration_secs));
+                        loc_missing -= 1;
+                    }
+                }
+            }
+            if let Some(k) = t.audio_key
+                && k != 0
+                && let Some(idxs) = by_audio.get(&k)
+            {
+                for &i in idxs {
+                    if duration_agrees(t.duration_secs, entries[i].snapshot.duration_secs) {
+                        audio[i].offer(t.id, t.duration_secs);
+                    }
+                }
+            }
+            if let Some(m) = t.mbid.as_ref().map(AsRef::as_ref)
+                && !m.is_empty()
+                && let Some(idxs) = by_mbid.get(m.to_ascii_lowercase().as_str())
+            {
+                for &i in idxs {
+                    mbid[i].offer(t.id, t.duration_secs);
+                }
+            }
+            if loc_missing == 0 {
+                break; // every leftover has its best fallback: the path
+            }
+        }
+        for i in 0..n {
+            if matched_by[i] == ResolvedBy::Ref {
+                continue;
+            }
+            let (hit, rule, amb) = if let Some(hit) = loc[i] {
+                (Some(hit), ResolvedBy::Locator, false)
+            } else if let Some(hit) = audio[i].first {
+                (Some(hit), ResolvedBy::AudioKey, audio[i].ambiguous)
+            } else if let Some(hit) = mbid[i].first {
+                (Some(hit), ResolvedBy::Mbid, mbid[i].ambiguous)
+            } else {
+                (None, ResolvedBy::Snapshot, false)
+            };
+            if let Some((id, dur)) = hit {
+                matched[i] = (Some(id), dur);
+            }
+            matched_by[i] = rule;
+            ambiguous[i] = amb;
+        }
+        Self::build(entries, &matched, matched_by, ambiguous)
+    }
+
+    /// The view-model from per-entry matches (shared by both resolvers).
+    fn build(
+        entries: &[PlaylistEntry],
+        matched: &[Hit],
+        matched_by: Vec<ResolvedBy>,
+        ambiguous: Vec<bool>,
+    ) -> Self {
+        let n = entries.len();
         let mut resolved: Vec<Option<u32>> = Vec::with_capacity(n);
         let mut play_ids = Vec::new();
         let mut play_index_of = Vec::with_capacity(n);
         let mut total_secs = 0.0_f64;
-        for (i, e) in entries.iter().enumerate() {
-            let (id, dur) = matched[i];
+        for (e, &(id, dur)) in entries.iter().zip(matched) {
             resolved.push(id);
             match id {
                 Some(id) => {
@@ -104,6 +321,8 @@ impl ResolvedPlaylist {
             play_ids,
             play_index_of,
             total_secs,
+            matched_by,
+            ambiguous,
         }
     }
 
@@ -117,6 +336,19 @@ impl ResolvedPlaylist {
     #[must_use]
     pub fn is_available(&self, i: usize) -> bool {
         self.play_index_of.get(i).copied().flatten().is_some()
+    }
+
+    /// Whether entry `i` resolved by a fallback rule (locator, audio key,
+    /// MBID) with a unique match, i.e. a head should heal it: rewrite its
+    /// `track_ref`, `audio_key` and `locator` from the matched track so the
+    /// next resolution goes by ref. `false` for a ref match, a miss, an
+    /// ambiguous match, or an out-of-range `i`.
+    #[must_use]
+    pub fn healable(&self, i: usize) -> bool {
+        matches!(
+            self.matched_by.get(i),
+            Some(ResolvedBy::Locator | ResolvedBy::AudioKey | ResolvedBy::Mbid)
+        ) && self.ambiguous.get(i) == Some(&false)
     }
 }
 
@@ -202,6 +434,8 @@ mod tests {
                 disc_no: None,
             },
             mbid: None,
+            track_ref: None,
+            audio_key: None,
         }
     }
 
@@ -274,5 +508,194 @@ mod tests {
             resolve_locator_ids(&locs, catalog),
             vec![Some(10), None, Some(10)]
         );
+    }
+
+    // ---- resolve_with: ref -> locator -> audio key -> MBID -> snapshot ----
+
+    const SRC: u64 = 0xfeed_0000_0000_0001;
+
+    fn r(uid: u32) -> TrackRef {
+        TrackRef {
+            source_uid: SRC,
+            uid,
+        }
+    }
+
+    fn v9_entry(
+        path: &str,
+        snap_dur: u32,
+        track_ref: Option<TrackRef>,
+        audio_key: Option<u64>,
+        mbid: Option<&str>,
+    ) -> PlaylistEntry {
+        let mut e = entry(path, snap_dur);
+        e.track_ref = track_ref;
+        e.audio_key = audio_key.map(HexU64);
+        e.mbid = mbid.map(Into::into);
+        e
+    }
+
+    fn track(
+        path: &str,
+        id: u32,
+        dur: Option<f64>,
+        audio_key: Option<u64>,
+        mbid: Option<&str>,
+    ) -> CatalogTrack<String> {
+        CatalogTrack {
+            locator_key: key(path),
+            id,
+            duration_secs: dur,
+            audio_key,
+            mbid: mbid.map(Into::into),
+        }
+    }
+
+    /// A catalog by uid of `SRC`: uid `u` is track id `u + 100`, 60 s long.
+    fn by_ref_src(known: &[u32]) -> impl FnMut(TrackRef) -> Option<(u32, Option<f64>)> + '_ {
+        move |t: TrackRef| {
+            (t.source_uid == SRC && known.contains(&t.uid)).then_some((t.uid + 100, Some(60.0)))
+        }
+    }
+
+    const MB: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
+
+    #[test]
+    fn resolve_with_applies_the_rules_in_order_and_reports_which_matched() {
+        let entries = vec![
+            // Ref resolves: wins even though its locator names another track.
+            v9_entry("moved-away", 1, Some(r(1)), None, None),
+            // Ref of a gone uid: falls back to the locator.
+            v9_entry("b", 2, Some(r(2)), Some(0xaa), None),
+            // No ref, path gone: audio key, duration within 1 s of the snapshot.
+            v9_entry("c-old", 200, None, Some(0xcc), Some(MB)),
+            // Audio key matches but the duration is 5 s off: MBID (any case).
+            v9_entry("d-old", 300, None, Some(0xdd), Some(&MB.to_uppercase())),
+            // Nothing matches: rendered from its snapshot.
+            v9_entry("e-old", 4, Some(r(3)), Some(0xee), None),
+        ];
+        let catalog = vec![
+            track("moved-away", 9, Some(1.0), None, None),
+            track("c-new", 30, Some(200.9), Some(0xcc), None),
+            track("d-new", 40, Some(305.0), Some(0xdd), None),
+            track("d-mb", 41, Some(301.0), None, Some(MB)),
+            track("b", 20, Some(2.0), Some(0xaa), None),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, by_ref_src(&[1]), catalog);
+        assert_eq!(
+            res.matched_by,
+            vec![
+                ResolvedBy::Ref,
+                ResolvedBy::Locator,
+                ResolvedBy::AudioKey,
+                ResolvedBy::Mbid,
+                ResolvedBy::Snapshot,
+            ]
+        );
+        assert_eq!(
+            res.resolved,
+            vec![Some(101), Some(20), Some(30), Some(41), None]
+        );
+        assert_eq!(res.play_ids, vec![101, 20, 30, 41]);
+        assert_eq!(
+            res.play_index_of,
+            vec![Some(0), Some(1), Some(2), Some(3), None]
+        );
+        assert_eq!(res.total_secs, 60.0 + 2.0 + 200.9 + 301.0 + 4.0);
+        // Fallback matches are what a head heals; a ref match and a miss are not.
+        assert_eq!(
+            (0..5).map(|i| res.healable(i)).collect::<Vec<_>>(),
+            vec![false, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn the_locator_beats_an_audio_key_seen_earlier_in_the_stream() {
+        let entries = vec![v9_entry("a", 10, None, Some(0x1), Some(MB))];
+        let catalog = vec![
+            track("copy-of-a", 1, Some(10.0), Some(0x1), Some(MB)),
+            track("a", 2, Some(10.0), Some(0x1), Some(MB)),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        assert_eq!(res.resolved, vec![Some(2)]);
+        assert_eq!(res.matched_by, vec![ResolvedBy::Locator]);
+    }
+
+    #[test]
+    fn an_ambiguous_fallback_plays_the_first_match_but_is_not_healable() {
+        let entries = vec![
+            v9_entry("x", 10, None, Some(0x5), None),
+            v9_entry("y", 10, None, None, Some(MB)),
+        ];
+        let catalog = vec![
+            track("k1", 1, Some(10.0), Some(0x5), Some(MB)),
+            track("k2", 2, Some(10.0), Some(0x5), Some(MB)),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        assert_eq!(res.resolved, vec![Some(1), Some(1)]);
+        assert_eq!(res.matched_by, vec![ResolvedBy::AudioKey, ResolvedBy::Mbid]);
+        assert_eq!(res.ambiguous, vec![true, true]);
+        assert!(!res.healable(0) && !res.healable(1));
+    }
+
+    #[test]
+    fn a_zero_audio_key_or_empty_mbid_never_matches() {
+        let entries = vec![v9_entry("gone", 10, None, Some(0), Some(""))];
+        let catalog = vec![track("t", 1, Some(10.0), Some(0), Some(""))];
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        assert_eq!(res.resolved, vec![None]);
+        assert_eq!(res.matched_by, vec![ResolvedBy::Snapshot]);
+    }
+
+    #[test]
+    fn an_unknown_duration_does_not_block_an_audio_key_match() {
+        // Live duration unknown, or a snapshot without one (0): key alone.
+        let entries = vec![
+            v9_entry("p", 10, None, Some(0x7), None),
+            v9_entry("q", 0, None, Some(0x8), None),
+        ];
+        let catalog = vec![
+            track("p2", 1, None, Some(0x7), None),
+            track("q2", 2, Some(99.0), Some(0x8), None),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        assert_eq!(res.resolved, vec![Some(1), Some(2)]);
+        assert_eq!(
+            res.matched_by,
+            vec![ResolvedBy::AudioKey, ResolvedBy::AudioKey]
+        );
+    }
+
+    #[test]
+    fn when_every_entry_resolves_by_ref_the_catalog_is_never_streamed() {
+        let entries = vec![
+            v9_entry("a", 1, Some(r(1)), None, None),
+            v9_entry("b", 1, Some(r(2)), None, None),
+        ];
+        let mut asked = Vec::new();
+        let res = ResolvedPlaylist::resolve_with(
+            &entries,
+            |t| {
+                asked.push(t);
+                Some((t.uid, None))
+            },
+            core::iter::from_fn(|| -> Option<CatalogTrack<String>> {
+                panic!("the catalog must not be streamed")
+            }),
+        );
+        assert_eq!(asked, vec![r(1), r(2)]);
+        assert_eq!(res.resolved, vec![Some(1), Some(2)]);
+        assert_eq!(res.matched_by, vec![ResolvedBy::Ref, ResolvedBy::Ref]);
+    }
+
+    #[test]
+    fn plain_resolve_reports_locator_or_snapshot() {
+        let entries = vec![entry("a", 1), entry("b", 2)];
+        let res = ResolvedPlaylist::resolve(&entries, vec![(key("a"), 1u32, None)]);
+        assert_eq!(
+            res.matched_by,
+            vec![ResolvedBy::Locator, ResolvedBy::Snapshot]
+        );
+        assert_eq!(res.ambiguous, vec![false, false]);
     }
 }
