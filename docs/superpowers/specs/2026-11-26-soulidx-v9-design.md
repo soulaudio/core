@@ -13,7 +13,9 @@ a survey of 743k Soulseek paths (64k album folders) for side-file conventions.
 3. **Side files indexed**: scans, PDF booklets, info (txt/nfo/log/cue) and lyrics are records with a kind and a role,
    attached to their album (lyrics: to their track), so UIs, filters and remote clients need no disk walk.
 4. **Fast, frugal builds**: re-bake at 1M ≤ 2 s CPU and ≤ 250 MB peak (v8: 6.7 s, 1,007 MB); warm rescan with zero
-   changes does no per-album discovery work (v8: as slow as a cold scan on HDD); MultiCatalog merge ≤ 2 s at 1M/k=4 (v8: 8 s).
+   changes opens no file and does no per-album discovery work (v8: as slow as a cold scan on HDD); it still lists every
+   folder — the cost is bounded by the stamp-gated side cache and the walk-based cover choice, not by folder-mtime gating
+   (see §4); MultiCatalog merge ≤ 2 s at 1M/k=4 (v8: 8 s).
 5. **Fail loudly at limits** (no silent masking): heap/offset/id overflow is a bake error.
 
 Non-goals (later phases): app consumers re-keyed to uids, Missing-files UI, watcher rename events, organizer journal
@@ -77,8 +79,9 @@ Real library: ~95 B/track (v8 203).
   Albums get an optional `album uids` section (u32 per album).
 
 ### 3.2 Reconciliation on scan (importer)
-1. Walk + stat (as today). Path whose stamp (size, mtime) is unchanged → reuse cached record, uid, audio key; **no
-   per-album discovery** unless the folder's own mtime changed (fixes the warm-rescan slowness).
+1. Walk + stat (as today; every folder is listed on every scan). Path whose stamp (size, mtime) is unchanged → reuse
+   cached record, uid, audio key; side-file header facts are reused by stamp too; **no per-album discovery**: covers are
+   chosen from the walk's side files (fixes the warm-rescan slowness: a warm rescan opens no file).
 2. Changed/new paths are read (tags + audio key in one pass).
 3. Leftovers: `missing` (in cache, not on disk) × `new` (on disk, not in cache). Match in order, each a one-to-one
    assignment: (a) **journal** entries from the organizer (exact old→new), (b) audio key + duration, (c) MB recording id
@@ -116,8 +119,16 @@ artist/album snapshot StrRefs. Ghosts are excluded from every order/axis and fro
   IFD, jxl SizeHeader. Unknown → 0×0.
 - **Classifier** moves from `soul-audio-organize/src/side.rs` into a shared crate module (`soul-audio-tags::side` or a new
   `soul-audio-sidefiles`), used by both the importer and the organizer (one source of truth).
-- **Cover choice** (existing `cover.rs`) becomes a query over side-file rows (role front, then name priority list), so the
-  importer no longer rescans folders for covers.
+- **Cover choice** (existing `cover.rs`) becomes a query over the walk's side files (the v8 precedence, kept exactly:
+  embedded → album-root cover name → album `Scans/Front*` → disc folder cover name → disc `Scans/Front*` → parent cover
+  name inside the root; largest wins, equal sizes by upper-cased name as NTFS lists them). It yields ordered candidates,
+  one per level with a winner; the bytes are read lazily (`load_covers`, first readable candidate), so the importer no
+  longer rescans folders or opens tracks for covers.
+- **No folder-mtime gating**: every folder is listed on every scan. Gating (reusing an unchanged audio-less folder's
+  listing) was implemented and dropped: it measured +21% slower on a warm walk of the real library, served stale
+  side-file stamps, dimensions and cover choices after an in-place rewrite (NTFS does not bump a folder's mtime when a
+  file inside is rewritten), and duplicated the per-file side cache. Warm-rescan cost is bounded by the stamp-gated side
+  cache (no header re-read) and the walk-based cover choice (no folder rescan, no file open).
 
 ### 4.1 Cue images (single-file albums, core issue #57): index support in v9, feature in Phase 0c
 Survey: of ~2,500 Soulseek folders with a `.cue`, ~2,225 are per-track rips (cue = informational side file), 90 are
@@ -188,4 +199,5 @@ hand-written (no decoder deps in core). No new deps in the no_std reader.
 - AAT record order makes TrackIds unstable → all persistent consumers must move to uids (0b) before ng ships v9.
 - Hashing audio payload for non-FLAC adds read cost on first v9 scan (one extra pass over audio bytes, I/O bound);
   mitigated by reading in the same open as tags and only for new/changed files.
-- Side-file walking adds stat calls; folder-mtime gating keeps warm rescans cheap.
+- Side-file walking adds stat calls (from the listing itself); warm rescans stay cheap through stamp-gated header reads and
+  the walk-based cover choice (folder-mtime gating was measured slower and stale, §4).
