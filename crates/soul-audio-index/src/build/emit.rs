@@ -5,7 +5,9 @@ use std::vec;
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use soul_audio_catalog::{FLAG_HAS_LOUDNESS, InfoKind, Mbid, NO_FOLDER, SideDetail, SideKind};
+use soul_audio_catalog::{
+    FLAG_HAS_LOUDNESS, FLAG_SEGMENTED, InfoKind, Mbid, NO_FOLDER, SideDetail, SideKind,
+};
 
 use super::heap::Heap;
 use super::order::{self, Orders};
@@ -884,11 +886,19 @@ impl<'a> Plan<'a> {
             row[c.rate] = rate_code(t.sample_rate);
             row[c.depth_ch] = depth_ch_code(t.bits_per_sample, t.channels);
             row[c.codec] = codec;
-            row[c.flags] = if t.loudness.is_some() {
-                t.flags | FLAG_HAS_LOUDNESS
-            } else {
-                t.flags & !FLAG_HAS_LOUDNESS
-            };
+            // Derived flags: loudness baked, virtual track (segment row).
+            let derived = FLAG_HAS_LOUDNESS | FLAG_SEGMENTED;
+            row[c.flags] = (t.flags & !derived)
+                | if t.loudness.is_some() {
+                    FLAG_HAS_LOUDNESS
+                } else {
+                    0
+                }
+                | if t.segment.is_some() {
+                    FLAG_SEGMENTED
+                } else {
+                    0
+                };
             out.write_all(row)?;
         }
         Ok(())

@@ -49,6 +49,12 @@ pub const FLAG_HAS_EMBEDDED_LYRICS: u8 = 0x02;
 pub const FLAG_EMBEDDED_LYRICS_SYNCED: u8 = 0x04;
 /// `TrackRec.flags`: R128 loudness is baked ([`Catalog::loudness`]).
 pub const FLAG_HAS_LOUDNESS: u8 = 0x08;
+/// `TrackRec.flags`: a **virtual track** — it plays a segment of its file (an
+/// image), never the whole file ([`Catalog::segment`]). Set by the baker on
+/// every track with a segment. A track with this flag whose `segment` is
+/// `None` has a damaged segment row: it must not be played at all, and
+/// certainly not as the whole file.
+pub const FLAG_SEGMENTED: u8 = 0x10;
 
 /// Per-track R128 loudness, baked into the index as Tier-2 analysis data (the on-disk form of
 /// the loudness/DR library column; the DAP reads the same bytes). Returned by
@@ -232,7 +238,8 @@ pub struct GhostRec {
 
 /// [`Segment::flags`]: the INDEX 00 pregap belongs to the previous track.
 pub const SEGMENT_PREGAP_IN_PREVIOUS: u8 = 1;
-/// [`Segment::flags`]: a hidden track before track 1 (HTOA).
+/// [`Segment::flags`]: a hidden track before track 1 (HTOA); its segment
+/// carries cue TRACK `0` (the cue sheet's track 1 INDEX 00 → 01 pregap).
 pub const SEGMENT_HTOA: u8 = 2;
 /// [`Segment::flags`]: a data track of the disc was skipped.
 pub const SEGMENT_DATA_TRACK_SKIPPED: u8 = 4;
@@ -492,9 +499,16 @@ pub trait Catalog {
     }
 
     /// The sample range of a virtual track; `None` for a track that plays its
-    /// whole file.
+    /// whole file — unless [`is_segmented`](Self::is_segmented) says it is a
+    /// virtual track, whose segment is then unreadable (do not play it).
     fn segment(&self, _id: TrackId) -> Option<Segment> {
         None
+    }
+
+    /// Whether track `id` is a virtual track ([`FLAG_SEGMENTED`]): it plays
+    /// only its [`segment`](Self::segment), never its whole file.
+    fn is_segmented(&self, id: TrackId) -> bool {
+        self.track(id).is_ok_and(|t| t.flags & FLAG_SEGMENTED != 0)
     }
 
     /// Resolve track `id`'s file name (leaf, with extension) into `buf`; returns

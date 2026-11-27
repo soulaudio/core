@@ -126,6 +126,7 @@ fn v9_reader_paths_do_not_allocate() {
     let g = rdr.ghost(0).unwrap();
     let seg = rdr.segment(2).map(|s| s.start_sample);
     let virt = rdr.resolve_locator_at("suite/image.flac", Some(1));
+    let flagged = rdr.is_segmented(2) && rdr.resolve_locator("suite/image.flac").is_none();
     let after = ALLOCS.with(Cell::get);
 
     assert_eq!(before, after, "the v9 reader path allocated");
@@ -134,5 +135,5 @@ fn v9_reader_paths_do_not_allocate() {
         (16, 13, 5, 9, Some(1), 1)
     );
     assert_eq!((u, sf.album, g.uid), (Some(0), 0, 9));
-    assert_eq!((seg, virt), (Some(588), Some(2)));
+    assert_eq!((seg, virt, flagged), (Some(588), Some(2), true));
 }

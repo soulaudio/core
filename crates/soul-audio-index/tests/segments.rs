@@ -3,7 +3,7 @@
 #![cfg(feature = "build")]
 
 use soul_audio_catalog::{
-    Catalog, InfoKind, NO_FOLDER, SEGMENT_HTOA, Segment, SideDetail, SideKind,
+    Catalog, FLAG_SEGMENTED, InfoKind, NO_FOLDER, SEGMENT_HTOA, Segment, SideDetail, SideKind,
 };
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
@@ -95,6 +95,8 @@ fn segments_round_trip_and_share_one_name() {
         Some((5_512_500, 0))
     );
     assert_eq!(rdr.segment(3), None, "an ordinary track has no segment");
+    assert!((0..3).all(|t| rdr.is_segmented(t)) && !rdr.is_segmented(3));
+    assert!((0..3).all(|t| rdr.track(t).unwrap().flags & FLAG_SEGMENTED != 0));
     let mut b = [0u8; 64];
     for t in 0..3 {
         let n = rdr.file_name(t, &mut b).unwrap();
@@ -357,7 +359,50 @@ fn a_malformed_segments_section_reads_as_absent() {
         assert_eq!(r.segment(0), None);
         assert_eq!(r.resolve_locator_at("image/album.flac", Some(2)), None);
         assert_eq!(r.track_count(), 4);
+        // The track rows still say "virtual": never a whole-file track.
+        assert!((0..3).all(|t| r.is_segmented(t)) && !r.is_segmented(3));
+        assert_eq!(
+            r.resolve_locator("image/album.flac"),
+            None,
+            "len {bad}: a dropped section never resolves the image as a whole file"
+        );
+        assert_eq!(r.resolve_locator("image/04 - bonus.flac"), Some(3));
     }
+}
+
+#[test]
+fn a_missing_segment_row_never_reads_as_a_whole_file() {
+    let good = write_index(&image_album()).unwrap();
+    let (off, _) = section(&good, tag::SEGMENTS);
+    let row = segment_row(2);
+    // Row 2 (TrackId 2) re-keyed to an id past every track: no row for 2.
+    let mut c = good.clone();
+    c[off + 2 * row..off + 2 * row + 2].copy_from_slice(&0xFFF0u16.to_le_bytes());
+    let r = IndexReader::new(SliceSource::new(&c));
+    assert!(r.is_segmented(2));
+    assert_eq!(r.segment(2), None);
+    assert_eq!(r.resolve_locator_at("image/album.flac", Some(3)), None);
+    assert_eq!(r.resolve_locator("image/album.flac"), None);
+    assert_eq!(r.resolve_locator_at("image/album.flac", Some(1)), Some(0));
+}
+
+#[test]
+fn a_cue_index_naming_another_kind_of_side_file_is_a_miss() {
+    let mut i = image_album();
+    i.side_files.push(SideFileInput {
+        album: 0,
+        name: "x.jpg".into(),
+        kind: SideKind::Image,
+        ..Default::default()
+    });
+    let good = write_index(&i).unwrap();
+    let (off, _) = section(&good, tag::SEGMENTS);
+    let mut c = good.clone();
+    c[off + 12..off + 14].copy_from_slice(&1u16.to_le_bytes()); // TrackId 0's cue -> x.jpg
+    let r = IndexReader::new(SliceSource::new(&c));
+    assert_eq!(r.segment(0), None);
+    assert_eq!(r.resolve_locator_at("image/album.flac", Some(1)), None);
+    assert_eq!(r.resolve_locator("image/album.flac"), None);
 }
 
 #[test]

@@ -6,9 +6,9 @@ use core::cmp::Ordering;
 use embedded_io::SeekFrom;
 use soul_audio_catalog::{
     AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, DiscRec,
-    FLAG_HAS_LOUDNESS, FolderId, FolderRec, GenreId, GhostReason, GhostRec, ImageFormat, InfoKind,
-    JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId, Segment, SideDetail,
-    SideFileRec, SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
+    FLAG_HAS_LOUDNESS, FLAG_SEGMENTED, FolderId, FolderRec, GenreId, GhostReason, GhostRec,
+    ImageFormat, InfoKind, JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId,
+    Segment, SideDetail, SideFileRec, SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
 };
 use soul_audio_core::SeekSource;
 
@@ -116,6 +116,16 @@ impl Sections {
         };
         s.present().then_some(s)
     }
+}
+
+/// What [`IndexReader::find_segment`] found for a track.
+enum SegLookup {
+    /// An ordinary track: it plays its whole file.
+    Whole,
+    /// A virtual track and its valid segment.
+    Segment(Segment),
+    /// A virtual track whose segment cannot be read (or a stray row).
+    Damaged,
 }
 
 /// Reads a baked `.soulidx` over any seekable byte source. No heap allocation.
@@ -486,49 +496,55 @@ impl<S: SeekSource> IndexReader<S> {
         })
     }
 
-    /// The album of track `id` (one track-row read, no rate lookup).
-    fn track_album(&self, id: TrackId) -> Result<AlbumId, CatalogError> {
+    /// `(album, flags)` of track `id` (one track-row read, no rate lookup).
+    fn track_album_flags(&self, id: TrackId) -> Result<(AlbumId, u8), CatalogError> {
+        let (w, c) = (self.w, track_cols(self.w));
         let mut r = [0u8; MAX_ROW];
-        self.row(self.sec.tracks, id, track_row(self.w), &mut r)?;
-        Ok(get_id(&r[track_cols(self.w).album..], self.w))
+        self.row(self.sec.tracks, id, track_row(w), &mut r)?;
+        Ok((get_id(&r[c.album..], w), r[c.flags]))
     }
 
-    /// The `SEGMENTS` lookup behind [`Catalog::segment`]: `None` = no row
-    /// (a whole-file track), `Some(None)` = a row that cannot be a segment
-    /// (end not after start, a cue past the album's side files, unreadable):
-    /// a damaged row never reads as another range, nor as a whole file.
-    fn find_segment(&self, id: TrackId) -> Option<Option<Segment>> {
+    /// The `SEGMENTS` lookup behind [`Catalog::segment`]. A track is virtual
+    /// when its row carries [`FLAG_SEGMENTED`]; its segment row must then be
+    /// found and valid: end after start, a cue that is a cue-image side file
+    /// of the track's album. Anything else — no row for a flagged track, a
+    /// row for an unflagged one, an invalid row, a read error — is
+    /// [`SegLookup::Damaged`]: never another range, never the whole file.
+    fn find_segment(&self, id: TrackId) -> SegLookup {
         let (w, c) = (self.w, segment_cols(self.w));
+        let Ok((album, flags)) = self.track_album_flags(id) else {
+            return SegLookup::Damaged;
+        };
+        let flagged = flags & FLAG_SEGMENTED != 0;
         let mut r = [0u8; MAX_ROW];
         match self.sparse_find(self.sec.segments, segment_row(w), id, &mut r) {
-            Ok(false) => return None,
-            Ok(true) => {}
-            Err(_) => return Some(None),
+            Ok(false) if !flagged => return SegLookup::Whole,
+            Ok(true) if flagged => {}
+            _ => return SegLookup::Damaged,
         }
         let (start, end) = (get_u40(&r[c.start..]), get_u40(&r[c.end..]));
         if end != 0 && end <= start {
-            return Some(None);
+            return SegLookup::Damaged;
         }
         let cue = match get_id(&r[c.cue..], w) {
             k if k == id_none(w) => None,
             k => {
-                let sides = self
-                    .track_album(id)
-                    .and_then(|a| self.side_range(a))
-                    .map_or(0, |(_, n)| n);
-                if k >= sides {
-                    return Some(None);
+                let is_cue_image = self
+                    .side_file(album, k)
+                    .is_ok_and(|sf| matches!(sf.detail, SideDetail::CueImage { .. }));
+                if !is_cue_image {
+                    return SegLookup::Damaged;
                 }
                 Some(k)
             }
         };
-        Some(Some(Segment {
+        SegLookup::Segment(Segment {
             start_sample: start,
             end_sample: end,
             cue_track: r[c.cue_track],
             cue,
             flags: r[c.flags],
-        }))
+        })
     }
 
     /// [`Catalog::resolve_locator_at`]: the track whose folder + file name
@@ -577,9 +593,9 @@ impl<S: SeekSource> IndexReader<S> {
                     continue;
                 }
                 let found = match self.find_segment(tid) {
-                    None => None,
-                    Some(Some(s)) => Some(s.cue_track),
-                    Some(None) => continue, // a damaged segment row: neither
+                    SegLookup::Whole => None,
+                    SegLookup::Segment(s) => Some(s.cue_track),
+                    SegLookup::Damaged => continue, // neither whole nor a segment
                 };
                 if found == segment {
                     return Some(tid);
@@ -965,7 +981,10 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     }
 
     fn segment(&self, id: TrackId) -> Option<Segment> {
-        self.find_segment(id).flatten()
+        match self.find_segment(id) {
+            SegLookup::Segment(s) => Some(s),
+            SegLookup::Whole | SegLookup::Damaged => None,
+        }
     }
 
     fn track_uid(&self, id: TrackId) -> Option<Uid> {
