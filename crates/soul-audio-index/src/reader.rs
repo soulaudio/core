@@ -7,8 +7,8 @@ use embedded_io::SeekFrom;
 use soul_audio_catalog::{
     AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, DiscRec,
     FLAG_HAS_LOUDNESS, FolderId, FolderRec, GenreId, GhostReason, GhostRec, ImageFormat, InfoKind,
-    JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId, SideDetail, SideFileRec,
-    SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
+    JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId, Segment, SideDetail,
+    SideFileRec, SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
 };
 use soul_audio_core::SeekSource;
 
@@ -42,6 +42,7 @@ struct Sections {
     playlists: Sec,
     literal_names: Sec,
     rates: Sec,
+    segments: Sec,
     uids: Sec,
     uid_index: Sec,
     audio_keys: Sec,
@@ -72,6 +73,7 @@ impl Sections {
             tag::PLAYLISTS => self.playlists = s,
             tag::LITERAL_NAMES => self.literal_names = s,
             tag::RATES => self.rates = s,
+            tag::SEGMENTS => self.segments = s,
             tag::UIDS => self.uids = s,
             tag::UID_INDEX => self.uid_index = s,
             tag::AUDIO_KEYS => self.audio_keys = s,
@@ -99,6 +101,7 @@ impl Sections {
             tag::PLAYLISTS => self.playlists,
             tag::LITERAL_NAMES => self.literal_names,
             tag::RATES => self.rates,
+            tag::SEGMENTS => self.segments,
             tag::UIDS => self.uids,
             tag::UID_INDEX => self.uid_index,
             tag::AUDIO_KEYS => self.audio_keys,
@@ -219,6 +222,7 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
         rows_at_most(sec.album_mbids, na, mbid_row(w)),
     );
     sec.loudness = keep(sec.loudness, rows_at_most(sec.loudness, n, loudness_row(w)));
+    sec.segments = keep(sec.segments, rows_at_most(sec.segments, n, segment_row(w)));
     sec.side_files = keep(
         sec.side_files,
         rows_at_most(sec.side_files, u64::MAX, side_row(w)),
@@ -435,9 +439,22 @@ impl<S: SeekSource> IndexReader<S> {
             SideKind::Pdf => (shown()?, SideDetail::Pdf { pages: ext }),
             SideKind::Info => (
                 SideRole::Other,
-                match role_b {
-                    0 => SideDetail::None,
-                    k => SideDetail::Info(InfoKind::from_u8(k).ok_or(CatalogError::Corrupt)?),
+                match InfoKind::from_u8(role_b) {
+                    _ if role_b == 0 => SideDetail::None,
+                    // A cue-image row: its virtual tracks are `fmt` TrackIds from `ext`.
+                    Some(InfoKind::CueImage) => {
+                        if fmt == 0
+                            || u64::from(ext) + u64::from(fmt) > u64::from(self.h.track_count)
+                        {
+                            return Err(CatalogError::Corrupt);
+                        }
+                        SideDetail::CueImage {
+                            first_track: ext,
+                            count: fmt,
+                        }
+                    }
+                    Some(k) => SideDetail::Info(k),
+                    None => return Err(CatalogError::Corrupt),
                 },
             ),
             SideKind::Lyrics => {
@@ -467,6 +484,109 @@ impl<S: SeekSource> IndexReader<S> {
             content_key: le_u64(&r, c.key),
             detail,
         })
+    }
+
+    /// The album of track `id` (one track-row read, no rate lookup).
+    fn track_album(&self, id: TrackId) -> Result<AlbumId, CatalogError> {
+        let mut r = [0u8; MAX_ROW];
+        self.row(self.sec.tracks, id, track_row(self.w), &mut r)?;
+        Ok(get_id(&r[track_cols(self.w).album..], self.w))
+    }
+
+    /// The `SEGMENTS` lookup behind [`Catalog::segment`]: `None` = no row
+    /// (a whole-file track), `Some(None)` = a row that cannot be a segment
+    /// (end not after start, a cue past the album's side files, unreadable):
+    /// a damaged row never reads as another range, nor as a whole file.
+    fn find_segment(&self, id: TrackId) -> Option<Option<Segment>> {
+        let (w, c) = (self.w, segment_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        match self.sparse_find(self.sec.segments, segment_row(w), id, &mut r) {
+            Ok(false) => return None,
+            Ok(true) => {}
+            Err(_) => return Some(None),
+        }
+        let (start, end) = (get_u40(&r[c.start..]), get_u40(&r[c.end..]));
+        if end != 0 && end <= start {
+            return Some(None);
+        }
+        let cue = match get_id(&r[c.cue..], w) {
+            k if k == id_none(w) => None,
+            k => {
+                let sides = self
+                    .track_album(id)
+                    .and_then(|a| self.side_range(a))
+                    .map_or(0, |(_, n)| n);
+                if k >= sides {
+                    return Some(None);
+                }
+                Some(k)
+            }
+        };
+        Some(Some(Segment {
+            start_sample: start,
+            end_sample: end,
+            cue_track: r[c.cue_track],
+            cue,
+            flags: r[c.flags],
+        }))
+    }
+
+    /// [`Catalog::resolve_locator_at`]: the track whose folder + file name
+    /// match `key` and whose segment is `segment` (`None` = a whole-file
+    /// track, `Some(n)` = the virtual track with cue TRACK `n`).
+    fn locate(&self, key: &str, segment: Option<u8>) -> Option<TrackId> {
+        let q = key.as_bytes();
+        let (qdir, qname) = match q.iter().rposition(|&b| b == b'/') {
+            Some(i) => (&q[..i], &q[i + 1..]),
+            None => (&q[..0], q),
+        };
+        // Lower bound: the first FOLDER_LOCATOR slot whose normalized path is
+        // not below `qdir`. Folders whose paths differ only by case (`Abc` and
+        // `abc` on a case-sensitive filesystem) normalize equal and sit next
+        // to each other, so every one of them is scanned from there. Paths are
+        // compared streaming, so their length is unbounded.
+        let (mut lo, mut hi) = (0u32, self.h.folder_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let fid = self.id_at(self.sec.folder_loc, mid).ok()?;
+            if self.cmp_folder_norm(qdir, fid).ok()? == Ordering::Greater {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut name = [0u8; MAX_LOCATOR_NAME];
+        for slot in lo..self.h.folder_count {
+            let fid = self.id_at(self.sec.folder_loc, slot).ok()?;
+            if self.cmp_folder_norm(qdir, fid).ok()? != Ordering::Equal {
+                break;
+            }
+            let Ok(f) = self.folder(fid) else { continue };
+            let Ok(first) = self.folder_first(fid) else {
+                continue;
+            };
+            for i in first..first.saturating_add(f.track_count) {
+                let Ok(tid) = self.order(BrowseAxis::Folder, i) else {
+                    break;
+                };
+                // An unreadable or oversized name is skipped, not fatal.
+                let Ok(n) = self.file_name(tid, &mut name) else {
+                    continue;
+                };
+                if cmp_norm(qname, &name[..n]) != Ordering::Equal {
+                    continue;
+                }
+                let found = match self.find_segment(tid) {
+                    None => None,
+                    Some(Some(s)) => Some(s.cue_track),
+                    Some(None) => continue, // a damaged segment row: neither
+                };
+                if found == segment {
+                    return Some(tid);
+                }
+            }
+        }
+        None
     }
 
     fn folder_first(&self, id: FolderId) -> Result<u32, CatalogError> {
@@ -830,52 +950,22 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     /// [`MAX_FOLDER_DEPTH`] levels); a file name is rendered into a
     /// [`MAX_LOCATOR_NAME`]-byte stack buffer, so a track whose name is longer
     /// (impossible for a legal leaf) or unreadable is skipped — it cannot be
-    /// resolved, and it never hides its siblings.
+    /// resolved, and it never hides its siblings. Virtual tracks (a segment
+    /// row) are skipped: an image is never a whole-file track.
     fn resolve_locator(&self, key: &str) -> Option<TrackId> {
-        let q = key.as_bytes();
-        let (qdir, qname) = match q.iter().rposition(|&b| b == b'/') {
-            Some(i) => (&q[..i], &q[i + 1..]),
-            None => (&q[..0], q),
-        };
-        // Lower bound: the first FOLDER_LOCATOR slot whose normalized path is
-        // not below `qdir`. Folders whose paths differ only by case (`Abc` and
-        // `abc` on a case-sensitive filesystem) normalize equal and sit next
-        // to each other, so every one of them is scanned from there. Paths are
-        // compared streaming, so their length is unbounded.
-        let (mut lo, mut hi) = (0u32, self.h.folder_count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let fid = self.id_at(self.sec.folder_loc, mid).ok()?;
-            if self.cmp_folder_norm(qdir, fid).ok()? == Ordering::Greater {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut name = [0u8; MAX_LOCATOR_NAME];
-        for slot in lo..self.h.folder_count {
-            let fid = self.id_at(self.sec.folder_loc, slot).ok()?;
-            if self.cmp_folder_norm(qdir, fid).ok()? != Ordering::Equal {
-                break;
-            }
-            let Ok(f) = self.folder(fid) else { continue };
-            let Ok(first) = self.folder_first(fid) else {
-                continue;
-            };
-            for i in first..first.saturating_add(f.track_count) {
-                let Ok(tid) = self.order(BrowseAxis::Folder, i) else {
-                    break;
-                };
-                // An unreadable or oversized name is skipped, not fatal.
-                let Ok(n) = self.file_name(tid, &mut name) else {
-                    continue;
-                };
-                if cmp_norm(qname, &name[..n]) == Ordering::Equal {
-                    return Some(tid);
-                }
-            }
-        }
-        None
+        self.locate(key, None)
+    }
+
+    /// The same folder scan as [`resolve_locator`](Catalog::resolve_locator);
+    /// a name match counts when its segment's cue TRACK is `segment` (`None`:
+    /// it has no segment row). The virtual tracks of an image sit together in
+    /// the Folder axis, by (disc, cue TRACK).
+    fn resolve_locator_at(&self, key: &str, segment: Option<u8>) -> Option<TrackId> {
+        self.locate(key, segment)
+    }
+
+    fn segment(&self, id: TrackId) -> Option<Segment> {
+        self.find_segment(id).flatten()
     }
 
     fn track_uid(&self, id: TrackId) -> Option<Uid> {

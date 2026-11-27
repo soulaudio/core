@@ -157,7 +157,16 @@ pub enum SideDetail {
     Pdf {
         pages: u32,
     },
+    /// Any info subtype but [`InfoKind::CueImage`], which carries its tracks
+    /// ([`SideDetail::CueImage`]).
     Info(InfoKind),
+    /// A cue sheet that drives virtual tracks (cue-image): they are the
+    /// `count` tracks from `first_track` on, in TrackId order. A cue kept only
+    /// as a rip record is `Info(InfoKind::Cue)` (cue-info).
+    CueImage {
+        first_track: TrackId,
+        count: u8,
+    },
     /// The paired track (same folder + stem) if any; [`LYRICS_SYNCED`] /
     /// [`LYRICS_WORD_SYNC`] bits.
     Lyrics {
@@ -219,6 +228,31 @@ pub struct GhostRec {
     pub title: StrRef,
     pub artist: StrRef,
     pub album: StrRef,
+}
+
+/// [`Segment::flags`]: the INDEX 00 pregap belongs to the previous track.
+pub const SEGMENT_PREGAP_IN_PREVIOUS: u8 = 1;
+/// [`Segment::flags`]: a hidden track before track 1 (HTOA).
+pub const SEGMENT_HTOA: u8 = 2;
+/// [`Segment::flags`]: a data track of the disc was skipped.
+pub const SEGMENT_DATA_TRACK_SKIPPED: u8 = 4;
+
+/// The sample range of a **virtual track**: a track that plays part of a
+/// shared image file (a single-file album cut by a cue sheet). A track
+/// without a segment plays its whole file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// First sample (per channel) of the track in the image.
+    pub start_sample: u64,
+    /// One past the last sample; `0` = to the end of the file.
+    pub end_sample: u64,
+    /// The cue sheet's TRACK number (the segment number of a locator).
+    pub cue_track: u8,
+    /// The cue sheet: an index into the track's album side files
+    /// ([`Catalog::side_file`]); `None` for an embedded CUESHEET.
+    pub cue: Option<u32>,
+    /// `SEGMENT_*` bits.
+    pub flags: u8,
 }
 
 /// One applied move (normalized root-relative locators), newest last.
@@ -441,6 +475,25 @@ pub trait Catalog {
     /// returns `None` (a source without the index offers no locator resolution and
     /// the caller resolves another way).
     fn resolve_locator(&self, _key: &str) -> Option<TrackId> {
+        None
+    }
+
+    /// [`resolve_locator`](Self::resolve_locator) with a segment: `None`
+    /// resolves the whole-file track at `key` (never a virtual track: an image
+    /// file is not also a whole-file track), `Some(n)` the virtual track of
+    /// the image at `key` whose cue TRACK number is `n`. The default knows
+    /// no segments.
+    fn resolve_locator_at(&self, key: &str, segment: Option<u8>) -> Option<TrackId> {
+        if segment.is_none() {
+            self.resolve_locator(key)
+        } else {
+            None
+        }
+    }
+
+    /// The sample range of a virtual track; `None` for a track that plays its
+    /// whole file.
+    fn segment(&self, _id: TrackId) -> Option<Segment> {
         None
     }
 

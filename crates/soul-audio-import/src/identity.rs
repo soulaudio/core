@@ -8,6 +8,12 @@
 //! two paths with the same extension: not a ghost with a new file at its old
 //! path, not a file whose audio was replaced in place.
 //!
+//! Every rule pairs like with like: an **image** (an audio file cut into
+//! virtual tracks by a cue sheet) only with an image, a whole-file track only
+//! with a whole-file track. A matched image hands its segment uids on (the
+//! importer carries them by start sample, then cue TRACK); virtual tracks
+//! themselves are matched only by [`reconcile_segments`] (audio key).
+//!
 //! The result is a pure function of the inputs **in their given order** (the
 //! importer passes them sorted by path): no `HashMap` iteration order leaks
 //! into it. Within one rule, candidates share a key (same audio key, same
@@ -66,6 +72,8 @@ pub(crate) struct Gone<'a> {
     pub(crate) ghost: bool,
     /// For a ghost: when it was first found missing (0 for a live track).
     pub(crate) missing_since_s: u32,
+    /// An image file (its tracks are segments), not a whole-file track.
+    pub(crate) image: bool,
 }
 
 /// A path seen for the first time.
@@ -74,6 +82,8 @@ pub(crate) struct Arrived<'a> {
     pub(crate) audio_key: u64,
     pub(crate) duration_ms: u32,
     pub(crate) mbid: &'a str,
+    /// An image file (see [`Gone::image`]).
+    pub(crate) image: bool,
 }
 
 /// `arrived[arrived]` is `gone[gone]`, by `rule`.
@@ -231,14 +241,14 @@ fn pair<K: Hash + Eq>(
 ) {
     // Buckets in first-gone order (deterministic); arrivals join only buckets
     // that have a gone candidate.
-    let mut by: HashMap<K, usize> = HashMap::new();
+    let mut by: HashMap<(K, bool), usize> = HashMap::new();
     let mut buckets: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     for (i, g) in gone.iter().enumerate() {
         if st.g_used[i] {
             continue;
         }
         if let Some(k) = gkey(g) {
-            let b = *by.entry(k).or_insert_with(|| {
+            let b = *by.entry((k, g.image)).or_insert_with(|| {
                 buckets.push((Vec::new(), Vec::new()));
                 buckets.len() - 1
             });
@@ -249,7 +259,7 @@ fn pair<K: Hash + Eq>(
         if st.a_used[i] {
             continue;
         }
-        if let Some(&b) = akey(a).and_then(|k| by.get(&k)) {
+        if let Some(&b) = akey(a).and_then(|k| by.get(&(k, a.image))) {
             buckets[b].1.push(i);
         }
     }
@@ -432,7 +442,9 @@ pub(crate) fn reconcile_report(
     let (pairs, mut ignored) = resolve_journal(journal, |p| by_old.contains_key(p));
     for (old, new) in pairs {
         match (by_old.get(old.as_path()), by_new.get(new.as_path())) {
-            (Some(&g), Some(&a)) if !st.g_used[g] && !st.a_used[a] => {
+            (Some(&g), Some(&a))
+                if !st.g_used[g] && !st.a_used[a] && gone[g].image == arrived[a].image =>
+            {
                 st.take(g, a, MatchRule::Journal, &mut found);
             }
             _ => ignored.push((old, new)),
@@ -477,6 +489,31 @@ pub(crate) fn reconcile_report(
     (st.out, st.scored, ignored)
 }
 
+/// Virtual tracks (segments of images) that vanished or are ghosts × those
+/// seen for the first time, matched by audio key + duration ±1 ms only: a
+/// virtual key derives from its image's key and start sample, so equal keys
+/// mean the same cut of the same audio. No journal (it is file-level), no
+/// MBID, no format change (every segment of an image shares its path).
+pub(crate) fn reconcile_segments(gone: &[Gone<'_>], arrived: &[Arrived<'_>]) -> Vec<Matched> {
+    let mut st = State {
+        g_used: vec![false; gone.len()],
+        a_used: vec![false; arrived.len()],
+        out: Vec::new(),
+        scored: 0,
+    };
+    let key = |k: u64| (k != 0).then_some(k);
+    pair(
+        gone,
+        arrived,
+        &mut st,
+        MatchRule::AudioKey,
+        |g| key(g.audio_key),
+        |a| key(a.audio_key),
+        false,
+    );
+    st.out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +527,7 @@ mod tests {
             mbid,
             ghost,
             missing_since_s: 0,
+            image: false,
         }
     }
     fn a(p: &'static str, key: u64, dur: u32, mbid: &'static str) -> Arrived<'static> {
@@ -498,6 +536,7 @@ mod tests {
             audio_key: key,
             duration_ms: dur,
             mbid,
+            image: false,
         }
     }
     fn pairs(m: &[Matched]) -> Vec<(usize, usize, MatchRule)> {
@@ -730,6 +769,7 @@ mod tests {
                     mbid: "",
                     ghost: *gh,
                     missing_since_s: 0,
+                    image: false,
                 })
                 .collect();
             let arrived: Vec<Arrived<'_>> = self
@@ -740,6 +780,7 @@ mod tests {
                     audio_key: *k,
                     duration_ms: *d,
                     mbid: "",
+                    image: false,
                 })
                 .collect();
             reconcile_counted(&gone, &arrived, &[])

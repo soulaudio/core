@@ -199,6 +199,7 @@ fn sweep(rdr: &IndexReader<SliceSource<'_>>) {
             }
         }
         let _ = rdr.lyrics_for(i);
+        let _ = rdr.segment(i);
         if let Ok(g) = rdr.ghost(i) {
             for x in [g.name, g.title, g.artist, g.album] {
                 let _ = rdr.resolve_str(x, &mut buf);
@@ -229,6 +230,7 @@ fn sweep(rdr: &IndexReader<SliceSource<'_>>) {
         "x/y/z",
     ] {
         let _ = rdr.resolve_locator(key);
+        let _ = rdr.resolve_locator_at(key, Some(1));
     }
 }
 

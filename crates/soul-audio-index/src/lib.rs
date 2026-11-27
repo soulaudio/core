@@ -35,6 +35,12 @@
 //! PLAYLISTS  (opt) count × {name StrRef, len u32, run_off u32 (section-relative)}, then w-byte runs
 //! LITERAL_NAMES (opt) {TrackId w, name StrRef} by TrackId — rows whose name template is 0
 //! RATES      (opt) {TrackId w, rate u32} by TrackId — rows whose rate code is 255
+//! SEGMENTS   (opt, 2w+12 B) {TrackId w, start u40, end u40 (0 = end of file), cue w (index into
+//!            the album's side files, all-ones = none: an embedded CUESHEET), cue TRACK u8,
+//!            flags u8 (SEGMENT_*)} by TrackId — virtual tracks of image files; present iff any.
+//!            Per image (folder + name) the segments are ordered and disjoint; their literal
+//!            names share one heap string; an image is never also a whole-file track (the
+//!            locator resolves it only with a segment: Catalog::resolve_locator_at)
 //! Optional sections below are written only when non-empty; sparse ones are sorted by id, unique.
 //! UIDS       (opt) track_count × uid u32 (TrackId order); present iff any track has a uid (all
 //!            non-zero, unique)
@@ -48,8 +54,9 @@
 //! SIDE_FILES (opt, 30+w B, grouped by album; album first_side/side_count): album w · name StrRef ·
 //!            kind u8 · role u8 · disc u8 · size u40 · mtime u32 · content key u64 · ext u32 ·
 //!            fmt u8. role = SideRole (Image/Pdf), InfoKind (Info), lyrics flags (Lyrics), else 0;
-//!            ext = width | height<<16 (Image), pages (Pdf), paired TrackId or u32::MAX (Lyrics);
-//!            fmt = ImageFormat code (0 = unknown)
+//!            ext = width | height<<16 (Image), pages (Pdf), paired TrackId or u32::MAX (Lyrics),
+//!            first virtual TrackId (Info, InfoKind::CueImage); fmt = ImageFormat code (0 =
+//!            unknown), virtual track count (CueImage)
 //! GHOSTS     (opt, 37+w B): uid u32 · audio key u64 · folder w (all-ones = none) · name StrRef ·
 //!            last_seen u32 · reason u8 · title · artist · album StrRef
 //! JOURNAL    (opt, 10 B): old StrRef · new StrRef — the newest JOURNAL_CAP (1024) moves, oldest first

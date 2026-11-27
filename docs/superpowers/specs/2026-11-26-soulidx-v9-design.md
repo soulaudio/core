@@ -57,7 +57,7 @@ on `:`/`?`/`*`/fullwidth/CJK/trailing-dot names. Expected: ~42 B/track saved.
 | side files | 33 B rows sorted by album, + name StrRef | §4 |
 | ghosts | ~30 B + name StrRef | §3.4 |
 | journal | old/new locator pairs (bounded, last 1,024) | §3.3, informational after apply |
-| segments | ~16 B per virtual track, sparse by track id: start_sample u40, end_sample u40 (0 = end of file), cue side-file id (w), flags u8 (pregap-in-previous, htoa, data-track-skipped) | cue images (§4.1); present only when the library has image+cue albums |
+| segments | 2w + 12 B per virtual track, sparse by track id: start_sample u40, end_sample u40 (0 = end of file), cue side file (w: index within the track's album side files, so it never outgrows w; all-ones = none), cue TRACK u8, flags u8 (pregap-in-previous, htoa, data-track-skipped) | cue images (§4.1); present only when the library has image+cue albums |
 | delta (reserved) | — | tag reserved; no reader/writer in v9 |
 
 Projected size (synthetic distribution, E): 10k 1.16 MiB · 100k 11.6 MiB · **1M 116 MiB** (all sections) · device core 88 MiB.
@@ -138,8 +138,8 @@ playback, organizer image handling) needs no new format version:
 - **Virtual tracks** are ordinary track rows (title/artist/track_no/disc from the cue, duration = segment length) whose
   file is the shared image; a `segments` row gives the sample range. A track without a segments row plays the whole file.
   CD frames are 1/75 s → exact integer sample offsets at 44.1/48/88.2/96/176.4/192 kHz.
-- **Locators** become (folder, name, segment): `resolve_locator` accepts an optional segment number (the cue TRACK
-  number); the locator order sorts by (normalized path, segment). All virtual tracks share one literal name StrRef
+- **Locators** become (folder, name, segment): `resolve_locator_at(key, segment)` takes an optional segment number
+  (the cue TRACK number; `resolve_locator(key)` = whole-file tracks only); the locator order sorts by (normalized path, segment). All virtual tracks share one literal name StrRef
   (stored once). The image file itself is never also listed as a whole-file track.
 - **Identity**: a virtual track's audio key = xxh3(image audio key ‖ start_sample); its uid is minted like any track.
   Reconciliation matches a moved image by the image key, then carries each segment's uid by (image key, start_sample),

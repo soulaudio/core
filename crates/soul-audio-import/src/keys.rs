@@ -156,6 +156,23 @@ impl<S: SeekSource> Seek for Buffered<'_, S> {
     }
 }
 
+/// The audio key of a **virtual track** (a segment of an image file):
+/// XXH3-64 (seed 0) of `image_key` ‖ `start_sample` (both little-endian),
+/// bit 63 cleared (it is not a FLAC MD5), never `0`. Deterministic, so a
+/// moved image's virtual tracks keep their keys and a ghost of one relinks by
+/// key. `0` when the image has no key (a key derived from "unknown" would be
+/// shared by every keyless image). Part of the identity schema like
+/// [`audio_key`].
+pub(crate) fn segment_key(image_key: u64, start_sample: u64) -> u64 {
+    if image_key == 0 {
+        return 0;
+    }
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&image_key.to_le_bytes());
+    b[8..].copy_from_slice(&start_sample.to_le_bytes());
+    nonzero(twox_hash::XxHash3_64::oneshot_with_seed(0, &b) & !KIND_FLAC_MD5)
+}
+
 /// XXH3-64 of a whole file (side-file identity). Never `0`.
 pub fn content_key(path: &Path) -> std::io::Result<u64> {
     use std::io::Read as _;
@@ -207,6 +224,23 @@ mod tests {
         assert_eq!(b.seek(SeekFrom::Current(-5)).unwrap(), 199_995);
         assert_eq!(b.read(&mut small).unwrap(), 5);
         assert_eq!(b.read(&mut small).unwrap(), 0);
+    }
+
+    #[test]
+    fn segment_keys_are_derived_from_the_image_key_and_the_start() {
+        let k = segment_key(KIND_FLAC_MD5 | 5, 0);
+        assert_ne!(k, 0);
+        assert_eq!(k & KIND_FLAC_MD5, 0, "never the FLAC-MD5 kind");
+        assert_eq!(k, segment_key(KIND_FLAC_MD5 | 5, 0), "deterministic");
+        assert_ne!(k, segment_key(KIND_FLAC_MD5 | 5, 588));
+        assert_ne!(k, segment_key(KIND_FLAC_MD5 | 6, 0));
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&7u64.to_le_bytes());
+        b[8..].copy_from_slice(&9u64.to_le_bytes());
+        let mut h = XxHash3_64::with_seed(0);
+        h.write(&b);
+        assert_eq!(segment_key(7, 9), nonzero(h.finish() & !KIND_FLAC_MD5));
+        assert_eq!(segment_key(0, 9), 0, "no image key, no segment key");
     }
 
     #[test]

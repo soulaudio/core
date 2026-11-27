@@ -34,11 +34,18 @@ u8_enum!(
     InfoKind {
         Txt = 1, Nfo = 2, EacLog = 3, XldLog = 4,
         /// A `.log` that is neither EAC nor XLD.
-        Log = 5, Cue = 6,
+        Log = 5,
+        /// A `.cue` kept as a rip record (cue-info): the album's tracks are
+        /// separate files.
+        Cue = 6,
         /// `.m3u` / `.m3u8`.
         Playlist = 7,
         /// `.accurip` / `.sfv` / `.md5` / `.ffp`.
         Checksum = 8,
+        /// A `.cue` that drives virtual tracks (cue-image): its album plays
+        /// from one image file cut into segments. Stored on the side row with
+        /// the first virtual track and the count ([`crate::SideDetail::CueImage`]).
+        CueImage = 9,
     }
 );
 

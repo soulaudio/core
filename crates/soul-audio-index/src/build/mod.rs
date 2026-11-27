@@ -44,6 +44,28 @@ pub struct TrackInput {
     pub uid: u32,
     /// Content identity of the audio (`soul_audio_catalog::AudioKey`); `0` = none.
     pub audio_key: u64,
+    /// `Some` for a virtual track (a part of the image file `file_name`).
+    pub segment: Option<SegmentInput>,
+}
+
+/// The sample range of a virtual track (`soul_audio_catalog::Segment`). The
+/// segments of one image (same folder + file name) must be ordered and
+/// disjoint: sorted by `start_sample`, their `cue_track`s strictly rise and
+/// each ends (`end_sample != 0`) at or before the next one starts. An image
+/// is never also a whole-file track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentInput {
+    /// Below 2^40.
+    pub start_sample: u64,
+    /// `0` = to the end of the file, else after `start_sample` and below 2^40.
+    pub end_sample: u64,
+    pub cue_track: u8,
+    /// The cue sheet: an index into [`CatalogInput::side_files`], a
+    /// `SideDetail::CueImage` row of the track's album; `None` for an
+    /// embedded CUESHEET.
+    pub cue_side: Option<u32>,
+    /// `soul_audio_catalog::SEGMENT_*` bits.
+    pub flags: u8,
 }
 
 /// One album (folder-isolated by the importer).
@@ -82,8 +104,12 @@ impl Default for FolderInput {
 }
 
 /// A non-audio file attributed to an album. `name` is relative to the album
-/// root; in `detail`, `Lyrics.track` is an index into [`CatalogInput::tracks`]
-/// (the baker maps it to the TrackId). `detail` must be `None` or match `kind`.
+/// root; in `detail`, `Lyrics.track` and `CueImage.first_track` are indices
+/// into [`CatalogInput::tracks`] (the baker maps them to TrackIds). `detail`
+/// must be `None` or match `kind` (`CueImage` is an `Info` kind); a
+/// `CueImage` row names exactly the virtual tracks whose `cue_side` is this
+/// row, which must be `count` consecutive TrackIds starting at
+/// `first_track`'s.
 #[derive(Clone, Debug)]
 pub struct SideFileInput {
     pub album: u32,
@@ -206,6 +232,11 @@ pub enum BakeError {
     DuplicateUid {
         uid: u32,
     },
+    /// A segment table that is not ordered and disjoint (see [`SegmentInput`]).
+    BadSegment {
+        what: &'static str,
+        index: usize,
+    },
     Io(std::io::Error),
 }
 
@@ -225,6 +256,7 @@ impl core::fmt::Display for BakeError {
                 write!(f, "{what} #{index} = {value} does not fit")
             }
             BakeError::DuplicateUid { uid } => write!(f, "uid {uid} is used by two tracks"),
+            BakeError::BadSegment { what, index } => write!(f, "track #{index}: {what}"),
             BakeError::Io(e) => write!(f, "writing the index: {e}"),
         }
     }

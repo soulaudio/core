@@ -5,11 +5,11 @@ use std::vec;
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use soul_audio_catalog::{FLAG_HAS_LOUDNESS, Mbid, NO_FOLDER, SideDetail, SideKind};
+use soul_audio_catalog::{FLAG_HAS_LOUDNESS, InfoKind, Mbid, NO_FOLDER, SideDetail, SideKind};
 
 use super::heap::Heap;
 use super::order::{self, Orders};
-use super::{BakeError, CatalogInput, JOURNAL_CAP, SideFileInput, sort_of};
+use super::{BakeError, CatalogInput, JOURNAL_CAP, SegmentInput, SideFileInput, sort_of};
 use crate::layout::*;
 use crate::names::{self, NameTemplate};
 
@@ -90,7 +90,23 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             SideDetail::None => true,
             SideDetail::Image { .. } => sf.kind == SideKind::Image,
             SideDetail::Pdf { .. } => sf.kind == SideKind::Pdf,
+            SideDetail::Info(InfoKind::CueImage) => {
+                return Err(bad(
+                    "side.cue_image (Info(CueImage) without its tracks: use SideDetail::CueImage)",
+                    i,
+                    sf.kind as u32,
+                ));
+            }
             SideDetail::Info(_) => sf.kind == SideKind::Info,
+            SideDetail::CueImage { first_track, count } => {
+                chk(
+                    (first_track as usize) < n && count > 0,
+                    "side.cue_image (first_track / count)",
+                    i,
+                    first_track,
+                )?;
+                sf.kind == SideKind::Info
+            }
             SideDetail::Lyrics { track, .. } => {
                 if let Some(t) = track {
                     chk((t as usize) < n, "side.lyrics_track", i, t)?;
@@ -143,6 +159,106 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             return Err(bad("album.uid (duplicate)", i, a.uid));
         }
     }
+    validate_segments(input)
+}
+
+/// Each segment's own range and cue, then each image's table: sorted by
+/// start sample, the cue TRACK numbers strictly rise and no segment reaches
+/// into the next (only the last may run to the end of the file); and no
+/// whole-file track shares an image's folder + name.
+fn validate_segments(input: &CatalogInput) -> Result<(), BakeError> {
+    let seg = |what, index| BakeError::BadSegment { what, index };
+    let over = |what, index, value| BakeError::FieldOverflow { what, index, value };
+    // (folder, file name) -> its virtual tracks; ordered, so the reported
+    // error does not depend on hashing.
+    let mut images: std::collections::BTreeMap<(u32, &str), Vec<usize>> = Default::default();
+    for (i, t) in input.tracks.iter().enumerate() {
+        let Some(s) = t.segment else { continue };
+        if s.start_sample >= SEGMENT_SAMPLE_LIMIT {
+            return Err(over("segment.start_sample", i, s.start_sample));
+        }
+        if s.end_sample >= SEGMENT_SAMPLE_LIMIT {
+            return Err(over("segment.end_sample", i, s.end_sample));
+        }
+        if s.end_sample != 0 && s.end_sample <= s.start_sample {
+            return Err(seg("segment.end_sample (not after start_sample)", i));
+        }
+        if let Some(k) = s.cue_side {
+            let ok = input.side_files.get(k as usize).is_some_and(|sf| {
+                sf.album == t.album && matches!(sf.detail, SideDetail::CueImage { .. })
+            });
+            if !ok {
+                return Err(bad(
+                    "segment.cue_side (not a cue-image side file of the track's album)",
+                    i,
+                    k,
+                ));
+            }
+        }
+        images
+            .entry((t.folder, t.file_name.as_str()))
+            .or_default()
+            .push(i);
+    }
+    if images.is_empty() {
+        return Ok(());
+    }
+    for (i, t) in input.tracks.iter().enumerate() {
+        if t.segment.is_none() && images.contains_key(&(t.folder, t.file_name.as_str())) {
+            return Err(seg("segment (image also a whole-file track)", i));
+        }
+    }
+    let at = |i: usize| input.tracks[i].segment.expect("segmented");
+    for members in images.values_mut() {
+        members.sort_by_key(|&i| (at(i).start_sample, i));
+        for p in members.windows(2) {
+            let (a, b) = (at(p[0]), at(p[1]));
+            if a.end_sample == 0 {
+                return Err(seg(
+                    "segment.end_sample (0 = to the end of the file, but a later segment follows)",
+                    p[0],
+                ));
+            }
+            if a.end_sample > b.start_sample {
+                return Err(seg("segment (overlaps the previous one)", p[1]));
+            }
+            if a.cue_track >= b.cue_track {
+                return Err(seg(
+                    "segment (out of order: cue TRACK numbers must rise with the start sample)",
+                    p[1],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every `CueImage` side row names exactly the virtual tracks that point at
+/// it: `count` consecutive TrackIds from `first_track`'s.
+fn validate_cue_images(input: &CatalogInput, id_of: &[u32]) -> Result<(), BakeError> {
+    // side row -> (lowest TrackId, highest TrackId, tracks)
+    let mut runs: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    for (i, t) in input.tracks.iter().enumerate() {
+        if let Some(k) = t.segment.and_then(|s| s.cue_side) {
+            let tid = id_of[i];
+            let r = runs.entry(k).or_insert((tid, tid, 0));
+            *r = (r.0.min(tid), r.1.max(tid), r.2 + 1);
+        }
+    }
+    for (k, sf) in input.side_files.iter().enumerate() {
+        if let SideDetail::CueImage { first_track, count } = sf.detail {
+            let ok = runs.get(&(k as u32)).is_some_and(|&(lo, hi, c)| {
+                c == u32::from(count) && lo == id_of[first_track as usize] && hi - lo + 1 == c
+            });
+            if !ok {
+                return Err(bad(
+                    "side.cue_image (does not name exactly its virtual tracks, consecutive in TrackId order)",
+                    k,
+                    first_track,
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -181,6 +297,9 @@ fn side_codes(sf: &SideFileInput, id_of: &[u32]) -> (u8, u32, u8) {
         (SideKind::Image | SideKind::Pdf, SideDetail::Pdf { pages }) => (sf.role as u8, pages, 0),
         (SideKind::Image | SideKind::Pdf, _) => (sf.role as u8, 0, 0),
         (SideKind::Info, SideDetail::Info(k)) => (k as u8, 0, 0),
+        (SideKind::Info, SideDetail::CueImage { first_track, count }) => {
+            (InfoKind::CueImage as u8, id_of[first_track as usize], count)
+        }
         (SideKind::Lyrics, SideDetail::Lyrics { track, flags }) => {
             (flags, track.map_or(NO_TRACK, |i| id_of[i as usize]), 0)
         }
@@ -299,6 +418,9 @@ pub(crate) struct Plan<'a> {
     track_mbids: Vec<(u32, [u8; 16])>,
     album_mbids: Vec<(u32, [u8; 16])>,
     loud: Vec<(u32, [i16; 5])>,
+    /// `(TrackId, (segment, cue index within the album's side files or
+    /// id_none))` by TrackId.
+    segments: Vec<(u32, (SegmentInput, u32))>,
     /// Indices into `input.side_files`, stable-sorted by album.
     sides: Vec<usize>,
     side_names: Vec<Ref>,
@@ -326,6 +448,7 @@ impl<'a> Plan<'a> {
             },
         )?;
         let o = order::compute(input);
+        validate_cue_images(input, &o.id_of)?;
         let codes = name_codes(input, &o.aat);
         // One heap allocation, sized to an upper bound (shared strings counted
         // without dedupe): no doubling slack and no realloc copy at 1M tracks.
@@ -365,7 +488,13 @@ impl<'a> Plan<'a> {
         for (tid, (&i, &(tpl, _))) in o.aat.iter().zip(&codes).enumerate() {
             let t = &input.tracks[i as usize];
             if tpl == NameTemplate::Literal {
-                literals.push((tid as u32, heap.add(&t.file_name)?));
+                // The virtual tracks of an image share one heap string.
+                let name = if t.segment.is_some() {
+                    heap.add_shared(&t.file_name)?
+                } else {
+                    heap.add(&t.file_name)?
+                };
+                literals.push((tid as u32, name));
             }
             if rate_code(t.sample_rate) == RATE_EXOTIC {
                 rates.push((tid as u32, t.sample_rate));
@@ -452,6 +581,31 @@ impl<'a> Plan<'a> {
             album_side_len[a] += 1;
             side_names.push(heap.add_shared(&sf.name)?);
         }
+        let mut segments = Vec::new();
+        if input.tracks.iter().any(|t| t.segment.is_some()) {
+            let mut side_pos = vec![0u32; sides.len()];
+            for (pos, &k) in sides.iter().enumerate() {
+                side_pos[k] = pos as u32;
+            }
+            for (tid, &i) in o.aat.iter().enumerate() {
+                let t = &input.tracks[i as usize];
+                let Some(s) = t.segment else { continue };
+                // Album-relative: validated to be a side row of this album.
+                let cue = match s.cue_side {
+                    None => id_none(w),
+                    Some(k) => side_pos[k as usize] - album_side_first[t.album as usize],
+                };
+                if s.cue_side.is_some() && cue >= id_none(w) {
+                    return Err(BakeError::FieldOverflow {
+                        what: "segment.cue_side (album side file index)",
+                        index: i as usize,
+                        value: cue.into(),
+                    });
+                }
+                segments.push((tid as u32, (s, cue)));
+            }
+        }
+        sparse_sorted(&segments, "segment (unsorted)")?;
         let ghost_refs = input
             .ghosts
             .iter()
@@ -511,6 +665,7 @@ impl<'a> Plan<'a> {
             (tag::TRACK_MBIDS, track_mbids.len(), mbid_row(w)),
             (tag::ALBUM_MBIDS, album_mbids.len(), mbid_row(w)),
             (tag::LOUDNESS, loud.len(), loudness_row(w)),
+            (tag::SEGMENTS, segments.len(), segment_row(w)),
             (tag::SIDE_FILES, sides.len(), side_row(w)),
             (tag::GHOSTS, input.ghosts.len(), ghost_row(w)),
             (tag::JOURNAL, journal.len(), JOURNAL_ROW),
@@ -560,6 +715,7 @@ impl<'a> Plan<'a> {
             track_mbids,
             album_mbids,
             loud,
+            segments,
             sides,
             side_names,
             album_side_first,
@@ -681,6 +837,7 @@ impl<'a> Plan<'a> {
                         out.write_all(&r[..loudness_row(self.w)])?;
                     }
                 }
+                tag::SEGMENTS => self.segment_rows(out)?,
                 tag::SIDE_FILES => self.side_rows(out)?,
                 tag::GHOSTS => self.ghost_rows(out)?,
                 tag::JOURNAL => {
@@ -790,6 +947,22 @@ impl<'a> Plan<'a> {
             put_id(&mut r, self.w, id);
             r[self.w..self.w + 16].copy_from_slice(&m);
             out.write_all(&r[..mbid_row(self.w)])?;
+        }
+        Ok(())
+    }
+
+    fn segment_rows<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let (w, c) = (self.w, segment_cols(self.w));
+        let mut r = [0u8; MAX_ROW];
+        for &(tid, (s, cue)) in &self.segments {
+            let row = &mut r[..segment_row(w)];
+            put_id(row, w, tid);
+            put_u40(&mut row[c.start..], s.start_sample);
+            put_u40(&mut row[c.end..], s.end_sample);
+            put_id(&mut row[c.cue..], w, cue);
+            row[c.cue_track] = s.cue_track;
+            row[c.flags] = s.flags;
+            out.write_all(row)?;
         }
         Ok(())
     }

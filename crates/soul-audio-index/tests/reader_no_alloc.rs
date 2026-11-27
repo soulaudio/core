@@ -32,7 +32,8 @@ fn v9_reader_paths_do_not_allocate() {
     use soul_audio_core::SliceSource;
     use soul_audio_index::IndexReader;
     use soul_audio_index::build::{
-        AlbumMeta, CatalogInput, FolderInput, GhostInput, SideFileInput, TrackInput, write_index,
+        AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
+        write_index,
     };
 
     let input = CatalogInput {
@@ -54,6 +55,23 @@ fn v9_reader_paths_do_not_allocate() {
                 track_no: 1,
                 file_name: "odd name.flac".into(),
                 uid: 6,
+                ..Default::default()
+            },
+            // A virtual track (embedded cue sheet: no cue side file).
+            TrackInput {
+                title: "Part".into(),
+                folder: 1,
+                disc_no: 2,
+                track_no: 2,
+                file_name: "Image.flac".into(),
+                uid: 7,
+                segment: Some(SegmentInput {
+                    start_sample: 588,
+                    end_sample: 0,
+                    cue_track: 1,
+                    cue_side: None,
+                    flags: 0,
+                }),
                 ..Default::default()
             },
         ],
@@ -106,6 +124,8 @@ fn v9_reader_paths_do_not_allocate() {
     let u = rdr.id_for_uid(6);
     let sf = rdr.side_file(0, 0).unwrap();
     let g = rdr.ghost(0).unwrap();
+    let seg = rdr.segment(2).map(|s| s.start_sample);
+    let virt = rdr.resolve_locator_at("suite/image.flac", Some(1));
     let after = ALLOCS.with(Cell::get);
 
     assert_eq!(before, after, "the v9 reader path allocated");
@@ -114,4 +134,5 @@ fn v9_reader_paths_do_not_allocate() {
         (16, 13, 5, 9, Some(1), 1)
     );
     assert_eq!((u, sf.album, g.uid), (Some(0), 0, 9));
+    assert_eq!((seg, virt), (Some(588), Some(2)));
 }

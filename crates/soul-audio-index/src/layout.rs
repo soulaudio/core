@@ -83,8 +83,8 @@ pub const fn mbid_row(w: usize) -> usize {
 pub const fn loudness_row(w: usize) -> usize {
     w + 10
 }
-/// `SEGMENTS` row (`2w + 12`, per the format constraints); its fields are
-/// defined by the task that writes the section.
+/// track id w · start u40 · end u40 (0 = end of file) · cue w (index into
+/// the album's side files, all-ones = none) · cue TRACK u8 · flags u8
 pub const fn segment_row(w: usize) -> usize {
     2 * w + 12
 }
@@ -431,7 +431,9 @@ pub const fn folder_cols(w: usize) -> FolderCols {
 /// Side row: album at 0, then these. `role` = `SideRole` (Image/Pdf),
 /// `InfoKind` (Info), lyrics flag bits (Lyrics), else 0; `ext` u32 =
 /// `width | height << 16` (Image), page count (Pdf), paired TrackId or
-/// [`NO_TRACK`] (Lyrics), else 0; `fmt` = `ImageFormat` code, 0 = unknown.
+/// [`NO_TRACK`] (Lyrics), the first virtual TrackId (Info with
+/// `InfoKind::CueImage`), else 0; `fmt` = `ImageFormat` code, 0 = unknown
+/// (Image), the virtual track count (cue-image).
 #[derive(Clone, Copy)]
 pub struct SideCols {
     pub name: usize,
@@ -481,6 +483,29 @@ pub const fn ghost_cols(w: usize) -> GhostCols {
     }
 }
 
+/// Segment row: track id at 0, then these.
+#[derive(Clone, Copy)]
+pub struct SegmentCols {
+    pub start: usize,
+    pub end: usize,
+    pub cue: usize,
+    pub cue_track: usize,
+    pub flags: usize,
+}
+
+pub const fn segment_cols(w: usize) -> SegmentCols {
+    SegmentCols {
+        start: w,
+        end: w + 5,
+        cue: w + 10,
+        cue_track: 2 * w + 10,
+        flags: 2 * w + 11,
+    }
+}
+
+/// Exclusive bound of a segment's sample positions (they are stored as u40).
+pub const SEGMENT_SAMPLE_LIMIT: u64 = 1 << 40;
+
 /// Lyrics side rows store "no paired track" as this `ext` value.
 pub const NO_TRACK: u32 = u32::MAX;
 
@@ -491,6 +516,9 @@ const _: () = assert!(side_cols(3).fmt + 1 == side_row(3));
 const _: () = assert!(side_cols(2).fmt + 1 == side_row(2));
 const _: () = assert!(ghost_cols(3).album + 5 == ghost_row(3));
 const _: () = assert!(ghost_cols(2).album + 5 == ghost_row(2));
+const _: () = assert!(segment_row(3) == 18);
+const _: () = assert!(segment_cols(3).flags + 1 == segment_row(3));
+const _: () = assert!(segment_cols(2).flags + 1 == segment_row(2));
 
 const _: () = assert!(track_cols(3).flags + 1 == track_row(3));
 const _: () = assert!(track_cols(2).flags + 1 == track_row(2));
