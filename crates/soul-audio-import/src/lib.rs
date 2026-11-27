@@ -1,11 +1,103 @@
-//! Desktop library importer (std).
+//! Desktop library importer (std): scan a music tree, reconcile identity, bake a
+//! `.soulidx` the DAP reads verbatim.
 //!
-//! Walks a music tree, reads tags with `soul-audio-tags`, interns names into a
+//! Walks a music tree, reads tags with [`soul_audio_tags`], interns names into a
 //! dense-id catalog with **folder-isolation** (album identity = album root
 //! folder + title + MusicBrainz release id; a `CD1`/`Disc 2` folder folds into
-//! its parent), and bakes a `.soulidx` the DAP reads verbatim. This is the "desktop bakes,
-//! device reads" split from the architecture spec — the heavy scan happens here,
-//! never on the DAP.
+//! its parent via [`soul_audio_tags::disc_folder`]), and bakes the index with
+//! [`soul_audio_index::build`]. This is the "desktop bakes, device reads" split
+//! from the architecture spec — the heavy scan happens here, never on the DAP.
+//! The normative on-disk byte layout lives in the [`soul_audio_index`] module
+//! doc; the design rationale is the v9 spec
+//! (`docs/superpowers/specs/2026-11-26-soulidx-v9-design.md`).
+//!
+//! # Scanning
+//! [`scan_incremental`] walks + `stat`s every folder on every scan (there is **no
+//! folder-mtime gating**: it was measured slower and served stale side-file
+//! facts), re-reads only files whose [`FileStamp`] changed, and returns a
+//! [`ScanOutcome`] (the [`CatalogInput`] to bake, the updated [`ScanCache`], and
+//! what moved / ghosted / relinked). A
+//! warm rescan with no changes opens no file. [`scan`]/[`bake`]/[`export`] are
+//! one-shot convenience wrappers over an ephemeral cache.
+//!
+//! # Identity (move-proof uids)
+//! Every track gets a `u32` **uid**, minted monotonically per library root and
+//! **never reused**; `(source_uid, uid)` is global. Reconciliation on each scan
+//! carries a uid across a rename / move / retag / re-encode by matching vanished
+//! paths to new ones in order — journal → audio key ±1 ms → MusicBrainz
+//! recording id ±1 ms → same-folder-same-stem format change — see [`MatchRule`]
+//! (its module documents the full tie-break ordering). A live path whose audio
+//! key changed falls back to its own prior identity when the duration is
+//! unchanged (the same-path fallback). The **audio key** is 8 bytes: the first 8
+//! bytes of a non-zero FLAC STREAMINFO MD5, else XXH3-64 of the retag-stable
+//! audio payload ([`soul_audio_tags::payload`], hashed with `twox-hash`) — see
+//! [`content_key`]. An **album uid** is minted per album identity and inherited
+//! by a moved/renamed album from the vanished album the **majority of its
+//! tracks** came from. Unmatched vanished tracks become **ghosts**
+//! ([`Ghost`]) — kept, excluded from every order/count, and **never
+//! auto-purged**; [`purge_ghosts`] forgets them explicitly and [`relink`]
+//! re-attaches one to a path by hand. A ghost whose key/MBID reappears is
+//! relinked automatically by the same matching.
+//!
+//! # Move journal
+//! Anyone who moves files (our organizer in 0b, or a third party) records
+//! `old → new` in `<root>/.soulidx/moves.journal` via [`journal::record`]; the
+//! next scan applies it first (exact, so it beats every heuristic) and returns a
+//! [`journal::Mark`] the head truncates afterward. A **read-only library is
+//! never written**: a missing journal reads as empty and scanning writes
+//! nothing under the root. See the [`journal`] module for the locking, crash-
+//! safety and truncation contract.
+//!
+//! # Side files & covers
+//! Non-audio files (scans, booklets, logs, cue sheets, lyrics) are attributed to
+//! their album root and classified by [`soul_audio_tags::side`] — the one rule
+//! shared with the organizer — with header-only dimensions/page counts from
+//! [`soul_audio_tags::media_info`]. Files under a folder common to several
+//! albums are attributed to none. Cover art is chosen from the same walk (no
+//! per-album rescan, no track open); [`ScanOutcome::covers`] yields ordered
+//! candidates whose bytes are read lazily by [`load_covers`].
+//!
+//! # Cue images (Phase 0c seam)
+//! A single-file album cut by a cue sheet is modelled as **virtual tracks** (a
+//! `segments` row giving each one's sample range). v9 carries the format and
+//! identity; the parser is Phase 0c. [`scan_incremental_with`] takes a
+//! [`Segmenter`] (`{ id, cut }`) that turns an image + cue into a segment table;
+//! [`Segmenter::NONE`] (used by [`scan_incremental`]) makes no file an image.
+//! Segment uids survive rescans, moves of image + cue, and cue edits (carried by
+//! start sample, then by cue TRACK).
+//!
+//! # Cache versioning
+//! A [`ScanCache`] splits into two separately persisted halves
+//! ([`ScanCache::into_parts`] / [`ScanCache::from_parts`]): the disposable
+//! [`Metadata`] (`path → stamp + RawTrack`, [`SCAN_CACHE_VERSION`]) and the
+//! never-disposable [`Identity`] (uids, ghosts, the move log,
+//! [`IDENTITY_VERSION`], persisted via the core-owned [`Identity::encode`] /
+//! [`Identity::decode`] codec). Each half carries its own version so bumping the
+//! metadata schema re-reads files but **keeps every uid**.
+//!
+//! # Head integration (Phase 0b)
+//! The ng/desktop head owns persistence and publishing. The contract that keeps
+//! uids sound:
+//! 1. **Persist [`Identity`] atomically *before* publishing a bake** or handing
+//!    its uids to anyone. A bake carries freshly minted uids; if it is published
+//!    and the identity write is then lost, the next scan starts from the older
+//!    counter and re-mints those uids for other tracks (**uid reuse**). Write
+//!    the two halves separately ([`ScanCache::into_parts`]), each checked against
+//!    its own version on load ([`SCAN_CACHE_VERSION`] and [`IDENTITY_VERSION`]):
+//!    a newer [`Identity`] is [`IdentityDecodeError::NewerVersion`], never a
+//!    silent discard.
+//! 2. **After the identity is safely on disk, call [`journal::truncate`]** with
+//!    the scan's [`journal::Mark`] (`ScanOutcome::journal_mark`), retrying on
+//!    failure. Truncating first would lose the moves if the identity write then
+//!    failed; a crash between the two re-reads the same lines harmlessly.
+//! 3. **Detect an identity reset** by a changed [`source_uid`](ScanCache::source_uid)
+//!    in the bake ([`soul_audio_catalog::Catalog::source_uid`]): a lost identity
+//!    mints a new `source_uid` and new uids from 1 — a new namespace, not a
+//!    renumbering. Re-attach user data by path / audio key / MBID or drop it;
+//!    never read the new uids as the old ones.
+//! 4. **TrackIds are unstable across bakes** (dense ArtistAlbumTrack positions).
+//!    Persist uids / [`soul_audio_catalog::TrackRef`] `(source_uid, uid)`, never
+//!    TrackIds.
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
 

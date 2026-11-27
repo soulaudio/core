@@ -9,6 +9,13 @@
 //! returns an owned collection, so it survives the DAP's no-alloc gate and maps
 //! onto paged SD reads. See the design spec:
 //! `docs/superpowers/specs/2026-11-08-shared-catalog-index-architecture.md`.
+//!
+//! **A [`TrackId`] (and every entity id) is a dense record position and is *not*
+//! stable across bakes** — the v9 track table is baked in ArtistAlbumTrack
+//! order, so inserting one track can renumber many. A persistent reference must
+//! use the importer-minted uid: [`Catalog::track_uid`] within a source, and
+//! [`TrackRef`] = `(Catalog::source_uid, uid)` across sources. The v9 on-disk
+//! byte layout is documented in the `soul-audio-index` module doc.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]

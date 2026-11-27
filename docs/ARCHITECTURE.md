@@ -66,9 +66,16 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
    identity is a **compound `(source, id)`** ref.
 6. **Desktop = multi-source aggregator** (`MultiCatalog`) over `{ local dirs… } ∪
    { remote servers… }`; **DAP = single SD source**. The DAP's simplicity is the
-   `N = 1` case, not a special path.
+   `N = 1` case, not a special path. The aggregate merges each browse axis by
+   **global entity rank** (every artist/album/folder/genre collated once over
+   the union, exactly the rank the baker would assign) and **passes a single
+   source through** unmerged (`k = 1`); the compound `(source, local)` ids it
+   hands out are **checked** (overflow errors, never silently masks), and a
+   persistent reference is `(source_uid, uid)` (`TrackRef`), not a packed id.
 7. **Local directories persist as local `.soulidx` caches** (dogfood the format,
-   avoid re-scanning big libraries; re-bake incrementally on change).
+   avoid re-scanning big libraries; re-bake on change — a warm rescan with no
+   changes opens no file; incremental index *segments* are a reserved seam, the
+   `DELTA` section tag).
 8. **Tauri is a desktop app, never a website. Local is in-process** (Tauri IPC →
    library → file; audio direct). **No local HTTP server** (Tauri + local-first
    both call it an anti-pattern: latency, an open port, attack surface).
@@ -157,9 +164,14 @@ gate. Adding a crate or a dep that violates these fails CI.
 | Every crate is classified; deps flow one way; no_std tiers carry no std dep; firmware excludes std adapters | `tiers.rs` (manifest-driven, `cargo_metadata`) |
 | Core/catalog/index stay lean (exact allowlists) | `layering.rs` |
 | `.soulidx` round-trips (bake → read) | `soul-audio-index/tests/roundtrip.rs` |
+| `.soulidx` v9 optional sections, segments and limits round-trip | `soul-audio-index/tests/{roundtrip,v9_sections,segments,bake_stream}.rs` |
 | Desktop pipeline (scan → bake → read) | `soul-audio-import/tests/` |
+| Identity survives rename / move / retag / re-encode; ghosts relink | `soul-audio-import/tests/identity.rs`, `tests/segments.rs` |
+| Side files attributed and classified by the shared rule | `soul-audio-import/tests/side_files.rs`, `soul-audio-tags` `side` unit tests |
 | Organize and import agree on album identity (organize ∘ import round-trip) | `soul-audio-organize/tests/multi_disc_e2e.rs` |
-| *(planned)* on-disk export round-trip over a `File` SeekSource | `soul-audio-import` export test |
+| On-disk export round-trip over a `File` SeekSource | `soul-audio-import/tests/export_roundtrip.rs` |
+| Bake / merge / DAP-read budgets (spec §5) | `cargo xtask bench-check` (separate CI job) |
+| Real library stays lean and untouched | `cargo xtask real-lib-check` (manual, read-only) |
 
 **Reserved rules:** `tiers.rs` lists the planned std-adapter crates
 (`artbake`/`remote`/`server`/`multicatalog`/`mutable`) with their tier; the test
@@ -177,7 +189,8 @@ new crate can only land in its documented tier.
 
 Multi-user auth + permissions; content upload/ingest; server DB authority +
 snapshot baker; OpenSubsonic facade; managed-library (sync-to-device, file
-organization); cross-source dedup; incremental re-bake; enrichment backend. Each
+organization); cross-source dedup; incremental index segments (the `DELTA`
+section tag is reserved in v9, with no reader/writer); enrichment backend. Each
 is a new adapter or field behind an existing port — none changes the core, the
 format, or the DAP.
 

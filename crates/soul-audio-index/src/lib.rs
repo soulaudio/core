@@ -23,7 +23,9 @@
 //! id: w bytes LE; all-ones = none (NO_FOLDER)
 //! TRACKS     (row = TrackId, ArtistAlbumTrack order; 19+3w B): title StrRef · name template u8 ·
 //!            album w · artist w · folder w · genre u16 · disc u8 · track_no u16 · duration_ms u32 ·
-//!            rate code u8 (255 → RATES) · depth code<<4 | channels u8 · extension code u8 · flags u8
+//!            rate code u8 (255 → RATES) · depth code<<4 | channels u8 · extension code u8 ·
+//!            flags u8 (soul_audio_catalog FLAG_*: 0x01 embedded art, 0x02 embedded lyrics,
+//!            0x04 lyrics synced, 0x08 loudness present, 0x10 SEGMENTED virtual track)
 //! ALBUMS     (34+3w B): title · album_artist w · original date u32 · release date u32 · root folder w ·
 //!            art_id u32 · first_track w · track_count u32 · disc_count u8 · first_disc u32 ·
 //!            first_side u32 · side_count u32
@@ -45,7 +47,9 @@
 //! UIDS       (opt) track_count × uid u32 (TrackId order); present iff any track has a uid (all
 //!            non-zero, unique)
 //! UID_INDEX  (opt, with UIDS) track_count × w TrackIds sorted by uid
-//! AUDIO_KEYS (opt) track_count × key u64 (0 = none); present iff any key ≠ 0
+//! AUDIO_KEYS (opt) track_count × key u64 (content identity; 0 = none): bit 63 = 1 → first 8 B of a
+//!            non-zero FLAC STREAMINFO MD5, bit 63 = 0 → XXH3-64 of the retag-stable audio payload;
+//!            present iff any key ≠ 0
 //! ALBUM_UIDS (opt) album_count × uid u32 (0 = none); present iff any ≠ 0
 //! TRACK_MBIDS (opt) {TrackId w, MBID 16 B} by TrackId — parseable recording ids only
 //! ALBUM_MBIDS (opt) {AlbumId w, MBID 16 B} by AlbumId — parseable release ids only

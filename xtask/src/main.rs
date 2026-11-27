@@ -132,9 +132,13 @@ fn verify() -> Result<(), String> {
         "-D",
         "warnings",
     ])?;
-    // Rustdoc of the std adapters whose docs link into `build`-gated and
-    // private items: a broken or private intra-doc link is an error. Scoped to
-    // these crates (cheap: no codegen) rather than the whole workspace.
+    // Rustdoc gate for every crate the v9 data layer touches: a broken or
+    // private intra-doc link (a renamed/removed item a doc still names, a public
+    // doc pointing at a private item) is an error. Scoped to these crates
+    // (cheap: no codegen) rather than the whole workspace. `soul-audio-index`
+    // under `build` covers both the no_std reader and the std baker; the
+    // `soul-audio-tags` kernel doc is checked under `std` so its `alloc`/`std`
+    // items resolve.
     for args in [
         &[
             "doc",
@@ -146,6 +150,16 @@ fn verify() -> Result<(), String> {
         ][..],
         &["doc", "--no-deps", "-p", "soul-audio-import"][..],
         &["doc", "--no-deps", "-p", "soul-audio-organize"][..],
+        &["doc", "--no-deps", "-p", "soul-audio-catalog"][..],
+        &["doc", "--no-deps", "-p", "soul-audio-multicatalog"][..],
+        &[
+            "doc",
+            "--no-deps",
+            "-p",
+            "soul-audio-tags",
+            "--features",
+            "std",
+        ][..],
     ] {
         run_env(&[("RUSTDOCFLAGS", "-D warnings")], args)?;
     }
