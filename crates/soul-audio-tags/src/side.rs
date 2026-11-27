@@ -271,25 +271,72 @@ pub fn role_of(rel: &str) -> SideRole {
     SideRole::Other
 }
 
+/// A disc number narrowed to the on-disk `u8` disc field. A value that
+/// overflows it (`> 255`, reachable only from a 3-digit `\d{1,3}` run) is **not**
+/// a real disc, so it collapses to `0` (whole album) — never a truncated 255.
 fn clamp_disc(n: u16) -> u8 {
-    u8::try_from(n).unwrap_or(u8::MAX)
+    u8::try_from(n).unwrap_or(0)
+}
+
+/// The disc a disc-folder-shaped name resolves to: a name that spans a
+/// range/set of discs (its subtitle is really a second disc number, see
+/// [`spans_more_than_one_disc`]) covers the whole album → `0`, not disc 1.
+fn disc_from_folder(number: u16, subtitle: Option<&str>) -> u8 {
+    if subtitle.is_some_and(spans_more_than_one_disc) {
+        0
+    } else {
+        clamp_disc(number)
+    }
+}
+
+/// The text after a disc number names a **second** disc, so the name spans a
+/// range or set of discs (`Disc 1 & 2`, `Disc 1-2`, `Disc 1 to 2`, `Disc 1,2`,
+/// `Disc 1+2`) and belongs to the whole album (disc 0), not disc 1. True iff —
+/// after an optional connector (`&`/`,`/`+`/the word `to`; a `-`/`.`/`_`/space
+/// is already consumed as a separator) — a bare number follows on a word
+/// boundary, so `Disc 1 - Mondstadt`, `Disc 1 (Bonus)` and `Disc 1 2nd press`
+/// are NOT spans.
+fn spans_more_than_one_disc(after: &str) -> bool {
+    let sep = |c: char| c.is_whitespace() || matches!(c, '-' | '.' | '_');
+    let s = after.trim_start_matches(sep);
+    let b = s.as_bytes();
+    let after_conn = if matches!(b.first(), Some(b'&' | b',' | b'+')) {
+        &s[1..]
+    } else if b.len() >= 2
+        && b[0].eq_ignore_ascii_case(&b't')
+        && b[1].eq_ignore_ascii_case(&b'o')
+        && s[2..].starts_with(|c: char| sep(c) || c.is_ascii_digit())
+    {
+        &s[2..]
+    } else {
+        s
+    };
+    let tail = after_conn.trim_start_matches(sep);
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && !tail
+            .as_bytes()
+            .get(digits)
+            .is_some_and(u8::is_ascii_alphanumeric)
 }
 
 /// Disc a side file belongs to: the innermost disc folder on its path, else a
 /// disc-folder-shaped stem (`CD3.jpg`), else a disc word anywhere in the stem
-/// (`Album - Disc 2.log`, `11 Disc 1.jpg`), else `0` (whole album).
+/// (`Album - Disc 2.log`, `11 Disc 1.jpg`), else `0` (whole album). A name that
+/// spans more than one disc, or a number that overflows the `u8` disc field, is
+/// `0` (whole album).
 pub fn disc_of(rel: &str) -> u8 {
     let (dirs, file) = split_rel(rel);
     for comp in dirs.rsplit('/') {
         if let Some(d) = disc_folder::parse(comp) {
-            return clamp_disc(d.number);
+            return disc_from_folder(d.number, d.subtitle);
         }
     }
     let stem = stem_of(file);
-    disc_folder::parse(stem)
-        .map(|d| d.number)
-        .or_else(|| disc_word(stem))
-        .map_or(0, clamp_disc)
+    if let Some(d) = disc_folder::parse(stem) {
+        return disc_from_folder(d.number, d.subtitle);
+    }
+    disc_word(stem).map_or(0, clamp_disc)
 }
 
 /// A `disc|disk|cd|dvd` word followed by a 1-3 digit number (`[\s._-]*`
@@ -313,6 +360,11 @@ fn disc_word(stem: &str) -> Option<u16> {
         }
         let n = b[j..].iter().take_while(|c| c.is_ascii_digit()).count();
         if (1..=3).contains(&n) && !b.get(j + n).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            // `Album - Disc 1-2`: a second disc number follows → the name spans
+            // a range of discs, so it names no single disc (whole album).
+            if spans_more_than_one_disc(&stem[j + n..]) {
+                return None;
+            }
             return b[j..j + n]
                 .iter()
                 .try_fold(0u16, |v, &d| Some(v * 10 + u16::from(d - b'0')));
@@ -547,6 +599,23 @@ mod tests {
         assert_eq!(disc_of("abcd 1.jpg"), 0);
         assert_eq!(disc_of("Disc.jpg"), 0);
         assert_eq!(disc_of("CD 2024 remaster.jpg"), 0);
+        // M1 — a name that spans a RANGE/SET of discs covers the whole album,
+        // so it is disc 0, not disc 1 (the first number).
+        assert_eq!(disc_of("Disc 1 & 2.jpg"), 0);
+        assert_eq!(disc_of("Disc 1-2.jpg"), 0);
+        assert_eq!(disc_of("Disc 1 to 2.jpg"), 0);
+        assert_eq!(disc_of("Disc 1,2.jpg"), 0);
+        assert_eq!(disc_of("Disc 1+2.jpg"), 0);
+        // …also when the disc word is not at the start (the `disc_word` path).
+        assert_eq!(disc_of("Album - Disc 1-2.cue"), 0);
+        // A name-only subtitle (even one containing a later number) stays disc 1.
+        assert_eq!(disc_of("Disc 1 - Mondstadt.jpg"), 1);
+        assert_eq!(disc_of("Disc 1 (Bonus).jpg"), 1);
+        assert_eq!(disc_of("Disc 1 - booklet (10).jxl"), 1);
+        // M2 — a disc number over 255 overflows the u8 disc field → disc 0
+        // (whole album), never a truncated/clamped 255.
+        assert_eq!(disc_of("CD500.jpg"), 0);
+        assert_eq!(disc_of("Disc 300 - Bonus.jpg"), 0);
     }
 
     #[test]
