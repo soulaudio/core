@@ -33,17 +33,28 @@ pub struct PlaylistEntry {
     pub mbid: Option<String>,
     /// The track's stable `(source_uid, uid)` (.soulidx v9): resolved first,
     /// without streaming the catalog. Absent on entries written before v9
-    /// (and then filled in by a head healing the entry).
+    /// (and then filled in by a head healing the entry). Read leniently: a
+    /// malformed or wrong-typed value loads as `None` (the entry then
+    /// resolves by its fallbacks and heals) instead of failing the playlist.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            deserialize_with = "crate::track_ref::lenient",
+            skip_serializing_if = "Option::is_none"
+        )
     )]
     pub track_ref: Option<TrackRef>,
     /// The track's audio key (.soulidx v9; `0`/absent = none): the fallback
     /// after the locator, matching a moved or re-rooted file by content.
+    /// Read leniently, like `track_ref`.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            deserialize_with = "crate::track_ref::lenient",
+            skip_serializing_if = "Option::is_none"
+        )
     )]
     pub audio_key: Option<HexU64>,
 }

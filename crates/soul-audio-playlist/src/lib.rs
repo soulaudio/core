@@ -34,5 +34,5 @@ pub use cover::{
 };
 pub use locator::{TrackLocator, TrackSnapshot};
 pub use model::{Playlist, PlaylistEntry, PlaylistId, slugify};
-pub use resolve::{CatalogTrack, ResolvedBy, ResolvedPlaylist, resolve_locator_ids};
+pub use resolve::{CatalogTrack, RefHit, ResolvedBy, ResolvedPlaylist, resolve_locator_ids};
 pub use track_ref::{HexU64, ParseRefError, TrackRef};

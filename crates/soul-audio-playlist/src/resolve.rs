@@ -71,10 +71,30 @@ pub enum ResolvedBy {
     Locator,
     /// The audio key, with the live duration within 1 s of the snapshot's.
     AudioKey,
-    /// The MusicBrainz recording id (case-insensitive).
+    /// The MusicBrainz recording id (case-insensitive), with the live
+    /// duration within 1 s of the snapshot's.
     Mbid,
+    /// The entry's [`TrackRef`] names a uid that its (loaded) source knows
+    /// as a ghost: the file is missing. No fallback is tried (a copy with the
+    /// same audio is a different track), and the entry renders as missing
+    /// (distinct from an offline source) from its snapshot.
+    Missing,
     /// Nothing matched: the entry is unavailable and renders from its snapshot.
     Snapshot,
+}
+
+/// What a head's catalog says about an entry's [`TrackRef`]
+/// ([`ResolvedPlaylist::resolve_with`]'s `by_ref`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefHit {
+    /// A live track: its current `(id, duration_secs)`.
+    Live(u32, Option<f64>),
+    /// The source is loaded and the uid is one of its ghosts: missing
+    /// ([`ResolvedBy::Missing`], no fallback).
+    Missing,
+    /// The source is not loaded, or its `source_uid` changed (identity
+    /// reset), or the uid is unknown to it: try the fallbacks.
+    Unknown,
 }
 
 /// One catalog track as streamed to [`ResolvedPlaylist::resolve_with`]: what
@@ -119,6 +139,24 @@ fn duration_agrees(live: Option<f64>, snapshot_secs: u32) -> bool {
         Some(d) if snapshot_secs > 0 => (d - f64::from(snapshot_secs)).abs() <= 1.0,
         _ => true,
     }
+}
+
+/// The text length of a MusicBrainz id (a hyphenated UUID).
+const MBID_LEN: usize = 36;
+
+/// `m` lower-cased into `buf` (no allocation per streamed track); `None` for
+/// an empty id or one longer than an MBID (the wanted ids are MBIDs, so it
+/// could not match one).
+fn mbid_key<'b>(m: &str, buf: &'b mut [u8; MBID_LEN]) -> Option<&'b str> {
+    let n = m.len();
+    if n == 0 || n > MBID_LEN {
+        return None;
+    }
+    let out = &mut buf[..n];
+    out.copy_from_slice(m.as_bytes());
+    out.make_ascii_lowercase();
+    // ASCII lower-casing keeps valid UTF-8 valid.
+    core::str::from_utf8(out).ok()
 }
 
 /// An entry's current `(id, live duration)`, `None` = unresolved.
@@ -170,14 +208,15 @@ impl ResolvedPlaylist {
     /// this order (the first rule that matches wins and is reported in
     /// [`matched_by`](Self::matched_by)):
     ///
-    /// 1. **ref**: `by_ref(track_ref)` for every entry with a [`TrackRef`],
-    ///    returning the current `(id, duration_secs)` or `None`. A head
-    ///    answers it from the catalog of that `source_uid` (its
-    ///    `Catalog::id_for_uid`, or `MultiCatalog::resolve_persistent`); a
-    ///    source it does not have, or a uid that is gone (a ghost), is `None`
-    ///    and falls through.
-    /// 2. **locator** key, 3. **audio key** (live duration within 1 s of the
-    ///    snapshot's), 4. **MBID** (case-insensitive): matched against
+    /// 1. **ref**: `by_ref(track_ref)` for every entry with a [`TrackRef`]. A
+    ///    head answers it from the catalog of that `source_uid` (its
+    ///    `Catalog::id_for_uid`, or `MultiCatalog::resolve_persistent`):
+    ///    [`RefHit::Live`] resolves; [`RefHit::Missing`] (a ghost of a loaded
+    ///    source) ends there as [`ResolvedBy::Missing`]; [`RefHit::Unknown`]
+    ///    (source not loaded, stale `source_uid`) falls through.
+    /// 2. **locator** key, 3. **audio key**, 4. **MBID** (case-insensitive,
+    ///    at most 36 bytes); 3 and 4 only with the live duration within 1 s
+    ///    of the snapshot's (unknown on either side does not block): matched against
     ///    `tracks`, which is streamed **once, and only if** some entry is left
     ///    after step 1 (a fully healed playlist never touches the catalog),
     ///    holding only those entries' keys (O(playlist) memory, as
@@ -193,7 +232,7 @@ impl ResolvedPlaylist {
     where
         S: AsRef<str>,
         I: IntoIterator<Item = CatalogTrack<S>>,
-        F: FnMut(TrackRef) -> Option<(u32, Option<f64>)>,
+        F: FnMut(TrackRef) -> RefHit,
     {
         let n = entries.len();
         let mut matched: Vec<Hit> = vec![(None, None); n];
@@ -206,10 +245,17 @@ impl ResolvedPlaylist {
         let mut by_mbid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut leftovers = 0usize;
         for (i, e) in entries.iter().enumerate() {
-            if let Some((id, dur)) = e.track_ref.and_then(&mut by_ref) {
-                matched[i] = (Some(id), dur);
-                matched_by[i] = ResolvedBy::Ref;
-                continue;
+            match e.track_ref.map(&mut by_ref) {
+                Some(RefHit::Live(id, dur)) => {
+                    matched[i] = (Some(id), dur);
+                    matched_by[i] = ResolvedBy::Ref;
+                    continue;
+                }
+                Some(RefHit::Missing) => {
+                    matched_by[i] = ResolvedBy::Missing;
+                    continue;
+                }
+                Some(RefHit::Unknown) | None => {}
             }
             leftovers += 1;
             by_key.entry(e.locator.key()).or_default().push(i);
@@ -233,6 +279,7 @@ impl ResolvedPlaylist {
         let mut audio = vec![Candidate::default(); n];
         let mut mbid = vec![Candidate::default(); n];
         let mut loc_missing = leftovers;
+        let mut mbid_buf = [0u8; MBID_LEN];
         for t in tracks {
             if let Some(idxs) = by_key.get(t.locator_key.as_ref()) {
                 for &i in idxs {
@@ -252,12 +299,15 @@ impl ResolvedPlaylist {
                     }
                 }
             }
-            if let Some(m) = t.mbid.as_ref().map(AsRef::as_ref)
-                && !m.is_empty()
-                && let Some(idxs) = by_mbid.get(m.to_ascii_lowercase().as_str())
+            if !by_mbid.is_empty()
+                && let Some(m) = t.mbid.as_ref()
+                && let Some(lower) = mbid_key(m.as_ref(), &mut mbid_buf)
+                && let Some(idxs) = by_mbid.get(lower)
             {
                 for &i in idxs {
-                    mbid[i].offer(t.id, t.duration_secs);
+                    if duration_agrees(t.duration_secs, entries[i].snapshot.duration_secs) {
+                        mbid[i].offer(t.id, t.duration_secs);
+                    }
                 }
             }
             if loc_missing == 0 {
@@ -265,7 +315,7 @@ impl ResolvedPlaylist {
             }
         }
         for i in 0..n {
-            if matched_by[i] == ResolvedBy::Ref {
+            if matches!(matched_by[i], ResolvedBy::Ref | ResolvedBy::Missing) {
                 continue;
             }
             let (hit, rule, amb) = if let Some(hit) = loc[i] {
@@ -552,9 +602,19 @@ mod tests {
     }
 
     /// A catalog by uid of `SRC`: uid `u` is track id `u + 100`, 60 s long.
-    fn by_ref_src(known: &[u32]) -> impl FnMut(TrackRef) -> Option<(u32, Option<f64>)> + '_ {
+    /// `ghosts` are uids of `SRC` that are ghosts (file missing); any other
+    /// uid or source is unknown.
+    fn by_ref_src<'a>(known: &'a [u32], ghosts: &'a [u32]) -> impl FnMut(TrackRef) -> RefHit + 'a {
         move |t: TrackRef| {
-            (t.source_uid == SRC && known.contains(&t.uid)).then_some((t.uid + 100, Some(60.0)))
+            if t.source_uid != SRC {
+                RefHit::Unknown
+            } else if known.contains(&t.uid) {
+                RefHit::Live(t.uid + 100, Some(60.0))
+            } else if ghosts.contains(&t.uid) {
+                RefHit::Missing
+            } else {
+                RefHit::Unknown
+            }
         }
     }
 
@@ -581,7 +641,7 @@ mod tests {
             track("d-mb", 41, Some(301.0), None, Some(MB)),
             track("b", 20, Some(2.0), Some(0xaa), None),
         ];
-        let res = ResolvedPlaylist::resolve_with(&entries, by_ref_src(&[1]), catalog);
+        let res = ResolvedPlaylist::resolve_with(&entries, by_ref_src(&[1], &[]), catalog);
         assert_eq!(
             res.matched_by,
             vec![
@@ -616,7 +676,7 @@ mod tests {
             track("copy-of-a", 1, Some(10.0), Some(0x1), Some(MB)),
             track("a", 2, Some(10.0), Some(0x1), Some(MB)),
         ];
-        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| RefHit::Unknown, catalog);
         assert_eq!(res.resolved, vec![Some(2)]);
         assert_eq!(res.matched_by, vec![ResolvedBy::Locator]);
     }
@@ -631,7 +691,7 @@ mod tests {
             track("k1", 1, Some(10.0), Some(0x5), Some(MB)),
             track("k2", 2, Some(10.0), Some(0x5), Some(MB)),
         ];
-        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| RefHit::Unknown, catalog);
         assert_eq!(res.resolved, vec![Some(1), Some(1)]);
         assert_eq!(res.matched_by, vec![ResolvedBy::AudioKey, ResolvedBy::Mbid]);
         assert_eq!(res.ambiguous, vec![true, true]);
@@ -642,7 +702,7 @@ mod tests {
     fn a_zero_audio_key_or_empty_mbid_never_matches() {
         let entries = vec![v9_entry("gone", 10, None, Some(0), Some(""))];
         let catalog = vec![track("t", 1, Some(10.0), Some(0), Some(""))];
-        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| RefHit::Unknown, catalog);
         assert_eq!(res.resolved, vec![None]);
         assert_eq!(res.matched_by, vec![ResolvedBy::Snapshot]);
     }
@@ -658,7 +718,7 @@ mod tests {
             track("p2", 1, None, Some(0x7), None),
             track("q2", 2, Some(99.0), Some(0x8), None),
         ];
-        let res = ResolvedPlaylist::resolve_with(&entries, |_| None, catalog);
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| RefHit::Unknown, catalog);
         assert_eq!(res.resolved, vec![Some(1), Some(2)]);
         assert_eq!(
             res.matched_by,
@@ -677,7 +737,7 @@ mod tests {
             &entries,
             |t| {
                 asked.push(t);
-                Some((t.uid, None))
+                RefHit::Live(t.uid, None)
             },
             core::iter::from_fn(|| -> Option<CatalogTrack<String>> {
                 panic!("the catalog must not be streamed")
@@ -697,5 +757,77 @@ mod tests {
             vec![ResolvedBy::Locator, ResolvedBy::Snapshot]
         );
         assert_eq!(res.ambiguous, vec![false, false]);
+    }
+
+    #[test]
+    fn a_ref_to_a_ghost_of_a_live_source_is_missing_without_fallback() {
+        // uid 5 is a ghost of the loaded source: the file is missing. Even
+        // though another track (another uid) has the same audio key, the
+        // entry must show as missing, not silently re-point and heal.
+        let entries = vec![
+            v9_entry("gone", 10, Some(r(5)), Some(0x99), Some(MB)),
+            // A ref of a source that is not loaded: falls back as before.
+            v9_entry(
+                "here",
+                10,
+                Some(TrackRef {
+                    source_uid: 1,
+                    uid: 5,
+                }),
+                None,
+                None,
+            ),
+        ];
+        let catalog = vec![
+            track("copy", 7, Some(10.0), Some(0x99), Some(MB)),
+            track("here", 8, Some(10.0), None, None),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, by_ref_src(&[], &[5]), catalog);
+        assert_eq!(
+            res.matched_by,
+            vec![ResolvedBy::Missing, ResolvedBy::Locator]
+        );
+        assert_eq!(res.resolved, vec![None, Some(8)]);
+        assert_eq!(res.play_ids, vec![8]);
+        assert!(!res.healable(0));
+        assert!(res.healable(1));
+        assert_eq!(res.total_secs, 10.0 + 10.0);
+    }
+
+    #[test]
+    fn the_mbid_fallback_checks_the_duration_too() {
+        let entries = vec![v9_entry("x", 300, None, None, Some(MB))];
+        let catalog = vec![
+            track("long-edit", 1, Some(420.0), None, Some(MB)),
+            track("album", 2, Some(300.4), None, Some(&MB.to_uppercase())),
+        ];
+        let res = ResolvedPlaylist::resolve_with(&entries, |_| RefHit::Unknown, catalog);
+        assert_eq!(res.resolved, vec![Some(2)]);
+        assert_eq!(res.matched_by, vec![ResolvedBy::Mbid]);
+        assert!(res.healable(0), "the other recording is no candidate");
+    }
+
+    // A malformed or wrong-typed ref / key (hand edit, older bug) must not
+    // make the whole playlist unreadable: the field reads as absent and the
+    // entry resolves (and heals) through its locator.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_playlist_with_junk_refs_loads_and_resolves_by_locator() {
+        let json = r#"{"id":1,"name":"p","entries":[
+            {"locator":{"kind":"local","path":"a"},"snapshot":{"title":"A","artist":"","album":"","duration_secs":10},"track_ref":"junk","audio_key":5},
+            {"locator":{"kind":"local","path":"b"},"snapshot":{"title":"B","artist":"","album":"","duration_secs":10},"track_ref":{"x":[1,2]},"audio_key":"zz"},
+            {"locator":{"kind":"local","path":"c"},"snapshot":{"title":"C","artist":"","album":"","duration_secs":10},"track_ref":null,"audio_key":["0000000000000001"]},
+            {"locator":{"kind":"local","path":"d"},"snapshot":{"title":"D","artist":"","album":"","duration_secs":10},"track_ref":"feed000000000001:3","audio_key":"0000000000000009"}
+        ]}"#;
+        let p: crate::Playlist = serde_json::from_str(json).unwrap();
+        for e in &p.entries[..3] {
+            assert_eq!((e.track_ref, e.audio_key), (None, None), "{e:?}");
+        }
+        assert_eq!(p.entries[3].track_ref, Some(r(3)));
+        assert_eq!(p.entries[3].audio_key, Some(HexU64(9)));
+        let catalog = vec![track("a", 1, Some(10.0), None, None)];
+        let res = ResolvedPlaylist::resolve_with(&p.entries[..1], |_| RefHit::Unknown, catalog);
+        assert_eq!(res.matched_by, vec![ResolvedBy::Locator]);
+        assert!(res.healable(0));
     }
 }
