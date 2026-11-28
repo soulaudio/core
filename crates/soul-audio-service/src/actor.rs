@@ -149,6 +149,14 @@ fn pump_thread<K, Mk, Ev>(
     };
 
     let mut volume: f32 = 1.0;
+    // Consecutive failed opens, reset by any success. Bounds the skip-on-failure
+    // walk below so a queue of entirely unplayable files terminates instead of
+    // cycling forever.
+    let mut failed_opens: usize = 0;
+    // Ids whose open failed this session: consulted when the engine wants to
+    // play one, so the queue steps over it instead of waiting for a decoder
+    // that will never arrive.
+    let mut failed_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut seed: u64 = SEED_STEP;
     let mut last_tick = Instant::now();
     let tick_every = Duration::from_millis(125); // ~8 Hz
@@ -160,6 +168,12 @@ fn pump_thread<K, Mk, Ev>(
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
+                    // A fresh context is a fresh chance: the user may have
+                    // replaced or repaired a file since it last failed.
+                    if matches!(cmd, Command::PlayContext { .. }) {
+                        failed_ids.clear();
+                        failed_opens = 0;
+                    }
                     if let Command::SetVolume(v) = cmd {
                         // Clamp at intake so projected `Tick.volume` matches what
                         // `Deck::set_volume` actually applies (0.0..=1.0).
@@ -183,16 +197,59 @@ fn pump_thread<K, Mk, Ev>(
         loop {
             match res_rx.try_recv() {
                 Ok((id, Ok(dec))) => {
+                    failed_opens = 0;
                     if let Ok(Provided::Loaded) = player.provide(id, dec) {
                         changed = true;
                     }
                 }
-                Ok((id, Err(e))) => eprintln!("player: open track {id} failed: {e:#}"),
+                Ok((id, Err(e))) => {
+                    // Remember it; do not act yet. The engine opens the *next*
+                    // track ahead of time for gapless playback, so this failure
+                    // may be a preload while a perfectly good track is playing
+                    // — advancing here would cut that track off mid-play. The
+                    // skip happens below, only once the unplayable id is the
+                    // track we are actually trying to play.
+                    eprintln!("player: open track {id} failed: {e:#}");
+                    failed_ids.insert(id);
+                    changed = true;
+                }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
         while let Some(id) = player.poll_open() {
             let _ = req_tx.send(id);
+        }
+
+        // If the track we are trying to play is one we already failed to open,
+        // move on. Without this the player sat on it forever — `now_playing`
+        // pinned to the unplayable file, position frozen, the rest of the album
+        // never reached, and only a line on stderr to say why. One corrupt or
+        // unsupported file halted playback for good.
+        //
+        // The count is belt-and-braces. Today a cycle is already impossible —
+        // once the queue rests `player.current()` is `None` and this block stops
+        // firing — so the bound is defence against a future shape where a
+        // current track persists while every open fails, not something a test
+        // can currently show to be necessary. One pass over everything
+        // attemptable (the context plus anything queued up next); any successful
+        // open resets it.
+        if let Some(cur) = player.current()
+            && failed_ids.contains(&cur)
+        {
+            failed_opens += 1;
+            let attempts =
+                player.sequencer().source_len() + player.sequencer().upnext_iter().count() + 1;
+            seed = seed.wrapping_add(SEED_STEP);
+            let cmd = if failed_opens <= attempts {
+                Command::Next
+            } else {
+                eprintln!("player: {failed_opens} consecutive unplayable track(s); stopping");
+                Command::Stop
+            };
+            if let Err(e) = apply_command(&mut player, cmd, seed) {
+                eprintln!("player: skipping unplayable track {cur}: {e:?}");
+            }
+            changed = true;
         }
 
         // 3. Pump one block (paced by the real sink's backpressure; NullSink
@@ -365,6 +422,125 @@ mod tests {
             "drop(player) blocked: pump thread did not exit while repeat playback was active"
         );
         let _ = dropper.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One unplayable file in a queue must not halt playback.
+    ///
+    /// Before the skip, the player sat on it forever: `now_playing` pinned to
+    /// the bad id, position frozen, the rest of the album unreachable, and only
+    /// a line on stderr. Measured sequence was `[Some(0), Some(1)]` and then
+    /// nothing for as long as the test waited.
+    #[test]
+    fn an_unplayable_track_is_skipped_not_stalled_on() {
+        let dir = std::env::temp_dir().join(format!("sas_actor_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Scan order is sorted, so a/b/c are ids 0/1/2.
+        std::fs::write(dir.join("a.wav"), wav(48_000, 48_000)).unwrap(); // 1 s
+        std::fs::write(dir.join("b.wav"), b"NOT A WAV AT ALL").unwrap(); // unopenable
+        std::fs::write(dir.join("c.wav"), wav(48_000, 48_000)).unwrap();
+        let lib = Arc::new(Library::scan(&dir).unwrap());
+        assert_eq!(
+            lib.tracks.len(),
+            3,
+            "fixture library should hold three files"
+        );
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            || Ok(NullSink::new(48_000, 2)),
+            Arc::clone(&lib),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+        player.send(Command::PlayContext {
+            ids: vec![0, 1, 2],
+            start: 0,
+        });
+
+        let start = Instant::now();
+        let mut reached_track_2 = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            match ev_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Event::Tick(t)) => {
+                    if t.now_playing_id == Some(2) {
+                        reached_track_2 = true;
+                        break;
+                    }
+                }
+                Ok(Event::Queue(_)) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            reached_track_2,
+            "the queue never got past the unplayable track — it stalled"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queue of *entirely* unplayable files must come to rest, with
+    /// repeat-all on, and dropping the actor must still return promptly.
+    ///
+    /// Honest about what this does and does not prove: it passes with the skip's
+    /// bound deleted, because once the queue rests `player.current()` is `None`
+    /// and the skip simply stops firing — no cycle is reachable in this shape.
+    /// So it is a guard on the *user-visible* property (an unplayable album does
+    /// not leave the player churning or un-droppable), not a demonstration that
+    /// the bound is load-bearing. Tried and rejected: asserting `Stopped`
+    /// instead of "no track" (a stalled player reports `Stopped` too), and
+    /// running without repeat (a `Next` past the end stops by itself).
+    #[test]
+    fn a_wholly_unplayable_queue_stops_instead_of_cycling() {
+        let dir = std::env::temp_dir().join(format!("sas_actor_allbad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.wav", "b.wav", "c.wav"] {
+            std::fs::write(dir.join(n), b"NOT AUDIO").unwrap();
+        }
+        let lib = Arc::new(Library::scan(&dir).unwrap());
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            || Ok(NullSink::new(48_000, 2)),
+            Arc::clone(&lib),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        );
+        player.send(Command::SetRepeat(crate::types::RepeatMode::All));
+        player.send(Command::PlayContext {
+            ids: vec![0, 1, 2],
+            start: 0,
+        });
+
+        // Settle, then assert it has come to rest rather than churning.
+        let start = Instant::now();
+        let mut last_stopped = false;
+        while start.elapsed() < Duration::from_secs(10) {
+            match ev_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Event::Tick(t)) => {
+                    last_stopped =
+                        t.now_playing_id.is_none() || t.state == crate::types::PlayState::Stopped;
+                    if last_stopped {
+                        break;
+                    }
+                }
+                Ok(Event::Queue(_)) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            last_stopped,
+            "an all-unplayable queue with repeat-all never came to rest — the \
+             skip is cycling instead of being bounded"
+        );
+
+        drop(player); // must also not hang
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
