@@ -96,6 +96,14 @@ where
         self.engine.set_volume(volume);
     }
 
+    /// The volume being applied — what a UI should display. Not necessarily the
+    /// last value passed to [`set_volume`](Self::set_volume): out-of-range
+    /// values are clamped and NaN is refused.
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        self.engine.volume()
+    }
+
     /// Seek the current track to per-channel `frame`.
     ///
     /// # Errors

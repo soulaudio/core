@@ -101,12 +101,17 @@ fn frames_to_secs(frames: u64, rate: u32) -> f64 {
     }
 }
 
-/// Project the now-playing/transport snapshot. `volume` is tracked by the caller
-/// (the `Player` has no volume getter).
-pub fn project_tick<K: Sink, D: SeekableDecoder>(
-    player: &ServicePlayer<K, D>,
-    volume: f32,
-) -> Tick {
+/// Project the now-playing/transport snapshot.
+///
+/// `volume` comes from the player, which reports what the deck is **applying**.
+/// This used to be a parameter the caller tracked by clamping each `SetVolume`
+/// itself, which is right for every input but one: `f32::clamp` passes `NaN`
+/// through, while the deck refuses it and keeps the previous volume. So a stray
+/// NaN left the UI reading `volume: NaN` — serialized to the shell as `null`
+/// where its generated type says `number` — while the audio played on at the
+/// volume before it, with no later `SetVolume` needed to "fix" what was never
+/// broken. Asking cannot drift.
+pub fn project_tick<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) -> Tick {
     let rate = player.sample_rate();
     Tick {
         now_playing_id: player.current(),
@@ -115,7 +120,7 @@ pub fn project_tick<K: Sink, D: SeekableDecoder>(
         state: PlayState::from(player.state()),
         shuffle: player.is_shuffled(),
         repeat: player.repeat().into(),
-        volume,
+        volume: player.volume(),
     }
 }
 
@@ -181,8 +186,8 @@ mod tests {
         )
         .unwrap();
         drive(&mut p, 3);
-        assert_eq!(project_tick(&p, 1.0).now_playing_id, Some(0));
-        assert_eq!(project_tick(&p, 1.0).state, PlayState::Playing);
+        assert_eq!(project_tick(&p).now_playing_id, Some(0));
+        assert_eq!(project_tick(&p).state, PlayState::Playing);
     }
 
     #[test]
@@ -199,9 +204,9 @@ mod tests {
         .unwrap();
         drive(&mut p, 3);
         apply_command(&mut p, Command::Pause, 0).unwrap();
-        assert_eq!(project_tick(&p, 1.0).state, PlayState::Paused);
+        assert_eq!(project_tick(&p).state, PlayState::Paused);
         apply_command(&mut p, Command::TogglePlay, 0).unwrap();
-        assert_eq!(project_tick(&p, 1.0).state, PlayState::Playing);
+        assert_eq!(project_tick(&p).state, PlayState::Playing);
     }
 
     #[test]
@@ -239,11 +244,11 @@ mod tests {
         .unwrap();
         drive(&mut p, 3);
         apply_command(&mut p, Command::SetShuffle(true), 12345).unwrap();
-        assert!(project_tick(&p, 1.0).shuffle);
+        assert!(project_tick(&p).shuffle);
         apply_command(&mut p, Command::SetRepeat(RepeatMode::All), 0).unwrap();
-        assert_eq!(project_tick(&p, 1.0).repeat, RepeatMode::All);
+        assert_eq!(project_tick(&p).repeat, RepeatMode::All);
         apply_command(&mut p, Command::SetShuffle(false), 0).unwrap();
-        assert!(!project_tick(&p, 1.0).shuffle);
+        assert!(!project_tick(&p).shuffle);
     }
 
     #[test]
@@ -303,5 +308,196 @@ mod tests {
         apply_command(&mut p, Command::Goto(2), 0).unwrap();
         drive(&mut p, 3);
         assert_eq!(p.current(), Some(2));
+    }
+    /// A volume the deck **refuses** must not be the volume the UI shows.
+    ///
+    /// `Deck::set_volume` ignores NaN and keeps what it was applying, because a
+    /// NaN that reaches a smoothed sink poisons its gain state permanently. The
+    /// service used to mirror that rule by clamping at intake, and
+    /// `f32::clamp(NaN)` is NaN — so the deck held 0.5 while every subsequent
+    /// `Tick` reported NaN, which `serde_json` writes as `null` into a field the
+    /// shell's generated type declares as `number`. One stray value, and the
+    /// transport display is wrong until the next `SetVolume`.
+    #[test]
+    fn a_refused_volume_is_not_reported_to_the_ui() {
+        let mut p = player();
+        apply_command(&mut p, Command::SetVolume(0.5), 0).unwrap();
+        drive(&mut p, 1);
+        assert_eq!(project_tick(&p).volume, 0.5);
+
+        apply_command(&mut p, Command::SetVolume(f32::NAN), 0).unwrap();
+        drive(&mut p, 1);
+        let v = project_tick(&p).volume;
+        assert!(
+            v.is_finite(),
+            "a NaN volume reached the UI as {v} — the deck refused it, so the \
+             projection must report what the deck kept"
+        );
+        assert_eq!(v, 0.5, "the refused value must leave the volume alone");
+    }
+
+    /// Out-of-range volumes *are* applied, clamped — only NaN is refused — and
+    /// the projection must report the clamped figure rather than the request.
+    #[test]
+    fn an_out_of_range_volume_is_reported_clamped() {
+        let mut p = player();
+        for (req, want) in [(2.0f32, 1.0f32), (-1.0, 0.0), (f32::INFINITY, 1.0)] {
+            apply_command(&mut p, Command::SetVolume(req), 0).unwrap();
+            drive(&mut p, 1);
+            assert_eq!(
+                project_tick(&p).volume,
+                want,
+                "SetVolume({req}) should display as {want}"
+            );
+        }
+    }
+
+    /// xorshift64*, so the sweep below is deterministic across runs and
+    /// platforms without pulling in an RNG dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Randomized command sequences against the invariants the UI relies on.
+    ///
+    /// The individual tests above each pin one transition. This asks a different
+    /// question: after *any* reachable sequence of commands, is the state the
+    /// shell receives still coherent? Transport bugs live in the combinations —
+    /// shuffle during a queue drain, `Prev` across a context edge, a seek while
+    /// stopped — and enumerating those by hand is how the NaN volume survived.
+    /// This sweep is what found it.
+    ///
+    /// Command *errors* are allowed and not failures: seeking while stopped
+    /// returns `Decode(Unsupported)`, and the actor logs such errors and carries
+    /// on by design. What is not allowed is the projection going incoherent
+    /// afterwards, so the invariants are checked on every step either way.
+    #[test]
+    fn any_command_sequence_leaves_the_projection_coherent() {
+        let mut rng = Rng(0x5EED_1234_5678_9ABC);
+        let mut problems: Vec<String> = Vec::new();
+        let mut checks = 0usize;
+        let mut errors = 0usize;
+
+        for iter in 0..200u32 {
+            let mut p = player();
+            // Start from a context, so most of the sweep exercises a player
+            // that is actually playing something.
+            let n = 1 + rng.below(4) as u32;
+            let ids: Vec<u32> = (0..n).collect();
+            let start = rng.below(u64::from(n)) as u32;
+            let mut log = vec![format!("PlayContext {ids:?} @{start}")];
+            apply_command(
+                &mut p,
+                Command::PlayContext {
+                    ids: ids.clone(),
+                    start,
+                },
+                1,
+            )
+            .unwrap();
+
+            // The volume the deck should be applying, per its own rule: NaN is
+            // refused, everything else clamps. Mirrored here only to *check*
+            // the projection, never to produce it.
+            let mut volume = 1.0f32;
+
+            for step in 0..12u32 {
+                let seed = u64::from(iter) * 97 + u64::from(step);
+                let cmd = match rng.below(13) {
+                    0 => Command::TogglePlay,
+                    1 => Command::Play,
+                    2 => Command::Pause,
+                    3 => Command::Stop,
+                    4 => Command::Next,
+                    5 => Command::Prev,
+                    6 => Command::Seek {
+                        secs: [0.0, 0.01, 1e9, -5.0, f64::NAN, f64::INFINITY]
+                            [rng.below(6) as usize],
+                    },
+                    7 => {
+                        let v = [0.0f32, 0.5, 1.0, 2.0, -1.0, f32::NAN][rng.below(6) as usize];
+                        if !v.is_nan() {
+                            volume = v.clamp(0.0, 1.0);
+                        }
+                        Command::SetVolume(v)
+                    }
+                    8 => Command::PlayNext(rng.below(u64::from(n)) as u32),
+                    9 => Command::Enqueue(rng.below(u64::from(n)) as u32),
+                    10 => Command::ClearQueue,
+                    11 => Command::SetShuffle(rng.below(2) == 1),
+                    _ => Command::SetRepeat(
+                        [RepeatMode::Off, RepeatMode::All, RepeatMode::One][rng.below(3) as usize],
+                    ),
+                };
+                log.push(format!("{cmd:?}"));
+                if apply_command(&mut p, cmd, seed).is_err() {
+                    errors += 1;
+                }
+                drive(&mut p, 1 + rng.below(3) as usize);
+
+                let t = project_tick(&p);
+                let q = project_queue(&p);
+                let mut bad = |what: &str| {
+                    problems.push(format!(
+                        "{what}\n    tick={t:?}\n    queue={q:?}\n    after={log:?}"
+                    ));
+                };
+
+                if !t.position_secs.is_finite() || t.position_secs < 0.0 {
+                    bad("position_secs is not a finite, non-negative number");
+                }
+                if let Some(d) = t.duration_secs {
+                    if !d.is_finite() || d < 0.0 {
+                        bad("duration_secs is not a finite, non-negative number");
+                    } else if t.position_secs > d + 1e-6 {
+                        bad("position is past the end of the track");
+                    }
+                }
+                if !(0.0..=1.0).contains(&t.volume) {
+                    bad("volume is outside 0.0..=1.0 (or NaN)");
+                } else if (t.volume - volume).abs() > 1e-6 {
+                    bad("reported volume is not what the deck's own rule applies");
+                }
+                if q.context_pos > q.context_len {
+                    bad("context_pos is past the end of the context");
+                }
+                if t.now_playing_id.is_some_and(|cur| !ids.contains(&cur)) {
+                    bad("now_playing_id is not a track in the context");
+                }
+                checks += 1;
+            }
+        }
+
+        // Vacuity floor: a sweep that stopped exercising anything would
+        // otherwise pass silently.
+        assert_eq!(checks, 200 * 12, "the sweep did not run every step");
+        assert!(
+            errors > 0,
+            "no command errored across {checks} steps — the sweep is no longer \
+             reaching the error paths it claims to tolerate"
+        );
+        assert!(
+            problems.is_empty(),
+            "{} incoherent projection(s); first few:\n{}",
+            problems.len(),
+            problems
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 }

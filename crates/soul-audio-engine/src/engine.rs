@@ -242,6 +242,12 @@ impl<
         self.deck.set_volume(volume);
     }
 
+    /// The volume the deck is applying (post-clamp, post-NaN-refusal).
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        self.deck.volume()
+    }
+
     /// Seek the current track to per-channel `frame`.
     pub fn seek(&mut self, frame: u64) -> Result<u64, DeckError> {
         self.deck.seek(frame)
