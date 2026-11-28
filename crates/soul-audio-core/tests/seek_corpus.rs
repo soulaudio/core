@@ -28,11 +28,21 @@
 //! `#[ignore]`d because it needs a generated corpus (ffmpeg is not on CI). It
 //! looks in `testdata/seek-corpus-local/` by default, or `SEEK_CORPUS`.
 //!
-//! It earned its place immediately: the first run found that **WavPack above
-//! 96 kHz cannot be opened at all** — ffmpeg writes ~0.5 s blocks (96 000
-//! samples at 192 kHz) while the staging region is capped at 65 536, the same
-//! rate-scaled-block-versus-fixed-cap shape as the FLAC hi-res bug (#169).
-//! Tracked in #170; this sweep is what notices it.
+//! Current coverage: 45 files — 5 rates (8 kHz … 192 kHz) × 3 channel counts ×
+//! FLAC/WavPack/ALAC — giving **462 bit-exact seeks**, and 3 files declined at
+//! open. The declines are the WavPack block limit tracked in #170: a sub-block
+//! carrying `block_samples × channels > 65 536` is refused, which for
+//! ffmpeg-encoded files means stereo above 48 kHz and mono above 96 kHz. The
+//! sweep is what notices it, and now demonstrates the rule rather than citing
+//! it.
+//!
+//! It also found its own blind spot. The first version of the generator passed
+//! `-sample_fmt s16` to every encoder, but ffmpeg's wavpack and alac accept
+//! only *planar* formats — so the corpus held **mono-only** WavPack and ALAC,
+//! and the sweep's first "264 seeks bit-exact" covered stereo and 5.1 for FLAC
+//! alone while looking complete. Worth remembering when reading any sweep's
+//! headline number: check what the corpus actually contains (the generator now
+//! prints its coverage and every skip).
 
 use soul_audio_core::{Decoder, SliceSource, decoder_scratch_len, open_seekable};
 use std::path::{Path, PathBuf};
