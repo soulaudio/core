@@ -11,13 +11,25 @@
 //! Hybrid (lossy), float, DSD, and the `wvc`/`wvx` correction/extension streams
 //! are out of scope and decline as [`DecodeError::Unsupported`].
 //!
-//! **Block-size limit (hi-res).** A sub-block's samples are staged in the
-//! caller's buffer, bounded by [`MAX_BLOCK_PCM`] (65 536 i32 slots), so a file
-//! whose encoder chose `block_samples × sub-block channels` beyond that is
-//! declined at construction. ffmpeg writes roughly half a second per block —
-//! 44 100 at CD rate (fine) but 96 000 at 192 kHz — so **192 kHz WavPack does
-//! not open**. That is the same rate-scaled-block-versus-fixed-cap shape as the
-//! FLAC hi-res bug, and unlike FLAC it is not a one-line ceiling:
+//! **Block-size limit, and it depends on the encoder.** A sub-block's samples
+//! are staged in the caller's buffer, bounded by [`MAX_BLOCK_PCM`] (65 536 i32
+//! slots), so a file is declined at construction when
+//! `block_samples × sub-block channels > 65 536`. A sub-block carries at most
+//! two channels, which is why *multichannel* files are unaffected — a 5.1 frame
+//! is six channels' worth of ≤2-channel sub-blocks, each well inside the cap.
+//!
+//! What this excludes, measured:
+//!
+//! | encoder | blocks | result |
+//! |---|---|---|
+//! | reference `wavpack` CLI | ~0.25 s (11 025 at 44.1 kHz, 24 000 at 192 kHz) | **decodes at every rate**, incl. 192 kHz stereo |
+//! | ffmpeg / libavcodec | ~0.5 s (22 050 at 44.1 kHz, 48 000 at 96 kHz) | **stereo above 48 kHz and mono above 96 kHz are declined** |
+//!
+//! So this is an interop gap with one encoder's output rather than "hi-res is
+//! unsupported": files from WavPack's own tooling are fine, and
+//! ffmpeg-transcoded 88.2/96/176.4/192 kHz stereo is not. It is the same
+//! rate-scaled-block-versus-fixed-cap shape as the FLAC hi-res bug, and unlike
+//! FLAC it is not a one-line ceiling:
 //! `MAX_BLOCK_PCM` is a *layout* constant here (it is the staging/output split
 //! point), and raising it would multiply every caller's scratch requirement,
 //! including the DAP's. Planning the regions per stream — from the header's
