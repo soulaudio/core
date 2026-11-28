@@ -20,3 +20,6 @@
 # (tests/opus_conformance.rs's full_corpus skips when absent), never committed.
 # Fetch with testdata/fetch-opus-conformance.sh.
 /testdata/opus-conformance-local/
+# Generated seek-accuracy corpus (testdata/generate-seek-corpus.sh) — ffmpeg
+# output, reproducible on demand, never committed.
+/testdata/seek-corpus-local/

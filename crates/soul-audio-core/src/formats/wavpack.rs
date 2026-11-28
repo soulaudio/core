@@ -9,7 +9,22 @@
 //! including the odd-channel case where the final sub-block is mono).
 //!
 //! Hybrid (lossy), float, DSD, and the `wvc`/`wvx` correction/extension streams
-//! are out of scope and decline as [`DecodeError::Unsupported`]. Note the
+//! are out of scope and decline as [`DecodeError::Unsupported`].
+//!
+//! **Block-size limit (hi-res).** A sub-block's samples are staged in the
+//! caller's buffer, bounded by [`MAX_BLOCK_PCM`] (65 536 i32 slots), so a file
+//! whose encoder chose `block_samples × sub-block channels` beyond that is
+//! declined at construction. ffmpeg writes roughly half a second per block —
+//! 44 100 at CD rate (fine) but 96 000 at 192 kHz — so **192 kHz WavPack does
+//! not open**. That is the same rate-scaled-block-versus-fixed-cap shape as the
+//! FLAC hi-res bug, and unlike FLAC it is not a one-line ceiling:
+//! `MAX_BLOCK_PCM` is a *layout* constant here (it is the staging/output split
+//! point), and raising it would multiply every caller's scratch requirement,
+//! including the DAP's. Planning the regions per stream — from the header's
+//! declared `block_samples`, as `formats::flac` now does — is the fix; it needs
+//! a decision about the embedded budget, so it is tracked in #170 rather than
+//! rushed.
+//! `tests/seek_corpus.rs` reports such a file as `DECLINED`. Note the
 //! distinction: a single *block* carries at most 2 channels and
 //! [`WavpackDecoder::decode_block`] declines more, which is the format's own
 //! structure — it is not a limit on the file's channel count. (This paragraph
