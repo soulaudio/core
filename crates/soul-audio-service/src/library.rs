@@ -25,8 +25,21 @@ pub struct Library {
 }
 
 /// Extensions the decoders support (lower-cased comparison).
+///
+/// This **must** match `soul_audio_import`'s list: that crate decides what goes
+/// into a baked catalog, this one decides what the desktop player sees, and a
+/// file accepted by one and ignored by the other is invisible in exactly one
+/// place for no reason a user could guess. It had drifted to nine entries while
+/// the importer carried eighteen, so a WavPack, AIFF, CAF or Matroska library
+/// scanned to **nothing** here even though every one of those decodes (and the
+/// importer indexed them happily).
+///
+/// `architecture-tests/tests/extension_lists.rs` holds both lists to the
+/// committed fixtures: ship a fixture of a format we decode and both lists must
+/// accept its extension.
 const SUPPORTED: &[&str] = &[
-    "wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "dsf", "dff",
+    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aifc", "aif",
+    "dsf", "dff", "mka", "webm", "wv", "caf",
 ];
 
 /// Hard cap on folder nesting: a symlink cycle or pathological tree cannot

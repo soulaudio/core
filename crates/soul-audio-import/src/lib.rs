@@ -26,8 +26,12 @@ mod cover;
 /// Every entry here is also gated on its decoder actually being compiled in —
 /// see [`is_supported`], which is what `"aac"` depends on.
 const SUPPORTED: &[&str] = &[
-    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "dsf",
-    "dff", "mka", "webm", "wv", "caf",
+    // `aifc` is AIFF-C — the compressed-variant extension that carries `sowt`
+    // (little-endian), `fl32`/`fl64` and `ulaw`/`alaw`. The decoder has always
+    // handled it (there are five `.aifc` fixtures), but neither this list nor
+    // the service's named it, so those files were skipped by both scanners.
+    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aifc", "aif",
+    "dsf", "dff", "mka", "webm", "wv", "caf",
 ];
 /// Audio formats this library does not decode, but which a music collection
 /// plausibly contains. Listed so a scan can SAY it skipped them instead of
