@@ -275,25 +275,30 @@ fn a_false_stereo_block_is_bounded_by_what_it_writes_not_what_it_decodes() {
     }
 }
 
-/// **Known-failing, and committed as such:** a false-stereo stream decodes to
-/// the wrong samples — not shifted or off by one, wrong from sample 0.
+/// A false-stereo stream decodes **bit-exact** — the regression test for #183,
+/// where it decoded to the wrong samples from sample 0.
 ///
-/// Found while writing the bound test above, and *not* caused by it: the same
-/// values come out of `main`, at the encoder's default block size, byte for
-/// byte. Nothing in this workspace covered FALSE_STEREO before this file, which
-/// is how a whole decode path stayed wrong quietly. The reference encoder sets
-/// the flag whenever a stereo stream's channels are identical — mono material in
-/// a stereo container, which is ordinary — so this is silently wrong audio
-/// rather than an exotic case.
+/// The cause was not in the false-stereo handling at all. `ID_OPTIONAL` (0x20)
+/// is part of a metadata sub-block's *identity* — the reference switches on the
+/// full low six bits — and this parser masked it off before dispatching. So an
+/// optional sub-block aliased onto whichever mandatory id shared its low five
+/// bits: in this fixture an optional `0x25` was parsed as `ID_ENTROPY_VARS`,
+/// which overwrote the entropy medians *and* left the read position mid-payload,
+/// after which the real `ID_WV_BITSTREAM` header was read as a zero-length
+/// sub-block. The entropy decoder then returned 40 000 zeros and the
+/// decorrelation passes converged to a near-DC hum. Every sample was wrong
+/// because no sample was ever decoded.
 ///
-/// Weight/sample parsing already divides by channel count for a mono-decoded
-/// block, so the cause is further in (entropy state or the decorrelation pass
-/// itself) and it is a separate investigation from the block-size fix this file
-/// otherwise covers, so it is filed as **#183**. Left `#[ignore]`d rather than
-/// deleted: the fixture and its ffmpeg golden are the reproduction, and an
-/// ignored failing test is a better record than a comment.
+/// Worth noting what that implies: the failure was never specific to
+/// false-stereo. Any stream carrying an optional sub-block whose low five bits
+/// collide with a mandatory id decodes to garbage, and which files those are is
+/// an encoder-version detail. The flag just made it reproducible.
+///
+/// The assertions below are deliberately more than "equals the golden": they
+/// also pin that both channels are identical (the duplication) and that the
+/// signal is not silence, since an all-zero decode would otherwise match an
+/// all-zero golden and this test would have passed through the whole bug.
 #[test]
-#[ignore = "known defect #183: false-stereo blocks decode to wrong samples"]
 #[cfg(not(feature = "embedded-profile"))]
 fn a_false_stereo_block_decodes_bit_exact() {
     const FS_REF: &[u8] = include_bytes!("../testdata/tone-wv-false-stereo-bigblock.ref.pcm");
@@ -309,6 +314,13 @@ fn a_false_stereo_block_decodes_bit_exact() {
     assert!(
         ours.chunks_exact(2).all(|f| f[0] == f[1]),
         "FALSE_STEREO means the two channels are identical"
+    );
+    // The bug produced 40 000 zeros out of the entropy decoder. An all-zero
+    // decode must not be able to satisfy this test by matching an all-zero
+    // golden, so require real signal on both sides.
+    assert!(
+        ours.iter().any(|&v| v != 0) && golden.iter().any(|&v| v != 0),
+        "the fixture decoded to silence — it would match any golden"
     );
     if let Some(i) = ours.iter().zip(&golden).position(|(a, b)| a != b) {
         panic!(

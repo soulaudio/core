@@ -933,14 +933,22 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                 }
                 let odd = id & ID_ODD_SIZE != 0;
                 let optional = id & ID_OPTIONAL != 0;
-                id &= !(ID_ODD_SIZE | ID_OPTIONAL);
+                // Only ODD_SIZE is a size flag. ID_OPTIONAL is part of the
+                // sub-block's *identity* (the reference switches on the full
+                // low 6 bits), so stripping it aliases optional sub-blocks onto
+                // mandatory ones that happen to share the low five.
+                id &= !ID_ODD_SIZE;
                 let payload = byte_length; // bytes to read (padded below)
                 let pad = byte_length & 1;
+                // ODD_SIZE: the sub-block's length field counts 16-bit words, so
+                // an odd data length is stored word-aligned with one trailing
+                // pad byte. `data` is the meaningful prefix.
+                let data = payload - u64::from(odd);
 
                 match id {
                     ID_DECORR_TERMS => {
                         let mut t = [0u8; MAX_TERMS];
-                        let cnt = (payload as usize).min(MAX_TERMS);
+                        let cnt = (data as usize).min(MAX_TERMS);
                         read_exact(&mut self.src, &mut t[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         num_terms = cnt;
@@ -953,7 +961,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                     }
                     ID_DECORR_WEIGHTS => {
                         let mut raw = [0u8; MAX_TERMS * 2];
-                        let cnt = (payload as usize).min(raw.len());
+                        let cnt = (data as usize).min(raw.len());
                         read_exact(&mut self.src, &mut raw[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         let per = if decode_mono { 1 } else { 2 };
@@ -979,7 +987,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                     }
                     ID_DECORR_SAMPLES => {
                         let mut raw = [0u8; 256];
-                        let cnt = (payload as usize).min(raw.len());
+                        let cnt = (data as usize).min(raw.len());
                         read_exact(&mut self.src, &mut raw[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         parse_decorr_samples(&raw[..cnt], &mut passes[..num_terms], decode_mono);
@@ -1036,11 +1044,17 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                         decoded = true;
                     }
                     _ => {
-                        if !optional && id != 0 {
-                            // A mandatory-but-unknown sub-block: be lenient and skip
-                            // (unknown mandatory blocks are rare in practice).
-                        }
-                        let _ = odd;
+                        // Everything this decoder does not consume is skipped by
+                        // its declared length, which is the only safe way to stay
+                        // in sync: an optional sub-block (`ID_OPTIONAL`) is
+                        // skippable by definition, and a mandatory-but-unknown one
+                        // is rare enough in practice to treat the same way rather
+                        // than reject the file. The length is what matters here —
+                        // misjudging it desynchronises the reader and the *next*
+                        // header is then read out of the middle of this payload,
+                        // which is exactly how #183 turned an optional sub-block
+                        // into a zero-length audio bitstream.
+                        let _ = optional;
                         skip(&mut self.src, payload + pad)?;
                     }
                 }
