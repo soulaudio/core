@@ -2,13 +2,15 @@
 //! `Repository<MultiCatalog>` the app reads through, built from per-source
 //! `.soulidx` blobs via the sanctioned `CachedSource` reader. No raw
 //! `IndexReader` is constructed outside this crate.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
-use soul_audio_catalog::{Catalog, CatalogError};
+use soul_audio_catalog::{Catalog, CatalogError, LoudnessRec};
+use soul_audio_import::{CoverChoice, Move, ScanCache, ScanProgress, SkippedGroup, journal};
 use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
 use soul_audio_playlist::{
     CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, TrackLocator, TrackRef,
@@ -60,6 +62,78 @@ fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> O
             Err(_) => return None,
         }
     }
+}
+
+/// The result of an [incremental scan](Library::scan_many_incremental): the
+/// baked library plus the warm cache and deletions, carried back so the host
+/// can persist the cache and warn about removals.
+pub struct IncrementalBuild {
+    /// The baked, aggregated library (identical to a full [`scan_many`](Library::scan_many)).
+    pub library: Library,
+    /// The updated [`ScanCache`] per root, **parallel to the `roots`** passed in,
+    /// persist it (keyed by root path) to make the next startup a warm diff.
+    pub caches: Vec<ScanCache>,
+    /// Deletions detected since the prior cache, as `(root, removed file paths)`,
+    /// only for roots that had any. These are genuine per-file removals (the host
+    /// only scans *available* roots, so an offline drive never lands here).
+    pub removed: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// Audio files the scan walked past without importing, as `(root, groups)`
+    /// for each root that skipped any, counts per extension, with the reason.
+    ///
+    /// Carried out of the scan rather than dropped because a silent skip is
+    /// indistinguishable from a broken scan: a user whose `.aac` rips never
+    /// appear has no way to learn that this build's decoder is gated off. Shaped
+    /// like [`removed`](Self::removed), per affected root, empty otherwise, so
+    /// the host can surface it the same way it surfaces deletions.
+    pub skipped: Vec<(PathBuf, Vec<SkippedGroup>)>,
+    /// The baked `.soulidx` bytes per root, **parallel to the `roots`** passed in.
+    /// Each root bakes independently, so these can be cached and later fed back to
+    /// [`Library::from_source_bytes`] to rebuild an unaffected root without
+    /// re-scanning it, the basis for a scoped rescan. Each is a shared
+    /// [`IndexBlob`], so carrying it back and caching it costs no blob copy.
+    pub bytes: Vec<IndexBlob>,
+    /// The full per-root scan result, **parallel to the `roots`** passed in: the
+    /// identity-bearing [`RootScan`] the host persists from. The `library`,
+    /// `caches`, `bytes`, `removed` and `skipped` fields above are derived from
+    /// these and kept so the host's existing destructure keeps compiling.
+    pub roots: Vec<RootScan>,
+}
+
+/// One watched root's complete incremental-scan result: its baked bytes, the warm
+/// [`ScanCache`] (whose identity the host persists durably **before** publishing
+/// the bake), and everything the scan reconciled against the prior cache (moves,
+/// new ghosts, relinks, the move-journal mark to truncate, and the cover
+/// candidates to load). The `source_uid` is the root's random library id (`0`
+/// only for an ephemeral scan). One per root returned by
+/// [`scan_many_incremental`](Library::scan_many_incremental).
+#[derive(Debug)]
+pub struct RootScan {
+    /// The watched folder this result is for.
+    pub root: PathBuf,
+    /// The root's random library id (`Catalog::source_uid`); `0` only when ephemeral.
+    pub source_uid: u64,
+    /// The updated warm cache: its identity is persisted durably before the bake
+    /// is published; the metadata half makes the next scan a warm diff.
+    pub cache: ScanCache,
+    /// The freshly baked `.soulidx` bytes for this root (shared [`IndexBlob`]).
+    pub bytes: IndexBlob,
+    /// Files present in the prior cache but gone from disk, sorted.
+    pub removed: Vec<PathBuf>,
+    /// Vanished tracks matched to a new path (uid kept), sorted by new path.
+    pub moves: Vec<Move>,
+    /// Uids of the tracks this scan turned into ghosts (newly missing files).
+    pub ghosts: Vec<u32>,
+    /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
+    pub relinked: Vec<(u32, PathBuf)>,
+    /// Move-journal entries that could not be applied (never fatal).
+    pub journal_ignored: Vec<(PathBuf, PathBuf)>,
+    /// The journal lines this scan read; pass to [`journal::truncate`] only
+    /// **after** persisting `cache.identity()`.
+    pub journal_mark: journal::Mark,
+    /// Audio files the scan walked past without importing, grouped by extension.
+    pub skipped: Vec<SkippedGroup>,
+    /// Each album's cover candidates, best first, aligned to the baked albums.
+    pub covers: Vec<Vec<CoverChoice>>,
 }
 
 /// The sanctioned library aggregate: roots + per-source track counts + the
@@ -138,6 +212,129 @@ impl Library {
             counts,
             source_uids,
             catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+        })
+    }
+
+    /// Scan + bake each watched folder **incrementally**: unchanged files are
+    /// reused from `priors[i]` (the cache returned by a previous build for
+    /// `roots[i]`), only new/changed files are re-read, and extraction fans out the
+    /// I/O across up to `max_threads` workers while honouring a **live** `target`
+    /// (shared across all roots), the host moves `target` as CPU load changes, so a
+    /// scan already in flight throttles when the machine is busy and opens back up
+    /// when it frees. Produces a library byte-identical to [`scan_many`](Self::scan_many)
+    /// for the same tree, it only changes *how much work* is done, plus the updated
+    /// per-root [`ScanCache`] (persist it for a warm next startup) and the
+    /// deletions detected per root (for a removal warning). A missing or short
+    /// `priors` entry (`priors.get(i)` is `None`) is treated as an empty cache (a
+    /// cold scan of that root). Errors if any root fails to scan.
+    ///
+    /// `loudness` stamps any known per-track R128 loudness (keyed by the
+    /// retag-stable content audio key) into the baked `.soulidx`; the metadata
+    /// scan itself never computes loudness. A track with no content key
+    /// (audio key `0`, an ephemeral build) is never stamped.
+    ///
+    /// `progress` is forwarded per root to the underlying scan, each root reports a
+    /// monotonic `done/total` within its own scan phase, so with multiple roots
+    /// the count restarts at each one (fine for the single-root common case; a
+    /// coarse "root i of n" is a future refinement).
+    pub fn scan_many_incremental(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+    ) -> anyhow::Result<IncrementalBuild> {
+        let max_threads = max_threads.max(1);
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
+        for (i, root) in roots.iter().enumerate() {
+            let prior = priors.get(i).cloned().unwrap_or_default();
+            let mut outcome = soul_audio_import::scan_incremental_throttled(
+                root,
+                &prior,
+                max_threads,
+                target,
+                progress,
+            )?;
+            // Stamp any known per-track loudness into the record so the baked `.soulidx`
+            // carries it (for a rebake-persistent column); the metadata scan itself
+            // never computes loudness (the deferred Tier-2 sweep does). Keyed by the
+            // retag-stable AUDIO KEY (content-derived), so a measured loudness still lands on
+            // a track whose file was moved/renamed or whose tags changed since. A track with
+            // no content key (`audio_key == 0`, an ephemeral build) is never stamped.
+            if !loudness.is_empty() {
+                for t in &mut outcome.input.tracks {
+                    if t.audio_key != 0
+                        && let Some(m) = loudness.get(&t.audio_key)
+                    {
+                        t.loudness = Some(*m);
+                    }
+                }
+            }
+            // A bake failure for a root is a scan error for that root, surfaced like
+            // an unreadable root.
+            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
+                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                .into();
+            // Keep the baked bytes so an unaffected root can be reused verbatim on a
+            // scoped rescan; the reader and the carried-back copy SHARE one allocation
+            // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
+            let reader = reader_for(bytes.clone());
+            // Per-member source_uid: `MultiCatalog::source_uid()` is 0 for k != 1, so
+            // read it off the member before it is boxed into the aggregate.
+            let source_uid = soul_audio_catalog::Catalog::source_uid(&reader);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(source_uid);
+            members.push(Box::new(reader));
+            root_scans.push(RootScan {
+                root: root.clone(),
+                source_uid,
+                cache: outcome.cache,
+                bytes,
+                removed: outcome.removed,
+                moves: outcome.moves,
+                ghosts: outcome.ghosts,
+                relinked: outcome.relinked,
+                journal_ignored: outcome.journal_ignored,
+                journal_mark: outcome.journal_mark,
+                skipped: outcome.skipped,
+                covers: outcome.covers,
+            });
+        }
+        // The legacy `caches`/`bytes`/`removed`/`skipped` fields are derived from the
+        // per-root scans so a destructure against them keeps working even though the
+        // per-root `roots` field above carries the same information. `removed`/`skipped`
+        // list only the roots that had any, keeping "did this scan remove/skip
+        // anything?" an `is_empty()` rather than a search. (`bytes` clone is an `Arc`
+        // refcount bump.)
+        let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
+        let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
+        let removed = root_scans
+            .iter()
+            .filter(|r| !r.removed.is_empty())
+            .map(|r| (r.root.clone(), r.removed.clone()))
+            .collect();
+        let skipped = root_scans
+            .iter()
+            .filter(|r| !r.skipped.is_empty())
+            .map(|r| (r.root.clone(), r.skipped.clone()))
+            .collect();
+        Ok(IncrementalBuild {
+            library: Library {
+                roots: roots.to_vec(),
+                counts,
+                source_uids,
+                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+            },
+            caches,
+            removed,
+            skipped,
+            bytes: all_bytes,
+            roots: root_scans,
         })
     }
 
@@ -623,5 +820,139 @@ mod tests {
         // the unresolved "gone" entry's 3s snapshot.
         let expected = lib.duration_of(a_id).unwrap_or(1.0) + 3.0;
         assert_eq!(resolved.total_secs, expected);
+    }
+
+    #[test]
+    fn scan_many_incremental_cold_scan_bakes_a_real_root_with_an_empty_prior() {
+        let root = tmpdir("ws3_incremental_cold");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[], // no priors at all => every root is treated as a cold scan
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(build.library.len(), 2);
+        assert_eq!(build.library.source_counts(), vec![(root.clone(), 2)]);
+        assert_eq!(build.caches.len(), 1);
+        assert_eq!(build.bytes.len(), 1);
+        assert_eq!(build.roots.len(), 1);
+        assert_eq!(build.roots[0].root, root);
+        assert!(build.removed.is_empty());
+        assert!(build.skipped.is_empty());
+    }
+
+    #[test]
+    fn scan_many_incremental_warm_rescan_picks_up_additions_and_removals() {
+        let root = tmpdir("ws3_incremental_warm");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let target = AtomicUsize::new(1);
+
+        // Cold scan: one file.
+        let build0 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build0.library.len(), 1);
+
+        // Warm rescan with the prior cache: add a second file, count grows,
+        // nothing removed/skipped.
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        let build1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build0.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build1.library.len(), 2);
+        assert!(build1.removed.is_empty());
+        assert!(build1.skipped.is_empty());
+
+        // Warm rescan again with THIS build's prior cache: remove a.wav, the
+        // deletion is detected and reported both on the per-root `RootScan`
+        // and the flattened `removed` field.
+        std::fs::remove_file(root.join("a.wav")).unwrap();
+        let build2 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build1.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build2.library.len(), 1);
+        assert_eq!(build2.roots[0].removed, vec![root.join("a.wav")]);
+        assert_eq!(
+            build2.removed,
+            vec![(root.clone(), vec![root.join("a.wav")])]
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_stamps_loudness_keyed_by_audio_key() {
+        let root = tmpdir("ws3_incremental_loudness");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let target = AtomicUsize::new(1);
+
+        // First scan (no loudness known yet) to discover the track's real,
+        // content-derived audio key.
+        let build0 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let audio_key = build0
+            .library
+            .read(|repo| repo.catalog().audio_key(0))
+            .expect("a real file bakes a non-zero audio key")
+            .0;
+        assert_ne!(audio_key, 0);
+        assert_eq!(build0.library.read(|repo| repo.catalog().loudness(0)), None);
+
+        // Rescan with the prior cache (a warm, unchanged diff) but a loudness
+        // map keyed by that audio key: the stamp must still land, proving the
+        // scan rebuilds `CatalogInput` (and this method re-stamps it) even
+        // when no file content changed.
+        let rec = LoudnessRec {
+            integrated_lufs: -14.0,
+            lra: 5.0,
+            true_peak_dbtp: -1.0,
+            plr: 13.0,
+            dr: 10.0,
+        };
+        let loudness = HashMap::from([(audio_key, rec)]);
+        let build1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build0.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &loudness,
+        )
+        .unwrap();
+        assert_eq!(
+            build1.library.read(|repo| repo.catalog().loudness(0)),
+            Some(rec)
+        );
     }
 }
