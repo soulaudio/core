@@ -19,6 +19,8 @@ embedded-io = { workspace = true }
 # — the differential test in tests/differential.rs checks our reader against it.
 lofty = "0.22"
 embedded-io-adapters = { workspace = true, features = ["std"] }
+# `tag_matrix` reads the generator's manifest of known-written tag values.
+serde_json = "1"
 
 # `differential` needs `std::fs::File` + lofty (via the dev-deps above), both
 # only meaningful under `feature = "std"`. `required-features` makes Cargo
@@ -33,6 +35,13 @@ required-features = ["std"]
 # against lofty — same two gates as `differential` above.
 [[test]]
 name = "replaygain"
+required-features = ["std"]
+
+# `tag_matrix` checks `read_owned` against tags written by an external tagger
+# (testdata/generate-tag-matrix.py), via `std::fs::File` + serde_json — `std`
+# only, for the same reasons as `differential` above.
+[[test]]
+name = "tag_matrix"
 required-features = ["std"]
 
 # `dump` is a debug/verify tool that reads real files via `read_owned` (the
