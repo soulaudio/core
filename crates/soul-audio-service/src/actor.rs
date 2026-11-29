@@ -13,8 +13,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use soul_audio_control::Player;
+use soul_audio_core::model::DsdMode;
 use soul_audio_core::{Deck, Progress, Quality, Sink};
-use soul_audio_desktop::{OwnedDecoder, open_track};
+use soul_audio_desktop::{OwnedDecoder, open_track_dsd};
 use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{ServicePlayer, apply_command, project_queue, project_tick, queue_for};
@@ -24,6 +25,42 @@ use crate::types::{Command, Event};
 /// Golden-ratio odd constant; advanced per shuffle to vary the permutation seed
 /// without an RNG dependency (deterministic across runs).
 const SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// How the actor opens tracks. Not a wire type — a host supplies this when it
+/// spawns the actor, alongside the sink it has already chosen.
+///
+/// There is one field today and it is deliberately not a richer thing: deciding
+/// *whether* DSD can be delivered as DoP needs the output device's advertised
+/// formats, whether it can be driven exclusively, and whether it declares DoP
+/// at all — none of which this crate can see. It never names `cpal`, and it
+/// should not start naming device formats either. The host builds the sink, so
+/// the host runs [`soul_audio_core::dop::plan`] against that device's
+/// capabilities and passes the mode it chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerConfig {
+    /// How a DSD track is delivered. [`DsdMode::Decimate`] (the default) turns
+    /// DSD into PCM that plays on any device.
+    ///
+    /// [`DsdMode::Dop`] hands the DAC the file's own 1-bit stream inside a
+    /// 24-bit carrier, which is only audible as music on a DoP-capable device
+    /// driven exclusively — anywhere else those words are full-level noise, not
+    /// quieter audio, so a host must not set this speculatively.
+    /// [`DsdMode::Native`] is refused at open: it is not PCM, and not this seam.
+    pub dsd: DsdMode,
+}
+
+impl Default for PlayerConfig {
+    /// Written out rather than derived, because `DsdMode` has no `Default` and
+    /// should not get one: "the obvious default" is a question about delivery
+    /// risk, not about the enum. [`DsdMode::Decimate`] is the only answer that
+    /// is safe without knowing the device — the other two put a stream on the
+    /// wire that is noise unless the DAC understands it.
+    fn default() -> Self {
+        Self {
+            dsd: DsdMode::Decimate,
+        }
+    }
+}
 
 /// Handle to the running player actor. Dropping it stops the threads.
 pub struct AudioPlayer {
@@ -43,6 +80,21 @@ impl AudioPlayer {
         Mk: FnOnce() -> anyhow::Result<K> + Send + 'static,
         Ev: Fn(Event) + Send + 'static,
     {
+        Self::spawn_with(make_sink, library, on_event, PlayerConfig::default())
+    }
+
+    /// [`spawn`](Self::spawn) with an explicit [`PlayerConfig`].
+    pub fn spawn_with<K, Mk, Ev>(
+        make_sink: Mk,
+        library: Arc<Library>,
+        on_event: Ev,
+        config: PlayerConfig,
+    ) -> Self
+    where
+        K: Sink + 'static,
+        Mk: FnOnce() -> anyhow::Result<K> + Send + 'static,
+        Ev: Fn(Event) + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let library = Arc::new(Mutex::new(library));
         let loader_lib = Arc::clone(&library);
@@ -57,7 +109,7 @@ impl AudioPlayer {
         let pump = thread::Builder::new()
             .name("player-pump".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || pump_thread(make_sink, cmd_rx, loader_lib, on_event))
+            .spawn(move || pump_thread(make_sink, cmd_rx, loader_lib, on_event, config))
             .expect("spawn pump thread");
 
         Self {
@@ -92,20 +144,31 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Resolve one track id to a decoder, honouring the configured DSD delivery
+/// mode.
+///
+/// `open_track_dsd` rather than `open_track` for *every* track, which is not a
+/// behaviour change: the mode is only consulted inside the DSF/DFF arms, and
+/// [`DsdMode::Decimate`] there is exactly what `open_track` does. A PCM file
+/// cannot tell the difference, so there is no reason for two call sites that
+/// have to be kept in step.
+fn open_for(library: &Mutex<Arc<Library>>, id: u32, dsd: DsdMode) -> anyhow::Result<OwnedDecoder> {
+    let lib = library.lock().expect("library mutex").clone();
+    match lib.path_of(id) {
+        Some(path) => open_track_dsd(path, dsd),
+        None => Err(anyhow::anyhow!("no path for track id {id}")),
+    }
+}
+
 /// The loader thread: `id → path → OwnedDecoder`, sent back to the pump.
 fn loader_thread(
     req_rx: Receiver<u32>,
     res_tx: Sender<(u32, anyhow::Result<OwnedDecoder>)>,
     library: Arc<Mutex<Arc<Library>>>,
+    dsd: DsdMode,
 ) {
     for id in req_rx {
-        let opened = {
-            let lib = library.lock().expect("library mutex").clone();
-            match lib.path_of(id) {
-                Some(path) => open_track(path),
-                None => Err(anyhow::anyhow!("no path for track id {id}")),
-            }
-        };
+        let opened = open_for(&library, id, dsd);
         if res_tx.send((id, opened)).is_err() {
             break; // pump gone
         }
@@ -117,6 +180,7 @@ fn pump_thread<K, Mk, Ev>(
     cmd_rx: Receiver<Command>,
     library: Arc<Mutex<Arc<Library>>>,
     on_event: Ev,
+    config: PlayerConfig,
 ) where
     K: Sink + 'static,
     Mk: FnOnce() -> anyhow::Result<K>,
@@ -139,14 +203,18 @@ fn pump_thread<K, Mk, Ev>(
     let (res_tx, res_rx) = mpsc::channel::<(u32, anyhow::Result<OwnedDecoder>)>();
     let loader = {
         let lib = Arc::clone(&library);
-        // Same 64 MiB rationale as the pump: `open_track` builds an
+        // Same 64 MiB rationale as the pump: the loader builds an
         // `OwnedDecoder` (the big `AnyDecoder`) here, off the pump thread.
         thread::Builder::new()
             .name("player-loader".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || loader_thread(req_rx, res_tx, lib))
+            .spawn(move || loader_thread(req_rx, res_tx, lib, config.dsd))
             .expect("spawn loader thread")
     };
+
+    // The last rate we asked the device to switch to for DoP delivery, so a
+    // device that refuses is not asked again every cycle.
+    let mut switch_attempted: Option<u32> = None;
 
     // Consecutive failed opens, reset by any success. Bounds the skip-on-failure
     // walk below so a queue of entirely unplayable files terminates instead of
@@ -246,6 +314,43 @@ fn pump_thread<K, Mk, Ev>(
             changed = true;
         }
 
+        // 2b. DoP delivery: put the device on the carrier rate before pumping.
+        //
+        // The deck does NOT switch the device rate by itself — `reopen_sink_at`
+        // is a host call, and until now this actor never made it. For ordinary
+        // PCM that is merely a quality choice: the deck resamples to whatever
+        // the device runs at. For DoP it is the difference between music and
+        // noise, because a resampler interpolates *between* 24-bit words whose
+        // top byte is a `0x05`/`0xFA` marker, and a DAC then sees no DSD at all.
+        // So configuring `DsdMode::Dop` without this would have been a footgun,
+        // and the test that asserts the carrier reaches the device is what
+        // caught it.
+        //
+        // Deliberately scoped to DoP rather than made a general native-rate
+        // policy: switching the device per track for *all* playback is a
+        // separate feature with its own trade-offs (it drops preloads, so it
+        // interacts with gapless), and bundling it here would decide that
+        // quietly.
+        //
+        // `reopen_sink_at` resyncs the deck to whatever rate the device ended at
+        // — an exclusive sink that refuses keeps its previous rate — so a
+        // refusal leaves the mismatch in place. `switch_attempted` stops that
+        // turning into a reopen attempt every pump cycle.
+        if config.dsd == DsdMode::Dop {
+            let track_rate = player.sample_rate();
+            let device_rate = player.deck().sink().stream_info().sample_rate;
+            if track_rate != 0 && track_rate != device_rate && switch_attempted != Some(track_rate)
+            {
+                switch_attempted = Some(track_rate);
+                if let Err(e) = player.deck_mut().reopen_sink_at(track_rate) {
+                    eprintln!(
+                        "player: device refused the {track_rate} Hz DoP carrier ({e:?}); \
+                         the stream would be resampled, which for DoP is noise"
+                    );
+                }
+            }
+        }
+
         // 3. Pump one block (paced by the real sink's backpressure; NullSink
         //    returns immediately, so tests run briefly then drop the actor).
         let progress = match player.pump() {
@@ -287,7 +392,8 @@ fn pump_thread<K, Mk, Ev>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::NullSink;
+    use crate::testutil::{NullSink, ReopenSink};
+    use soul_audio_core::Decoder;
     use std::path::PathBuf;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -536,5 +642,194 @@ mod tests {
 
         drop(player); // must also not hang
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- DSD delivery-mode fixtures ------------------------------------------
+
+    /// The committed DSD64 fixture: DoP carrier 176.4 kHz (2.8224 MHz / 16),
+    /// decimated PCM rate 44.1 kHz.
+    const DSD_FIXTURE: &str = "tone.dsf";
+
+    fn workspace_testdata(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata")
+            .join(name)
+    }
+
+    /// A one-track library holding the DSD fixture.
+    fn dsd_library(dir: &PathBuf) -> Arc<Library> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let src = workspace_testdata(DSD_FIXTURE);
+        assert!(
+            src.is_file(),
+            "fixture {} is missing — this test's premise is that we ship it",
+            src.display()
+        );
+        std::fs::copy(&src, dir.join(DSD_FIXTURE)).unwrap();
+        let lib = Arc::new(Library::scan(dir).unwrap());
+        assert_eq!(
+            lib.tracks.len(),
+            1,
+            "the DSD fixture must be scannable, or this proves nothing about \
+             delivery mode"
+        );
+        lib
+    }
+
+    /// Run `f` on a 64 MiB-stack thread.
+    ///
+    /// `open_for` builds an `OwnedDecoder`, which embeds the large by-value
+    /// `AnyDecoder` — the same reason the pump and loader threads get 64 MiB.
+    /// Calling it straight from a test thread overflows the default stack and
+    /// **aborts the whole test process** rather than failing one test.
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn big-stack thread")
+            .join()
+            .expect("big-stack thread panicked")
+    }
+
+    /// Block (bounded) until a `Tick` shows track 0 actually **decoding**:
+    /// selected *and* past position zero.
+    ///
+    /// Waiting on `now_playing_id` alone races the load — it comes from the
+    /// sequencer and is set the moment the context is, before the loader has
+    /// opened anything. Reading the sink's reopen log at that point finds it
+    /// empty for a reason that has nothing to do with the behaviour under test.
+    fn wait_until_decoding(ev_rx: &Receiver<Event>) -> bool {
+        let deadline = Duration::from_secs(10);
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            match ev_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Event::Tick(t)) if t.now_playing_id == Some(0) && t.position_secs > 0.0 => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        false
+    }
+
+    /// Play the DSD fixture under `config` and return every rate the device was
+    /// asked to reopen at.
+    fn dop_reopen_rates(tag: &str, config: Option<PlayerConfig>) -> Vec<u32> {
+        let dir = std::env::temp_dir().join(format!("sas_{tag}_{}", std::process::id()));
+        let lib = dsd_library(&dir);
+        let (sink, reopens) = ReopenSink::new(48_000, 2);
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let on_event = move |ev| {
+            let _ = ev_tx.send(ev);
+        };
+        let player = match config {
+            Some(c) => AudioPlayer::spawn_with(move || Ok(sink), Arc::clone(&lib), on_event, c),
+            None => AudioPlayer::spawn(move || Ok(sink), Arc::clone(&lib), on_event),
+        };
+        player.send(Command::PlayContext {
+            ids: vec![0],
+            start: 0,
+        });
+        assert!(
+            wait_until_decoding(&ev_rx),
+            "{tag}: the DSD track never started decoding"
+        );
+        let seen = reopens.lock().expect("reopen log").clone();
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+        seen
+    }
+
+    /// The configured mode reaches the open and decides the rate the track
+    /// presents itself at: the DoP **carrier** versus the decimated PCM rate.
+    /// This is the unit the rest of the chain hangs off — a DoP decoder
+    /// reporting the carrier is what lets the deck's existing rate machinery ask
+    /// the device for the right thing with no DoP-specific code in the engine.
+    #[test]
+    fn the_configured_dsd_mode_decides_how_a_dsd_track_is_opened() {
+        let dir = std::env::temp_dir().join(format!("sas_dsdmode_{}", std::process::id()));
+        let lib = dsd_library(&dir);
+
+        for (mode, want_rate) in [(DsdMode::Decimate, 44_100), (DsdMode::Dop, 176_400)] {
+            let lib = Arc::clone(&lib);
+            let got = on_big_stack(move || {
+                open_for(&Mutex::new(lib), 0, mode)
+                    .map(|d| d.stream_info().sample_rate)
+                    .map_err(|e| format!("{e:#}"))
+            });
+            assert_eq!(
+                got,
+                Ok(want_rate),
+                "{mode:?} should present the track at {want_rate} Hz"
+            );
+        }
+
+        // Native is not this seam: not PCM at all, so the open must refuse
+        // rather than hand the deck something it would treat as samples.
+        let lib2 = Arc::clone(&lib);
+        assert!(
+            on_big_stack(move || open_for(&Mutex::new(lib2), 0, DsdMode::Native).is_err()),
+            "DsdMode::Native must be refused at open"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PCM track is unaffected by the mode — the reason the loader can use one
+    /// call site instead of two that must be kept in step.
+    #[test]
+    fn a_pcm_track_ignores_the_dsd_mode() {
+        let dir = std::env::temp_dir().join(format!("sas_dsdpcm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+        let rates: Vec<u32> = [DsdMode::Decimate, DsdMode::Dop]
+            .into_iter()
+            .map(|m| {
+                let lib = Arc::clone(&lib);
+                on_big_stack(move || {
+                    open_for(&Mutex::new(lib), 0, m)
+                        .expect("open PCM")
+                        .stream_info()
+                        .sample_rate
+                })
+            })
+            .collect();
+        assert_eq!(
+            rates,
+            vec![48_000, 48_000],
+            "a WAV cannot tell DSD delivery modes apart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: spawning with `DsdMode::Dop` drives the **device** at the DoP
+    /// carrier rate.
+    ///
+    /// Asserted through the sink's own reopen log, because that is the only
+    /// thing that matters for DoP — the words are DSD only if the carrier rate
+    /// reaches the hardware. The deck does not switch rates on its own
+    /// (`reopen_sink_at` is a host call), so without the actor making it this
+    /// config would hand carrier words to a 48 kHz device, which is noise.
+    #[test]
+    fn spawning_with_dop_drives_the_device_at_the_carrier_rate() {
+        let seen = dop_reopen_rates("dopcarrier", Some(PlayerConfig { dsd: DsdMode::Dop }));
+        assert!(
+            seen.contains(&176_400),
+            "the device was never driven at the 176.4 kHz DoP carrier; reopen \
+             requests were {seen:?} — a DoP stream at any other rate is noise"
+        );
+    }
+
+    /// The default config decimates instead, leaving the device at a rate any
+    /// DAC can take. With the test above, this pins that the **config** decides
+    /// — not the file, and not a default that happens to match.
+    #[test]
+    fn the_default_config_decimates_dsd_instead() {
+        let seen = dop_reopen_rates("dopdefault", None);
+        assert!(
+            !seen.contains(&176_400),
+            "the default config put a DoP carrier on the device: {seen:?}"
+        );
     }
 }
