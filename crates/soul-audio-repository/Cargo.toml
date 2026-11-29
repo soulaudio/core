@@ -22,3 +22,10 @@ embedded-io = { workspace = true }
 
 [dev-dependencies]
 soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
+
+# Measured (not modeled) DAP block-cache hit rates over a synthetic
+# `.soulidx`, through the real `CachedSource` — see soul-audio-index's
+# `reader` bench, Part 2, for the modeled version this supersedes.
+[[bench]]
+name = "dap_io"
+harness = false

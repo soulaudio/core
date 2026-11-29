@@ -1,0 +1,22 @@
+   Compiling soul-audio-repository v0.1.0 (D:\dev\soulaudio\core-soulidx-cache\crates\soul-audio-repository)
+    Finished `bench` profile [optimized + debuginfo] target(s) in 56.15s
+     Running benches\dap_io.rs (E:/cargo-target/core-soulidx-cache\release\deps\dap_io-5a4c992116dcce1e.exe)
+
+.soulidx repository — measured DAP block-cache hit rates (real CachedSource, N frames x 4 KiB)
+
+
+scale =    2000 tracks   index = 0.22 MiB
+
+      N     mount  1st scrn  scroll/scrn  jump-to  open-trk    fetches   % of N=0  footprint
+      0         0       240       269.96       23        12      13792     100.0%        203
+     16         0        10         2.18        3         3        126       0.9%        280
+     64         0        10         0.48        0         0         35       0.3%        280
+    256         0        10         0.48        0         0         35       0.3%        280
+
+scale =  100000 tracks   index = 11.93 MiB
+
+      N     mount  1st scrn  scroll/scrn  jump-to  open-trk    fetches   % of N=0  footprint
+      0         0       252       270.06       33        12      13819     100.0%        521
+     16         0        16         7.92       22         8        443       3.2%       2208
+     64         0        16         6.40       21         7        365       2.6%       2208
+    256         0        16         4.80       19         7        283       2.0%       2208
