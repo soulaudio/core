@@ -84,6 +84,14 @@ features = ["blocking-api"]
 # 0.11 line cpal 0.15 uses, with the same minimal feature set, so the graph keeps one
 # copy. Its `macos_helpers` expose hog mode / nominal-rate / physical-format control as
 # SAFE functions, so this crate stays `forbid(unsafe_code)`.
+#
+# Do not bump ahead of cpal. 0.12 replaced the `coreaudio-sys` bindgen bindings with the
+# `objc2-*` crates, so a one-sided bump links two independent CoreAudio binding stacks
+# into one binary — the thing this pin exists to prevent — and the port is not mechanical:
+# `coreaudio::sys` is gone (`AudioDeviceID` moves to `objc2-core-audio`, the ASBD and
+# `kAudioFormat*` to `objc2-core-audio-types`), `set_stream_format` takes an `Element`,
+# and `get_device_id_from_name` takes a direction. `.github/dependabot.yml` ignores
+# major/minor bumps of this crate for that reason; lift it when cpal moves.
 [target.'cfg(target_os = "macos")'.dependencies.coreaudio-rs]
 version = "0.11"
 optional = true
