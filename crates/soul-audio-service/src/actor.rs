@@ -47,6 +47,30 @@ pub struct PlayerConfig {
     /// quieter audio, so a host must not set this speculatively.
     /// [`DsdMode::Native`] is refused at open: it is not PCM, and not this seam.
     pub dsd: DsdMode,
+
+    /// Drive the output device at **each track's own sample rate** instead of
+    /// leaving it where it was and resampling into it.
+    ///
+    /// This is what makes ordinary PCM bit-perfect:
+    /// [`Deck::bit_perfect`](soul_audio_core::deck::DecodeInfo::bit_perfect)
+    /// is false whenever the deck is resampling, however good the resampler is,
+    /// and a 44.1 kHz album played into a 48 kHz device is always resampling.
+    /// With this on, the device follows the track and the deck's rate stage
+    /// becomes a pass-through.
+    ///
+    /// **The trade-off, stated plainly: a rate change drops the preloads.**
+    /// `Deck::reopen_sink_at` resyncs the deck to the device's new rate and
+    /// clears tracks primed against the old one, so the gap-free handover does
+    /// not happen across a rate boundary — there is no way to be simultaneously
+    /// gapless and native-rate at a point where the rate changes, because the
+    /// hardware has to stop. Within an album, where consecutive tracks share a
+    /// rate, no switch is attempted and gapless is untouched; the cost falls
+    /// exactly on shuffled or mixed-rate playlists, which is why this is opt-in
+    /// rather than the default.
+    ///
+    /// Forced on for [`DsdMode::Dop`] whatever this says: a DoP carrier that is
+    /// resampled is not slightly worse, it is noise.
+    pub native_rate: bool,
 }
 
 impl Default for PlayerConfig {
@@ -58,6 +82,9 @@ impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
             dsd: DsdMode::Decimate,
+            // Off: today's behaviour, and the one that never interrupts a
+            // mixed-rate queue.
+            native_rate: false,
         }
     }
 }
@@ -212,8 +239,8 @@ fn pump_thread<K, Mk, Ev>(
             .expect("spawn loader thread")
     };
 
-    // The last rate we asked the device to switch to for DoP delivery, so a
-    // device that refuses is not asked again every cycle.
+    // The last rate we asked the device to switch to, so a device that refuses
+    // is not asked again every cycle.
     let mut switch_attempted: Option<u32> = None;
 
     // Consecutive failed opens, reset by any success. Bounds the skip-on-failure
@@ -314,39 +341,48 @@ fn pump_thread<K, Mk, Ev>(
             changed = true;
         }
 
-        // 2b. DoP delivery: put the device on the carrier rate before pumping.
+        // 2b. Native-rate switching: put the device on the track's own rate
+        //     before pumping.
         //
         // The deck does NOT switch the device rate by itself — `reopen_sink_at`
-        // is a host call, and until now this actor never made it. For ordinary
-        // PCM that is merely a quality choice: the deck resamples to whatever
-        // the device runs at. For DoP it is the difference between music and
-        // noise, because a resampler interpolates *between* 24-bit words whose
-        // top byte is a `0x05`/`0xFA` marker, and a DAC then sees no DSD at all.
-        // So configuring `DsdMode::Dop` without this would have been a footgun,
-        // and the test that asserts the carrier reaches the device is what
-        // caught it.
+        // is a host call, and this actor is the host. Two reasons to make it:
         //
-        // Deliberately scoped to DoP rather than made a general native-rate
-        // policy: switching the device per track for *all* playback is a
-        // separate feature with its own trade-offs (it drops preloads, so it
-        // interacts with gapless), and bundling it here would decide that
-        // quietly.
+        //   * `PlayerConfig::native_rate`, which is what makes ordinary PCM
+        //     bit-perfect (the deck reports `bit_perfect() == false` whenever it
+        //     is resampling, and a 44.1 kHz album into a 48 kHz device always
+        //     is);
+        //   * `DsdMode::Dop` regardless of that flag. For PCM, resampling is a
+        //     quality choice; for DoP it is the difference between music and
+        //     noise, because a resampler interpolates *between* 24-bit words
+        //     whose top byte is a `0x05`/`0xFA` marker and a DAC then sees no
+        //     DSD at all. Shipping the DoP config without this switch would
+        //     have been a footgun; the test asserting the carrier reaches the
+        //     device is what caught it.
         //
-        // `reopen_sink_at` resyncs the deck to whatever rate the device ended at
-        // — an exclusive sink that refuses keeps its previous rate — so a
-        // refusal leaves the mismatch in place. `switch_attempted` stops that
-        // turning into a reopen attempt every pump cycle.
-        if config.dsd == DsdMode::Dop {
+        // Only attempted when the rates actually differ, which is what keeps
+        // the cost where it belongs: consecutive tracks in an album share a
+        // rate, so nothing is reopened and the gap-free handover is untouched.
+        // A rate *change* does drop the preloads (`reopen_sink_at` resyncs the
+        // deck and clears tracks primed against the old rate) — unavoidable,
+        // since the hardware has to stop to change rate.
+        //
+        // `reopen_sink_at` resyncs to whatever rate the device ended at — an
+        // exclusive sink that refuses keeps its previous rate — so a refusal
+        // leaves the mismatch in place. `switch_attempted` stops that turning
+        // into a reopen attempt every pump cycle.
+        if config.native_rate || config.dsd == DsdMode::Dop {
             let track_rate = player.sample_rate();
             let device_rate = player.deck().sink().stream_info().sample_rate;
             if track_rate != 0 && track_rate != device_rate && switch_attempted != Some(track_rate)
             {
                 switch_attempted = Some(track_rate);
                 if let Err(e) = player.deck_mut().reopen_sink_at(track_rate) {
-                    eprintln!(
-                        "player: device refused the {track_rate} Hz DoP carrier ({e:?}); \
-                         the stream would be resampled, which for DoP is noise"
-                    );
+                    let what = if config.dsd == DsdMode::Dop {
+                        "DoP carrier (resampling it is noise, not a quality loss)"
+                    } else {
+                        "track rate (the deck will resample instead)"
+                    };
+                    eprintln!("player: device refused {track_rate} Hz as the {what}: {e:?}");
                 }
             }
         }
@@ -813,7 +849,16 @@ mod tests {
     /// config would hand carrier words to a 48 kHz device, which is noise.
     #[test]
     fn spawning_with_dop_drives_the_device_at_the_carrier_rate() {
-        let seen = dop_reopen_rates("dopcarrier", Some(PlayerConfig { dsd: DsdMode::Dop }));
+        let seen = dop_reopen_rates(
+            "dopcarrier",
+            Some(PlayerConfig {
+                dsd: DsdMode::Dop,
+                // Left off deliberately: DoP must switch the device regardless,
+                // so this also pins that the DoP path does not depend on the
+                // general native-rate flag being set.
+                native_rate: false,
+            }),
+        );
         assert!(
             seen.contains(&176_400),
             "the device was never driven at the 176.4 kHz DoP carrier; reopen \
@@ -830,6 +875,107 @@ mod tests {
         assert!(
             !seen.contains(&176_400),
             "the default config put a DoP carrier on the device: {seen:?}"
+        );
+    }
+    /// A one-track PCM library at `rate`, so a test can put a device and a track
+    /// at deliberately different rates.
+    fn pcm_library(dir: &PathBuf, rate: u32) -> Arc<Library> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("a.wav"), wav(rate, rate * 2)).unwrap(); // 2 s
+        Arc::new(Library::scan(dir).unwrap())
+    }
+
+    /// Play a one-track PCM library at `track_rate` on a device opened at
+    /// `device_rate`, and return every rate the device was asked to reopen at.
+    fn pcm_reopen_rates(
+        tag: &str,
+        track_rate: u32,
+        device_rate: u32,
+        config: PlayerConfig,
+    ) -> Vec<u32> {
+        let dir = std::env::temp_dir().join(format!("sas_{tag}_{}", std::process::id()));
+        let lib = pcm_library(&dir, track_rate);
+        let (sink, reopens) = ReopenSink::new(device_rate, 2);
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn_with(
+            move || Ok(sink),
+            Arc::clone(&lib),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            config,
+        );
+        player.send(Command::PlayContext {
+            ids: vec![0],
+            start: 0,
+        });
+        assert!(
+            wait_until_decoding(&ev_rx),
+            "{tag}: the track never started decoding"
+        );
+        let seen = reopens.lock().expect("reopen log").clone();
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+        seen
+    }
+
+    /// With `native_rate`, a 44.1 kHz track moves a 48 kHz device to 44.1 kHz —
+    /// which is what takes the resampler out of the path and lets the deck
+    /// report the output as bit-perfect.
+    #[test]
+    fn native_rate_moves_the_device_to_the_tracks_rate() {
+        let seen = pcm_reopen_rates(
+            "nativeon",
+            44_100,
+            48_000,
+            PlayerConfig {
+                native_rate: true,
+                ..PlayerConfig::default()
+            },
+        );
+        assert!(
+            seen.contains(&44_100),
+            "the device was never moved to the track's 44.1 kHz; reopen \
+             requests were {seen:?}"
+        );
+    }
+
+    /// Without it — the default — the device is left where it is and the deck
+    /// resamples into it. Pins that the flag is what decides, not the rates.
+    #[test]
+    fn without_native_rate_the_device_is_left_alone() {
+        let seen = pcm_reopen_rates("nativeoff", 44_100, 48_000, PlayerConfig::default());
+        assert!(
+            seen.is_empty(),
+            "the default config reopened the device: {seen:?} — it should leave \
+             the device alone and let the deck resample"
+        );
+    }
+
+    /// **The assertion that makes `native_rate` safe to turn on**: when the
+    /// track and the device already agree, nothing is reopened.
+    ///
+    /// A reopen resyncs the deck and drops tracks primed against the old rate,
+    /// so if it fired on every track it would break the gap-free handover
+    /// throughout an album. Because consecutive tracks of an album share a rate,
+    /// the switch is attempted only at a genuine rate *change*, and the cost
+    /// falls on mixed-rate queues alone.
+    #[test]
+    fn native_rate_does_not_touch_the_device_when_the_rates_already_agree() {
+        let seen = pcm_reopen_rates(
+            "nativesame",
+            48_000,
+            48_000,
+            PlayerConfig {
+                native_rate: true,
+                ..PlayerConfig::default()
+            },
+        );
+        assert!(
+            seen.is_empty(),
+            "a track already at the device's rate caused a reopen ({seen:?}) — \
+             that would drop the preloads and break gapless inside an album"
         );
     }
 }
