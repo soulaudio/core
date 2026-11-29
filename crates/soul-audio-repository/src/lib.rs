@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 //! The sanctioned, caching, per-entity read API over a baked `.soulidx`.
 //!
 //! Nothing outside this crate should read the index directly — construct a
@@ -14,5 +14,10 @@ mod invalidate;
 mod repository;
 mod tracks;
 
+pub use albums::Albums;
+pub use artists::Artists;
 pub use cache::{BLOCK, CachedSource};
+pub use folders::Folders;
 pub use invalidate::Invalidate;
+pub use repository::Repository;
+pub use tracks::Tracks;

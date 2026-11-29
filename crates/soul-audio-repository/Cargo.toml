@@ -19,3 +19,6 @@ soul-audio-core = { path = "../soul-audio-core" }
 soul-audio-catalog = { path = "../soul-audio-catalog" }
 soul-audio-index = { path = "../soul-audio-index" }
 embedded-io = { workspace = true }
+
+[dev-dependencies]
+soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
