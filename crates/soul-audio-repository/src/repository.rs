@@ -50,6 +50,10 @@ impl<C: Catalog> Repository<C> {
 impl<S: SeekSource, const N: usize> Repository<IndexReader<CachedSource<S, N>>> {
     /// Open a `.soulidx` reader over `src`, read-through-cached by an
     /// `N`-frame block cache (`N = 0` is a zero-cost passthrough).
+    ///
+    /// The cache is an inline `N × 4 KiB` array (see [`CachedSource`]): a
+    /// large `N` (e.g. `N = 256` ≈ 1 MiB) must be heap- or static-allocated,
+    /// never held in a stack-local `Repository`, to avoid a stack overflow.
     #[inline]
     pub fn open(src: S) -> Self {
         Self::from_catalog(IndexReader::new(CachedSource::new(src)))

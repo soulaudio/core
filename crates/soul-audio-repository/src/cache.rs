@@ -23,7 +23,6 @@ pub(crate) struct BlockCache<const N: usize> {
     tags: [Tag; N],
     hand: usize,
     generation: u32,
-    hits: u64,
     misses: u64,
 }
 
@@ -39,7 +38,6 @@ impl<const N: usize> BlockCache<N> {
             }; N],
             hand: 0,
             generation: 1,
-            hits: 0,
             misses: 0,
         }
     }
@@ -48,12 +46,11 @@ impl<const N: usize> BlockCache<N> {
         self.tags[i].valid && self.tags[i].generation == self.generation
     }
 
-    /// Looks up `block`. On a hit, sets the frame's ref-bit and counts a hit.
+    /// Looks up `block`. On a hit, sets the frame's ref-bit.
     pub fn get(&mut self, block: u64) -> Option<&[u8; BLOCK]> {
         for i in 0..N {
             if self.live(i) && self.tags[i].block == block {
                 self.tags[i].refbit = true;
-                self.hits += 1;
                 return Some(&self.frames[i]);
             }
         }
@@ -115,11 +112,6 @@ impl<const N: usize> BlockCache<N> {
     }
 
     #[allow(dead_code)]
-    pub fn hits(&self) -> u64 {
-        self.hits
-    }
-
-    #[allow(dead_code)]
     pub fn misses(&self) -> u64 {
         self.misses
     }
@@ -133,6 +125,11 @@ use soul_audio_core::SeekSource;
 ///
 /// `N == 0` is a zero-cost passthrough: reads go straight to `inner` with no
 /// copy through the cache (a `BlockCache<0>` has no frames to serve from).
+///
+/// The cache holds an inline `N × 4 KiB` frame array (`BlockCache<N>` is not
+/// heap-backed). A large `N` (e.g. `N = 256` ≈ 1 MiB) must be heap- or
+/// static-allocated — never stack-allocated as a local — to avoid a stack
+/// overflow.
 pub struct CachedSource<S, const N: usize> {
     inner: S,
     pos: u64,
@@ -175,6 +172,11 @@ impl<S: SeekSource, const N: usize> Seek for CachedSource<S, N> {
 }
 
 impl<S: SeekSource, const N: usize> Read for CachedSource<S, N> {
+    /// Assumes in-bounds reads, as [`IndexReader`](soul_audio_index::IndexReader)
+    /// guarantees by bounds-checking every access: a block fill zero-pads a
+    /// partial final block's tail, and a read extending past EOF returns a
+    /// fully-populated (zero-padded) buffer rather than a short count —
+    /// correct for the catalog reader, but not general `Read`-EOF semantics.
     fn read(&mut self, out: &mut [u8]) -> Result<usize, S::Error> {
         if N == 0 || out.is_empty() {
             self.inner.seek(SeekFrom::Start(self.pos))?;
@@ -210,7 +212,10 @@ impl<S: SeekSource, const N: usize> crate::Invalidate for CachedSource<S, N> {
         self.cache.invalidate_all();
     }
     fn invalidate_range(&mut self, lo: u64, hi: u64) {
-        self.cache.invalidate_range(lo, hi);
+        // `Invalidate::invalidate_range` is documented in bytes; `BlockCache`
+        // matches on block index, so convert before forwarding.
+        self.cache
+            .invalidate_range(lo / BLOCK as u64, hi / BLOCK as u64);
     }
 }
 
