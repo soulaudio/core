@@ -2453,6 +2453,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "soul-audio-repository"
+version = "0.1.0"
+dependencies = [
+ "embedded-io 0.6.1",
+ "soul-audio-catalog",
+ "soul-audio-core",
+ "soul-audio-index",
+]
+
+[[package]]
 name = "soul-audio-service"
 version = "0.1.0"
 dependencies = [
