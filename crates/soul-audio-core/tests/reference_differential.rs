@@ -148,6 +148,20 @@ const FORMATS: &[Fmt] = &[
         default_bin: "ffmpeg",
         decode_ref: ref_ffmpeg,
     },
+    // Opus decodes through core's `open_seekable`, including **multichannel**
+    // (mapping family 1), so unlike Vorbis it belongs in this suite. The RFC
+    // 8251 vectors in `tests/opus_conformance.rs` are the bit-exactness gate for
+    // the mono/stereo core; this covers whole files, and in particular the 5.1
+    // channel mapping those vectors do not exercise at all.
+    Fmt {
+        name: "Opus",
+        ext: "opus",
+        codec: Some("opus"),
+        exact: Exactness::Snr(50.0),
+        bin_env: "FFMPEG_BIN",
+        default_bin: "ffmpeg",
+        decode_ref: ref_ffmpeg_libopus,
+    },
 ];
 
 /// **Every reference invocation must write only to `out`.** The rule is here
@@ -208,6 +222,32 @@ fn ref_ffmpeg(bin: &str, inp: &Path, out: &Path) {
         .status()
         .expect("spawn reference ffmpeg");
     assert!(st.success(), "reference ffmpeg failed on {}", inp.display());
+}
+
+/// Decode `inp` with **libopus specifically**, not ffmpeg's native Opus decoder.
+///
+/// This distinction is not pedantry, it is the difference between a meaningful
+/// bound and a false failure, and it was measured: on a 5.1 Opus file our decode
+/// scores **87 dB** against libopus on the LFE channel and **24 dB** against
+/// ffmpeg's native decoder, on the same bytes. Whole-file: 79.8 dB vs 31.9 dB.
+/// Comparing against the native decoder would have reported a decoder bug that
+/// does not exist — and the repo already knew to prefer libopus for the
+/// mode-switch golden (`soul-audio-core/testdata/README.md`); this pins it in
+/// code for every Opus file the suite sees.
+fn ref_ffmpeg_libopus(bin: &str, inp: &Path, out: &Path) {
+    let st = Command::new(bin)
+        .args(["-v", "error", "-y", "-c:a", "libopus", "-i"])
+        .arg(inp)
+        .args(["-map", "0:a:0", "-c:a", "pcm_s24le", "-f", "wav"])
+        .arg(out)
+        .status()
+        .expect("spawn reference ffmpeg (libopus)");
+    assert!(
+        st.success(),
+        "reference libopus decode failed on {} — is this ffmpeg built with \
+         --enable-libopus?",
+        inp.display()
+    );
 }
 
 /// The sibling `ffprobe` path for an `ffmpeg` path (`.../ffmpeg[.exe]` →

@@ -16,11 +16,23 @@
 //! FFMPEG_BIN=/path/ffmpeg cargo test -p soul-audio-desktop \
 //!   --test vorbis_conformance -- --ignored --nocapture
 //! ```
+//!
+//! # Multichannel
+//!
+//! Point `CONFORMANCE_CORPUS_DIR` at `testdata/generate-codec-matrix.sh`'s
+//! output for 5.1 and quad coverage. Those need the channel-order reconciliation
+//! in `reorder_to_wave` below: Vorbis orders multichannel streams by mapping
+//! family 1 (centre *second*, LFE last) and ffmpeg writes WAVE order, so before
+//! that was handled a 5.1 file scored **0.0 dB** with every channel in fact
+//! correct — it now scores 80.5 dB, and the committed stereo fixtures are
+//! unchanged to the decimal, since the permutation is a no-op below three
+//! channels.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use soul_audio_core::Decoder;
+use soul_audio_core::channels::ChannelLayout;
 use soul_audio_desktop::open_track;
 
 /// Compliant Vorbis decodes sit far above this vs ffmpeg; a defect collapses
@@ -179,6 +191,8 @@ fn decode_ours(path: &Path) -> Vec<i32> {
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
             let mut dec = open_track(&path).expect("open_track");
+            let ch = usize::from(dec.stream_info().channels).max(1);
+            let layout = dec.channel_layout();
             let mut out = Vec::new();
             let mut buf = [0i32; 8192];
             loop {
@@ -188,11 +202,56 @@ fn decode_ours(path: &Path) -> Vec<i32> {
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            out
+            reorder_to_wave(out, ch, layout)
         })
         .expect("spawn decode thread")
         .join()
         .expect("decode thread panicked")
+}
+
+/// Permute interleaved samples from the decoder's **declared** channel order
+/// into WAVEFORMATEXTENSIBLE order, which is what ffmpeg writes into a WAV.
+///
+/// Vorbis (and Opus) order multichannel streams by mapping family 1 — centre
+/// *second*, LFE last (`L C R Ls Rs LFE`) — while a reference WAV is
+/// `L R C LFE Ls Rs`. Without this the comparison is a permutation mismatch
+/// rather than a decode check: a 5.1 Vorbis file scored **0.0 dB** while every
+/// one of its six channels matched the reference at ~80 dB once the order was
+/// reconciled.
+///
+/// The permutation comes from what the decoder declares, not a per-format
+/// table, so a decoder that reports its order honestly is checked correctly and
+/// one that reports it *wrongly* still fails (its samples land in the wrong
+/// slots). Mirrors `reorder_to_wave` in
+/// `soul-audio-core/tests/reference_differential.rs`; duplicated rather than
+/// shared because exposing it from the library would be public API added for a
+/// test's convenience.
+fn reorder_to_wave(samples: Vec<i32>, channels: usize, layout: Option<ChannelLayout>) -> Vec<i32> {
+    if channels < 3 {
+        return samples; // mono/stereo: no ordering to disagree about
+    }
+    let (Some(ours), Some(wave)) = (layout, ChannelLayout::standard(channels as u16)) else {
+        return samples;
+    };
+    if ours.speakers() == wave.speakers() {
+        return samples;
+    }
+    let mut pick = Vec::with_capacity(channels);
+    for &spk in wave.speakers() {
+        match ours.speakers().iter().position(|&s| s == spk) {
+            Some(i) => pick.push(i),
+            // Not permutations of one another: comparing would be meaningless,
+            // so leave the samples alone and let the mismatch be reported.
+            None => return samples,
+        }
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for frame in samples.chunks_exact(channels) {
+        for &i in &pick {
+            out.push(frame[i]);
+        }
+    }
+    out
 }
 
 fn assert_vorbis_conforms(bin: &str, path: &Path) {
