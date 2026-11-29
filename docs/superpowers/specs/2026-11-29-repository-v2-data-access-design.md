@@ -111,3 +111,4 @@ v2 makes the repository **actually be the layer**: the single, enforced, sealed 
 ## 8. Open items
 - WS5 exact sealing mechanism (feature-gate vs constructor token) — decide against the real `IndexReader::new` at implementation.
 - WS6 start gated on artwork-branch coordination.
+- **WS3 header-reparse (surfaced in WS1 final review):** `IndexReader::new` parses the header/section table once; `invalidate()` only drops the block cache and never re-parses. So a member re-baked with a changed track count / section layout is **not** picked up by `invalidate()` alone — only record *content* bytes refresh. WS3's rescan unit-of-work must therefore **reconstruct/reopen the reader on a structural rescan** (not rely on `invalidate()`), or `IndexReader::invalidate` must be extended to re-parse the header. `MultiCatalog::invalidate` is correct for its content-refresh + memo-rebuild contract; this is the index layer's limitation. Decide the mechanism when building WS3.
