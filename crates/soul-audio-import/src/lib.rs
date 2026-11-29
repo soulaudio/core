@@ -799,6 +799,53 @@ pub fn bake(root: &Path) -> std::io::Result<Vec<u8>> {
     Ok(soul_audio_index::build::write_index(&scan(root)?)?)
 }
 
+/// Bake an already-built (and possibly caller-mutated, e.g. loudness-stamped)
+/// `CatalogInput` to `.soulidx` bytes. The `CatalogInput`-first counterpart of
+/// [`bake`], for callers that scanned incrementally and hold the input already.
+pub fn bake_input(input: &CatalogInput) -> std::io::Result<Vec<u8>> {
+    Ok(soul_audio_index::build::write_index(input)?)
+}
+
+#[cfg(test)]
+mod bake_input_tests {
+    use super::*;
+    use soul_audio_catalog::Catalog;
+
+    /// A fresh temp dir holding two real tagged fixtures (copied, not
+    /// written from scratch — mirrors `uid_tests::lib`).
+    fn fixture_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("import-bake-input-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        for (i, f) in ["tagged.flac", "arted.flac"].iter().enumerate() {
+            std::fs::copy(data.join(f), dir.join(format!("{i:02}.flac"))).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn bake_input_matches_bake_byte_for_byte_and_reads_back() {
+        let root = fixture_root("parity");
+
+        let input = scan(&root).expect("scan");
+        let via_input = bake_input(&input).expect("bake_input");
+        let via_root = bake(&root).expect("bake");
+
+        assert_eq!(
+            via_input, via_root,
+            "bake_input(&scan(root)?) must equal bake(root) byte-for-byte: \
+             same CatalogInput through the same baker"
+        );
+
+        let rdr = soul_audio_index::IndexReader::new(soul_audio_core::SliceSource::new(&via_input));
+        assert_eq!(rdr.track_count(), 2, "both fixtures baked into the index");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 // ── Incremental, parallel scan ───────────────────────────────────────────────
 
 /// A file's change-detection identity: modification time + size. Cheap to `stat`
