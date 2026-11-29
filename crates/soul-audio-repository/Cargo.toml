@@ -1,0 +1,21 @@
+[package]
+name = "soul-audio-repository"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "no_std sanctioned caching, per-entity read API over the .soulidx catalog (the only way to read the index). See docs/superpowers/specs/2026-11-29-soulidx-repository-design.md."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+alloc = ["soul-audio-index/alloc"]
+std = ["alloc"]
+
+[dependencies]
+soul-audio-core = { path = "../soul-audio-core" }
+soul-audio-catalog = { path = "../soul-audio-catalog" }
+soul-audio-index = { path = "../soul-audio-index" }
+embedded-io = { workspace = true }

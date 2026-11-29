@@ -1,0 +1,1 @@
+//! Artists entity slice.
