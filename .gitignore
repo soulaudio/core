@@ -27,3 +27,7 @@
 # — reference-encoder output for the reference-differential sweep, reproducible
 # on demand, never committed.
 /testdata/codec-matrix-local/
+# Generated tag-writer matrix (testdata/generate-tag-matrix.py) — mutagen- and
+# ffmpeg-written tags plus the manifest of what was written, reproducible on
+# demand, never committed.
+/testdata/tag-matrix-local/

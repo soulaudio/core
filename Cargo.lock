@@ -2484,6 +2484,7 @@ dependencies = [
  "embedded-io 0.6.1",
  "embedded-io-adapters",
  "lofty",
+ "serde_json",
  "soul-audio-core",
 ]
 
