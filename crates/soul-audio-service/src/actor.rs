@@ -148,7 +148,6 @@ fn pump_thread<K, Mk, Ev>(
             .expect("spawn loader thread")
     };
 
-    let mut volume: f32 = 1.0;
     // Consecutive failed opens, reset by any success. Bounds the skip-on-failure
     // walk below so a queue of entirely unplayable files terminates instead of
     // cycling forever.
@@ -173,11 +172,6 @@ fn pump_thread<K, Mk, Ev>(
                     if matches!(cmd, Command::PlayContext { .. }) {
                         failed_ids.clear();
                         failed_opens = 0;
-                    }
-                    if let Command::SetVolume(v) = cmd {
-                        // Clamp at intake so projected `Tick.volume` matches what
-                        // `Deck::set_volume` actually applies (0.0..=1.0).
-                        volume = v.clamp(0.0, 1.0);
                     }
                     seed = seed.wrapping_add(SEED_STEP);
                     if let Err(e) = apply_command(&mut player, cmd, seed) {
@@ -267,7 +261,7 @@ fn pump_thread<K, Mk, Ev>(
 
         // 4. Emit throttled state (immediately on change, else ~8 Hz).
         if changed || last_tick.elapsed() >= tick_every {
-            on_event(Event::Tick(project_tick(&player, volume)));
+            on_event(Event::Tick(project_tick(&player)));
             on_event(Event::Queue(project_queue(&player)));
             last_tick = Instant::now();
         }

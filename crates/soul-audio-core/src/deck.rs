@@ -715,6 +715,19 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<
         self.sink.set_volume(v);
     }
 
+    /// The volume the deck is **actually applying**, after the clamping and
+    /// NaN-refusal in [`set_volume`](Self::set_volume).
+    ///
+    /// A caller that wants to display the volume must ask, not predict. The
+    /// alternative — recomputing `requested.clamp(0.0, 1.0)` at the call site —
+    /// looks equivalent and is not: it disagrees for NaN, which `clamp` passes
+    /// through and this deck refuses. The desktop service made exactly that
+    /// prediction and so reported a volume the audio never had.
+    #[must_use]
+    pub const fn volume(&self) -> f32 {
+        self.volume
+    }
+
     /// Set the ReplayGain, in dB, for **everything the deck is holding**: the
     /// deck-wide default that later plain [`load`](Self::load)/
     /// [`preload`](Self::preload) calls inherit, *and* the current track and
@@ -1900,8 +1913,10 @@ mod tests {
         let mut deck: Deck<_, ConstDecoder, 1> = Deck::new(sink, Quality::Fast);
         deck.set_volume(0.5);
         assert_eq!(deck.sink().last_volume, Some(0.5));
+        assert_eq!(deck.volume(), 0.5, "and reports what it applied");
         deck.set_volume(1.5);
         assert_eq!(deck.sink().last_volume, Some(1.0), "clamped to 1.0");
+        assert_eq!(deck.volume(), 1.0, "reports the clamped figure, not 1.5");
         deck.set_volume(-0.5);
         assert_eq!(deck.sink().last_volume, Some(0.0), "clamped to 0.0");
 
@@ -1915,6 +1930,12 @@ mod tests {
             deck.sink().last_volume,
             Some(0.0),
             "a NaN volume must leave the sink's volume untouched"
+        );
+        assert_eq!(
+            deck.volume(),
+            0.0,
+            "and `volume()` must keep reporting the volume in force — a caller \
+             that predicts `requested.clamp(0.0, 1.0)` instead gets NaN here"
         );
         // Infinities are ordinary out-of-range values: clamp handles those.
         deck.set_volume(f32::INFINITY);
