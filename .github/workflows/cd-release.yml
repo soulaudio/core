@@ -28,7 +28,7 @@ jobs:
         run: cargo xtask ci
 
       - name: Generate SBOM (CycloneDX)
-        uses: anchore/sbom-action@v0.24.3
+        uses: anchore/sbom-action@v0.24.4
         with:
           format: cyclonedx-json
           output-file: soul-audio-core.cdx.json
