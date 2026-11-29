@@ -13,3 +13,5 @@ mod folders;
 mod invalidate;
 mod repository;
 mod tracks;
+
+pub use cache::{BLOCK, CachedSource};
