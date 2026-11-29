@@ -11,38 +11,39 @@
 //! Hybrid (lossy), float, DSD, and the `wvc`/`wvx` correction/extension streams
 //! are out of scope and decline as [`DecodeError::Unsupported`].
 //!
-//! **Block-size limit, and it depends on the encoder.** A sub-block's samples
-//! are staged in the caller's buffer, bounded by [`MAX_BLOCK_PCM`] (65 536 i32
-//! slots), so a file is declined at construction when
-//! `block_samples × sub-block channels > 65 536`. A sub-block carries at most
-//! two channels, which is why *multichannel* files are unaffected — a 5.1 frame
-//! is six channels' worth of ≤2-channel sub-blocks, each well inside the cap.
+//! **Block-size limit: the caller's buffer, and nothing smaller.** A sub-block
+//! is staged in `pcm[0..block_samples × sub-block channels]`, so that is the
+//! only bound a mono/stereo stream faces — with `decoder_scratch_len()` on
+//! desktop (327 680 i32) a stereo block may be 163 840 frames, 0.85 s even at
+//! 192 kHz. Multichannel is bounded tighter, because a >2-channel frame needs
+//! two regions: ≤2-channel sub-blocks are staged below [`MAX_BLOCK_PCM`] and
+//! interleaved into the output region above it, so its sub-blocks must fit
+//! `block_samples·2 ≤ 65 536` *and* the assembled frame must fit above the
+//! split. Encoders emit ~0.25–0.5 s blocks, so that is not a limit real files
+//! reach.
 //!
-//! What this excludes, measured:
+//! This is the shape of #170, and worth keeping in mind when reading any
+//! "unsupported" in a decoder. The 65 536 slots were a real constraint applied
+//! in the wrong place: every sub-block was held to the multichannel *split
+//! point*, including in streams that never use the region above it. The effect
+//! was that whether a hi-res file played depended on which encoder made it —
+//! the reference `wavpack` CLI picks ~0.25 s blocks and worked at every rate,
+//! while ffmpeg picks ~0.5 s and so produced 96 000-slot blocks that were
+//! declined for 192 kHz stereo and mono. Same format, same rate, same content;
+//! one of them simply did not exist as far as the player was concerned.
+//! `tests/wavpack_hires.rs` holds both ffmpeg cases bit-exact.
 //!
-//! | encoder | blocks | result |
-//! |---|---|---|
-//! | reference `wavpack` CLI | ~0.25 s (11 025 at 44.1 kHz, 24 000 at 192 kHz) | **decodes at every rate**, incl. 192 kHz stereo |
-//! | ffmpeg / libavcodec | ~0.5 s (22 050 at 44.1 kHz, 48 000 at 96 kHz) | **stereo above 48 kHz and mono above 96 kHz are declined** |
+//! The embedded profile still declines them, and that is not the same bug: its
+//! staging buffer is 65 536 i32 of SRAM, a 96 000-slot block does not fit, and
+//! `Unsupported` is the honest answer. That arm of `wavpack_hires.rs` asserts
+//! it, so the claim cannot quietly stop being true.
 //!
-//! So this is an interop gap with one encoder's output rather than "hi-res is
-//! unsupported": files from WavPack's own tooling are fine, and
-//! ffmpeg-transcoded 88.2/96/176.4/192 kHz stereo is not. It is the same
-//! rate-scaled-block-versus-fixed-cap shape as the FLAC hi-res bug, and unlike
-//! FLAC it is not a one-line ceiling:
-//! `MAX_BLOCK_PCM` is a *layout* constant here (it is the staging/output split
-//! point), and raising it would multiply every caller's scratch requirement,
-//! including the DAP's. Planning the regions per stream — from the header's
-//! declared `block_samples`, as `formats::flac` now does — is the fix; it needs
-//! a decision about the embedded budget, so it is tracked in #170 rather than
-//! rushed.
-//! `tests/seek_corpus.rs` reports such a file as `DECLINED`. Note the
-//! distinction: a single *block* carries at most 2 channels and
-//! [`WavpackDecoder::decode_block`] declines more, which is the format's own
-//! structure — it is not a limit on the file's channel count. (This paragraph
-//! said "mono + stereo … >2-channel block stitching out of scope" long after
-//! the stitching landed; the header is the first thing a reader believes, so it
-//! is worth keeping true.)
+//! Note the distinction a reader is likely to want: a single *block* carries at
+//! most 2 channels and [`WavpackDecoder::decode_block`] declines more, which is
+//! the format's own structure — it is not a limit on the file's channel count.
+//! (This paragraph said "mono + stereo … >2-channel block stitching out of
+//! scope" long after the stitching landed; the header is the first thing a
+//! reader believes, so it is worth keeping true.)
 //!
 //! Seeking rewinds and decode-discards forward (a block-index scan would make
 //! it O(log n) — a follow-up); `total_frames` comes from the stream header.
@@ -98,12 +99,17 @@ const ID_WV_BITSTREAM: u8 = 0x0a;
 const ID_CHANNEL_INFO: u8 = 0x0d;
 
 const MAX_TERMS: usize = 16;
-/// Largest decoded block we buffer: `block_samples × channels` interleaved i32.
-/// Covers the common ~0.5–1 s blocks encoders emit (ffmpeg uses 22050 stereo /
-/// 44100 mono); a larger block declines as `Unsupported`. This is also the
-/// minimum length the caller-provided block-staging storage (`P`, see
-/// [`WavpackDecoder::new_in`]) must meet — [`crate::dispatch::decoder_scratch_len`]
-/// exposes it without hardcoding.
+/// The staging/output **split point** in the caller's buffer, and the minimum
+/// length that buffer may have (see [`WavpackDecoder::new_in`];
+/// [`crate::dispatch::decoder_scratch_len`] exposes it without hardcoding).
+///
+/// `pcm[0..MAX_BLOCK_PCM]` stages one ≤2-channel sub-block; `pcm[MAX_BLOCK_PCM..]`
+/// holds the interleaved frame a *multichannel* stream assembles from several of
+/// them. A mono/stereo stream decodes in place and never touches the region
+/// above the split, so it is bounded by the buffer's real length rather than by
+/// this constant — which is the whole of #170: treating a layout boundary as if
+/// it were the decoder's block-size capability declined ordinary ffmpeg-encoded
+/// 192 kHz files. Only the multichannel path may read this as a capacity.
 pub const MAX_BLOCK_PCM: usize = 65536;
 
 /// Largest channel count the decoder assembles. Desktop supports multichannel
@@ -868,8 +874,29 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
             let int32 = flags & FLAG_INT32_DATA != 0;
             let joint = flags & FLAG_JOINT_STEREO != 0;
 
+            // Samples this block *decodes* — one channel's worth for a mono or
+            // false-stereo block, two for real stereo.
             let n_samples = block_samples as usize * if decode_mono { 1 } else { 2 };
-            if n_samples > MAX_BLOCK_PCM {
+            // Slots it *occupies*, which is what the buffer has to hold. These
+            // differ for exactly one case, and it matters: a FALSE_STEREO block
+            // decodes one channel and then duplicates it to two in place, so it
+            // writes `block_samples·2` while decoding only `block_samples`.
+            //
+            // Bounding on the decoded count was an out-of-bounds panic rather
+            // than a declined file. Under `embedded-profile` the staging buffer
+            // is exactly 65 536, so any false-stereo block between 32 769 and
+            // 65 536 frames passed the check and then indexed past the end —
+            // `wavpack --blocksize=40000` produces one, and on the DAP that is a
+            // dead player mid-album, not an error message. On desktop the
+            // surplus landed in the (unused, for a stereo stream) multichannel
+            // output region, so it went unnoticed.
+            //
+            // The bound is the storage the caller actually provided, not the
+            // multichannel split point: a mono/stereo stream never writes above
+            // the split. A multichannel frame does, and is bounded separately in
+            // `decode_block`.
+            let slots = block_samples as usize * out_channels;
+            if slots > self.pcm.as_ref().len() {
                 return Err(DecodeError::Unsupported);
             }
 
@@ -1150,7 +1177,18 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
         }
         let bsamp = first.block_samples;
         let out_len = bsamp * total;
+        // Two separate bounds, and both are load-bearing here. The output region
+        // must fit above the split...
         if MAX_BLOCK_PCM + out_len > self.pcm.as_ref().len() {
+            return Err(DecodeError::Unsupported);
+        }
+        // ...and each ≤2-channel sub-block must fit *below* it, since
+        // `interleave_subblock` splits the buffer there and reads
+        // `scratch[i·sub_ch + c]` for `i < bsamp`. `decode_subblock` bounds a
+        // block by the whole buffer (which is right for mono/stereo), so
+        // without this a multichannel frame with a large `block_samples` could
+        // stage past the split and then index out of the staging half.
+        if bsamp * 2 > MAX_BLOCK_PCM {
             return Err(DecodeError::Unsupported);
         }
 

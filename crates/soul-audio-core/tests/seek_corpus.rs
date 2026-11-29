@@ -29,12 +29,16 @@
 //! looks in `testdata/seek-corpus-local/` by default, or `SEEK_CORPUS`.
 //!
 //! Current coverage: 45 files — 5 rates (8 kHz … 192 kHz) × 3 channel counts ×
-//! FLAC/WavPack/ALAC — giving **462 bit-exact seeks**, and 3 files declined at
-//! open. The declines are the WavPack block limit tracked in #170: a sub-block
-//! carrying `block_samples × channels > 65 536` is refused, which for
-//! ffmpeg-encoded files means stereo above 48 kHz and mono above 96 kHz. The
-//! sweep is what notices it, and now demonstrates the rule rather than citing
-//! it.
+//! FLAC/WavPack/ALAC — giving **495 bit-exact seeks**, with nothing declined at
+//! open.
+//!
+//! It was 462 seeks and 3 declines until #170 was fixed. Those three were
+//! ffmpeg-encoded hi-res WavPack, refused because every sub-block was held to
+//! the decoder's multichannel staging/output split point rather than to the
+//! buffer it actually had. That they now *seek* bit-exactly, and not merely
+//! open, is the useful part: 33 new seeks across blocks four times larger than
+//! anything previously exercised, each checked against a linear decode of the
+//! same file.
 //!
 //! It also found its own blind spot. The first version of the generator passed
 //! `-sample_fmt s16` to every encoder, but ffmpeg's wavpack and alac accept
