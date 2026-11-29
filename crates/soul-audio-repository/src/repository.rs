@@ -45,6 +45,19 @@ impl<C: Catalog> Repository<C> {
     pub fn folders(&self) -> Folders<'_, C> {
         Folders::new(&self.cat)
     }
+
+    /// Borrow the underlying catalog. The read surface is the slice accessors
+    /// (`tracks`/`albums`/…); this escape hatch exists for std consumers whose
+    /// projections need the full `Catalog` trait (e.g. `resolve_str`,
+    /// `genre_name`, ordered iteration) or a concrete aggregate's inherent
+    /// methods. Still goes through the Repository — the point of the seal is
+    /// that no reader is *constructed* outside this crate, not that every read
+    /// is a slice call.
+    #[inline]
+    #[must_use]
+    pub fn catalog(&self) -> &C {
+        &self.cat
+    }
 }
 
 impl<S: SeekSource, const N: usize> Repository<IndexReader<CachedSource<S, N>>> {
