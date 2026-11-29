@@ -14,8 +14,9 @@ soul-audio-repository = { path = "../soul-audio-repository", features = ["std"] 
 soul-audio-multicatalog = { path = "../soul-audio-multicatalog" }
 soul-audio-catalog = { path = "../soul-audio-catalog", features = ["std"] }
 soul-audio-playlist = { path = "../soul-audio-playlist" }
+soul-audio-import = { path = "../soul-audio-import" }
 embedded-io-adapters = { workspace = true, features = ["std"] }
+anyhow = "1"
 
 [dev-dependencies]
-soul-audio-import = { path = "../soul-audio-import" }
 soul-audio-index = { path = "../soul-audio-index", features = ["build"] }

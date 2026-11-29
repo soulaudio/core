@@ -2409,6 +2409,7 @@ dependencies = [
 name = "soul-audio-library"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "embedded-io-adapters",
  "soul-audio-catalog",
  "soul-audio-import",

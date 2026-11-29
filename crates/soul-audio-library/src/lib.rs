@@ -4,7 +4,7 @@
 //! `IndexReader` is constructed outside this crate.
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
@@ -106,6 +106,39 @@ impl Library {
             source_uids,
             catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
         }
+    }
+
+    /// Scan + bake a single watched folder, read back through the shared
+    /// index, the `N = 1` case of [`scan_many`](Self::scan_many).
+    pub fn scan(root: &Path) -> anyhow::Result<Library> {
+        Self::scan_many(&[root.to_owned()])
+    }
+
+    /// Scan + bake each watched folder (folder-isolation, tag reading, every
+    /// supported format, all the importer's, shared with the DAP) via
+    /// [`soul_audio_import::bake`], reading each back through the sanctioned
+    /// `CachedSource` reader and aggregating them into one
+    /// `Repository<MultiCatalog>`. Robustness (unreadable tags degrade,
+    /// unreadable subdirs skip, symlink cycles terminate, only an unreadable
+    /// root errors) is the importer's. Errors if any root fails to scan.
+    pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        for root in roots {
+            let bytes: IndexBlob = soul_audio_import::bake(root)?.into();
+            let reader = reader_for(bytes);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
+            members.push(Box::new(reader));
+        }
+        Ok(Library {
+            roots: roots.to_vec(),
+            counts,
+            source_uids,
+            catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+        })
     }
 
     #[must_use]
@@ -457,6 +490,35 @@ mod tests {
         v.extend_from_slice(&data_len.to_le_bytes());
         v.resize(v.len() + data_len as usize, 0);
         v
+    }
+
+    #[test]
+    fn scan_many_scans_and_bakes_real_roots_and_aggregates_their_counts() {
+        let root_a = tmpdir("ws3_scan_many_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root_a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("ws3_scan_many_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let lib = Library::scan_many(&[root_a.clone(), root_b.clone()]).unwrap();
+
+        assert_eq!(lib.len(), 3);
+        assert_eq!(
+            lib.source_counts(),
+            vec![(root_a.clone(), 2), (root_b.clone(), 1)]
+        );
+        assert_eq!(lib.roots(), [root_a, root_b].as_slice());
+    }
+
+    #[test]
+    fn scan_scans_a_single_root_the_same_as_scan_many_with_one_root() {
+        let root = tmpdir("ws3_scan_single");
+        std::fs::write(root.join("only.wav"), wav(48_000, 48_000)).unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.source_counts(), vec![(root, 1)]);
     }
 
     #[test]
