@@ -1151,3 +1151,12 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         Ok(get_id(&b, self.w))
     }
 }
+
+impl<S: soul_audio_catalog::Invalidate> soul_audio_catalog::Invalidate for IndexReader<S> {
+    fn invalidate_all(&mut self) {
+        self.src.get_mut().invalidate_all();
+    }
+    fn invalidate_range(&mut self, lo: u64, hi: u64) {
+        self.src.get_mut().invalidate_range(lo, hi);
+    }
+}

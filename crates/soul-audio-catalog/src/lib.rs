@@ -20,8 +20,10 @@
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
 
+mod invalidate;
 mod side;
 mod track_ref;
+pub use invalidate::Invalidate;
 pub use side::{ImageFormat, InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
 pub use track_ref::{ParseRefError, TRACK_REF_MAX_LEN, TrackRef, parse_hex16};
 

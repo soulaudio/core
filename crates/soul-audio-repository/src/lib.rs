@@ -15,3 +15,4 @@ mod repository;
 mod tracks;
 
 pub use cache::{BLOCK, CachedSource};
+pub use invalidate::Invalidate;
