@@ -362,12 +362,13 @@ Note: `read` may return fewer than `out.len()` only at true EOF; for `read_exact
 - Produces:
   - `pub trait Invalidate { fn invalidate_all(&mut self); fn invalidate_range(&mut self, lo: u64, hi: u64); }`
   - `impl<S: SeekSource, const N: usize> Invalidate for CachedSource<S, N>` → calls `self.cache.invalidate_*`.
-  - In `soul-audio-index`: `impl<S> IndexReader<S> { pub fn with_src_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R }` (borrows the inner `RefCell<S>`), **and** `impl<S: Invalidate> Invalidate for IndexReader<S>` forwarding via `with_src_mut`. (Add `Invalidate` as a `pub` trait in `soul-audio-catalog` so both crates can see it — or define it in `soul-audio-catalog` and re-export from repository. Decide: define in **`soul-audio-catalog`** to avoid a cycle, re-export as `soul_audio_repository::Invalidate`.)
-  - In `soul-audio-multicatalog`: `impl Invalidate for MultiCatalog` forwarding to each member (members are `Box<dyn Catalog + Send>`; make the member trait object `Catalog + Invalidate` or add `invalidate` to a member wrapper).
+  - In `soul-audio-index`: `impl<S: Invalidate> Invalidate for IndexReader<S>` forwarding directly to the inner source — the impl lives in the index crate so it can touch `self.src` directly: `fn invalidate_all(&mut self) { self.src.get_mut().invalidate_all() }` (and `invalidate_range` likewise). No extra accessor needed.
+  - `Invalidate` is defined in **`soul-audio-catalog`** (Kernel, no cycle; both `soul-audio-index` and `soul-audio-repository` already depend on it) and re-exported as `soul_audio_repository::Invalidate` (via `src/invalidate.rs` → `pub use soul_audio_catalog::Invalidate;`, surfaced by `lib.rs`).
+  - **MultiCatalog: NOT in v1.** `MultiCatalog` does NOT impl `Invalidate` in v1 (would require widening its `Member = Box<dyn Catalog + Send>` to carry `Invalidate`, a broad ripple). Desktop uses `N=0` (invalidate is a no-op there) and rebuilds its `Library` on re-bake, so it doesn't need `Repository::invalidate`. Only the firmware single-reader path needs real invalidation. Deferred to a later phase if the desktop cache is ever enabled.
 
-- [ ] Step 1–5 (TDD): test that `cs.invalidate_all()` makes a previously cached offset re-read after the backing array mutates (mutate via a custom test source that returns new bytes after a flag flip); `IndexReader::with_src_mut` reaches the source; `N=0` invalidate is a no-op. Implement, run, commit `feat(catalog,repository): Invalidate trait + reader/multicatalog forwards`.
+- [ ] Step 1–5 (TDD): test that `cs.invalidate_all()` makes a previously cached offset re-read after the backing bytes change (use a small custom test source that flips which buffer it serves after a flag, so the same offset yields new bytes); `IndexReader::with_src_mut` reaches the source; `IndexReader<CachedSource<_,0>>::invalidate_all()` is a no-op (N=0). Implement, run, commit `feat(catalog,index,repository): Invalidate trait + CachedSource/IndexReader forwards`.
 
-> Decision to finalize in-code: put `Invalidate` in `soul-audio-catalog` (Kernel, no cycle). If the `MultiCatalog` member object needs it, widen `Member` to `Box<dyn CatalogInvalidate + Send>` where `trait CatalogInvalidate: Catalog + Invalidate {}`.
+> Decisions finalized: `Invalidate` lives in `soul-audio-catalog` (Kernel, no cycle), re-exported as `soul_audio_repository::Invalidate`. Only `CachedSource` (repository) and `IndexReader<S: Invalidate>` (index, forwarding via `with_src_mut`) impl it in v1. `Repository`'s `invalidate`/`reset_source` are gated on `C: Invalidate` (Task 5), so `Repository<MultiCatalog>` simply lacks those methods — the slices work for any `C: Catalog`.
 
 ---
 
@@ -377,12 +378,12 @@ Note: `read` may return fewer than `out.len()` only at true EOF; for `read_exact
 
 **Interfaces:**
 - Consumes: `CachedSource` (T3), `Invalidate` (T4), `soul_audio_index::IndexReader`, `soul_audio_catalog::Catalog`.
-- Produces:
-  - `pub struct Repository<C: Catalog + Invalidate> { cat: C }`
-  - `impl<S: SeekSource, const N: usize> Repository<IndexReader<CachedSource<S, N>>> { pub fn open(src: S) -> Self }` — wraps `IndexReader::new(CachedSource::new(src))`.
-  - `impl<C: Catalog + Invalidate> Repository<C> { pub fn from_catalog(cat: C) -> Self; pub fn invalidate(&mut self) { self.cat.invalidate_all() } pub fn tracks(&self)->Tracks<'_,C>; pub fn albums(&self)->Albums<'_,C>; pub fn artists(&self)->Artists<'_,C>; pub fn folders(&self)->Folders<'_,C>; }`
-  - `reset_source` only on the single-reader `open` form: `pub fn reset_source(&mut self, src: S)` rebuilding the inner reader + invalidating.
-- [ ] Steps 1–5 (TDD): open over a baked fixture, `repo.tracks().count()` matches the fixture; `repo.invalidate()` compiles + no-ops at N=0, re-reads at N>0. Commit `feat(repository): Repository context with open/from_catalog/invalidate`.
+- Produces (impls SPLIT BY BOUND so slices work for any `Catalog` and invalidate only exists when `C: Invalidate`):
+  - `pub struct Repository<C: Catalog> { cat: C }`
+  - `impl<C: Catalog> Repository<C> { pub fn from_catalog(cat: C) -> Self; pub fn tracks(&self)->Tracks<'_,C>; pub fn albums(&self)->Albums<'_,C>; pub fn artists(&self)->Artists<'_,C>; pub fn folders(&self)->Folders<'_,C>; }`
+  - `impl<S: SeekSource, const N: usize> Repository<IndexReader<CachedSource<S, N>>> { pub fn open(src: S) -> Self // = from_catalog(IndexReader::new(CachedSource::new(src))); pub fn reset_source(&mut self, src: S) // rebuild inner reader }`
+  - `impl<C: Catalog + Invalidate> Repository<C> { pub fn invalidate(&mut self) { self.cat.invalidate_all() } }` — present only for Invalidate-capable catalogs (e.g. `IndexReader<CachedSource<_, N>>`); `Repository<MultiCatalog>` simply lacks `invalidate` in v1.
+- [ ] Steps 1–5 (TDD): open over a baked fixture (reuse `soul-audio-index`/`soul-audio-import` test bake helpers behind the `std` dev feature), `repo.tracks().count()` matches the fixture; `repo.invalidate()` compiles + no-ops at N=0. (Slices themselves are Tasks 6–9; Task 5 may stub `Tracks` etc. minimally or land after 6–9 — if the slice types don't exist yet, define empty `pub struct Tracks<'a, C>(&'a C);` placeholders here and flesh them out in 6–9.) Commit `feat(repository): Repository context with open/from_catalog/invalidate`.
 
 ---
 
