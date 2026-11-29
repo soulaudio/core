@@ -77,11 +77,19 @@ pub struct Library {
     catalog: Mutex<Repository<MultiCatalog>>,
 }
 
+// The desktop shares `Arc<Library>` across threads; guard that a future
+// non-Send/Sync catalog member can't silently break adoption.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Library>();
+};
+
 impl Library {
     /// Build from already-baked per-source blobs (no scan). Mirrors the app's
     /// `from_source_bytes` but routes every reader through `CachedSource`.
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
+        debug_assert_eq!(roots.len(), bytes.len(), "one baked index per root");
         let mut counts = Vec::with_capacity(bytes.len());
         let mut source_uids = Vec::with_capacity(bytes.len());
         let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
@@ -117,6 +125,19 @@ impl Library {
             .cloned()
             .zip(self.counts.iter().copied())
             .collect()
+    }
+
+    /// The configured source roots, one per aggregated source (index = compound-id source bits).
+    #[must_use]
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Per-source durable `source_uid`s, parallel to `roots`/`source_counts`. Keys durable
+    /// identity across rescans (a source's uid is stable even as its tracks renumber).
+    #[must_use]
+    pub fn source_uids(&self) -> &[u64] {
+        &self.source_uids
     }
 
     /// Read through the Repository under the lock. The closure receives the
@@ -340,6 +361,15 @@ mod tests {
         // read accessor reaches the aggregate through the Repository
         let total = lib.read(|repo| repo.catalog().track_count());
         assert_eq!(total, 8);
+    }
+
+    #[test]
+    fn roots_and_source_uids_are_parallel_to_source_counts() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let lib = Library::from_source_bytes(&roots, vec![blob(3, 1), blob(5, 2)]);
+        assert_eq!(lib.roots(), roots.as_slice());
+        assert_eq!(lib.source_uids().len(), 2);
+        assert_eq!(lib.source_uids().len(), lib.source_counts().len());
     }
 
     #[test]
