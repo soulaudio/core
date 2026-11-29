@@ -1,7 +1,101 @@
-//! Sanctioned desktop/server library data-access (read side). Owns the one
-//! `Repository<MultiCatalog>` the app reads through, built from per-source
-//! `.soulidx` blobs via the sanctioned `CachedSource` reader. No raw
-//! `IndexReader` is constructed outside this crate.
+//! The sanctioned library data-access surface for std consumers (desktop,
+//! server/CLI). This is the StdAdapter-tier sibling of
+//! [`soul-audio-repository`](soul_audio_repository): the repository stays
+//! `no_std` and read-only, so everything that needs `std` — scanning,
+//! baking, aggregating multiple sources, id/locator plumbing — lives here
+//! instead. [`Library`] owns the one `Repository<MultiCatalog>` the app
+//! reads through, built from per-source `.soulidx` blobs via the sanctioned
+//! `CachedSource` reader; no raw `IndexReader` is constructed outside the
+//! repository crate.
+//!
+//! # Read vs. write
+//!
+//! The crate is split along the same line as the rest of the data-access
+//! layer:
+//!
+//! - **Read**: [`Library::read`] hands a closure `&Repository<MultiCatalog>`
+//!   under the internal lock (`MultiCatalog` is `Send` but not `Sync`, so
+//!   `Library` serializes reads behind a `Mutex` and callers share
+//!   `Arc<Library>`). Use the repository's slices for per-entity reads, or
+//!   [`Repository::catalog`] when a projection needs the full `Catalog`
+//!   trait — e.g. building a view that groups tracks by album/artist/folder.
+//!   Id/locator helpers ([`Library::path_of`], [`Library::locate`],
+//!   [`Library::locator_of`], [`Library::resolve_locators`],
+//!   [`Library::resolve_playlist`], [`Library::duration_of`]) read the same
+//!   way, under the same lock.
+//! - **Write (unit-of-work)**: [`Library::scan`] / [`Library::scan_many`] /
+//!   [`Library::scan_many_incremental`] are the sanctioned way to populate a
+//!   `Library` from disk. Each scans the watched root(s), bakes the result
+//!   via [`soul_audio_import::bake`] / [`soul_audio_import::bake_input`]
+//!   (never a direct `soul-audio-index` dependency — that stays behind the
+//!   repository and the importer), and reads the baked bytes back through
+//!   the sanctioned `CachedSource` reader. [`Library::from_source_bytes`]
+//!   skips the scan and builds straight from already-baked per-source
+//!   blobs.
+//!
+//! # Rescan is reconstruction, not in-place invalidation
+//!
+//! A rescan does not mutate the existing `Repository`/`MultiCatalog` in
+//! place: `scan_many` and `scan_many_incremental` each build a **brand new**
+//! `Library` — fresh per-source readers over freshly baked bytes, wrapped in
+//! a fresh `MultiCatalog` and `Repository`. The caller swaps the old
+//! `Library` out for the new one (e.g. behind an `Arc`). This matters
+//! because `IndexReader` parses a source's header/section table once at
+//! construction; cache invalidation alone only refreshes block-cache
+//! *content*, never structural layout (track/album/artist counts, section
+//! offsets) — see [`soul-audio-repository`](soul_audio_repository) and the
+//! design spec for the header-reparse caveat. Reconstruction sidesteps that
+//! limitation entirely: a rescanned root always gets a freshly-parsed
+//! reader.
+//!
+//! [`Library::scan_many_incremental`] is the warm path: files unchanged
+//! since a prior [`soul_audio_import::ScanCache`] are reused rather than
+//! re-read, and the result ([`IncrementalBuild`]) carries back not just the
+//! new `library` but the updated per-root caches (persist them for the next
+//! warm startup), detected removals/skips, the re-baked bytes, and the
+//! full per-root [`RootScan`] (cache identity, moves, ghosts, relinks) the
+//! host needs to persist identity **before** publishing the new `Library`.
+//!
+//! # Examples
+//!
+//! Build from already-baked bytes and read a count through the repository:
+//!
+//! ```no_run
+//! use std::path::PathBuf;
+//! use soul_audio_library::Library;
+//! use soul_audio_catalog::Catalog;
+//!
+//! let bytes = std::fs::read("library.soulidx").unwrap().into();
+//! let lib = Library::from_source_bytes(&[PathBuf::from("/music")], vec![bytes]);
+//!
+//! let total = lib.read(|repo| repo.catalog().track_count());
+//! println!("{total} tracks");
+//! ```
+//!
+//! The incremental rescan shape (cold scan, no prior cache):
+//!
+//! ```no_run
+//! use std::collections::HashMap;
+//! use std::path::PathBuf;
+//! use std::sync::atomic::AtomicUsize;
+//! use soul_audio_library::Library;
+//!
+//! let roots = vec![PathBuf::from("/music")];
+//! let target = AtomicUsize::new(4); // live worker-count throttle, shared across roots
+//! let build = Library::scan_many_incremental(
+//!     &roots,
+//!     &[],                 // no prior ScanCache per root => a cold scan
+//!     4,                   // max worker threads
+//!     &target,
+//!     &mut |_progress| {}, // per-root ScanProgress callback
+//!     &HashMap::new(),     // audio_key -> LoudnessRec stamps, if any are known
+//! )?;
+//!
+//! // Persist `build.roots[i].cache` identity BEFORE swapping in the new
+//! // library — identity must survive a crash between bake and publish.
+//! let lib = build.library;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
