@@ -26,14 +26,47 @@
 //!
 //! ALAC and AAC share the `.m4a` container, so those two are told apart by the
 //! reference's `codec_name` (`ffprobe`). Committed `testdata/` fixtures are
-//! checked for every format whose reference is available; a real-music corpus is
-//! opt-in via `CONFORMANCE_CORPUS_DIR`. Run:
+//! checked for every format whose reference is available; a corpus is opt-in via
+//! `CONFORMANCE_CORPUS_DIR`. Run:
 //!
 //! ```text
 //! FLAC_BIN=/path/flac WVUNPACK_BIN=/path/wvunpack FFMPEG_BIN=/path/ffmpeg \
 //!   CONFORMANCE_CORPUS_DIR=/path/library \
 //!   cargo test -p soul-audio-core --test reference_differential -- --ignored --nocapture
 //! ```
+//!
+//! # Point it at an encoder-option matrix, not just real music
+//!
+//! The committed fixtures all pass bit-exact, and that is a narrow slice of what
+//! an encoder may legally emit: a couple of option settings per format. #183 is
+//! what that costs — a WavPack flag no fixture carried (`FALSE_STEREO`, which
+//! the reference encoder picks for any stereo stream whose channels are
+//! identical) decoded to wrong samples from sample 0 for as long as the decoder
+//! had existed.
+//!
+//! `testdata/generate-codec-matrix.sh` builds a corpus that sweeps the *option*
+//! space instead — bit depths, channel counts, joint-stereo on/off,
+//! decorrelation effort, block-size extremes, non-subset FLAC, pre-quantised
+//! sources that set the resolution-shift flag — and this suite then checks every
+//! one against its reference. Measured over 53 generated files: **51 bit-exact,
+//! 2 declined**, and running it is how both harness bugs below were found.
+//!
+//! The two declines are `wavpack`'s true 32-bit integer output. Those carry
+//! `FLAG_INT32_DATA` with a non-zero `sent` count, meaning the low bits live in
+//! a `wvx` extension stream — explicitly out of scope (see `formats::wavpack`),
+//! so `Unsupported` is the declared answer rather than a gap this suite found.
+//!
+//! # Two things this harness got wrong, both only reachable with that matrix
+//!
+//! * **8-bit WAV is unsigned.** It is the one depth RIFF stores biased by 128;
+//!   the parser below had no arm for it at all and panicked on the depth. No
+//!   committed fixture is 8-bit.
+//! * **Channel order.** ALAC and AAC decode their elements in bitstream order —
+//!   centre first — while a reference WAV is `L R C LFE Ls Rs`. A 5.1 ALAC file
+//!   therefore "mismatched" at sample 0 while decoding perfectly. Comparing now
+//!   permutes our output using the layout *the decoder itself declares*
+//!   (`reorder_to_wave`), which keeps multichannel in the sweep instead of
+//!   skipping the paths most likely to be wrong.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -280,7 +313,65 @@ fn decode_ours(bytes: &[u8]) -> Option<Vec<i32>> {
     }
     let start = skip.min(all.len());
     let end = cap.map_or(all.len(), |c| (start + c).min(all.len()));
-    Some(all[start..end].to_vec())
+    let trimmed = all[start..end].to_vec();
+    Some(reorder_to_wave(trimmed, ch, dec.channel_layout()))
+}
+
+/// Permute interleaved samples from the decoder's **declared** channel order
+/// into WAVEFORMATEXTENSIBLE order, which is what every reference decoder writes
+/// into a WAV.
+///
+/// Without this, any comparison above two channels is a permutation mismatch
+/// rather than a decode check. ALAC and AAC decode their channel elements in
+/// bitstream order — centre first (`C L R Ls Rs LFE`) — and say so via
+/// `channel_layout()`; a reference WAV is `L R C LFE Ls Rs`. So every sample of
+/// a 5.1 ALAC file "differed" from the reference while the decode was in fact
+/// correct, which is a false failure, and the alternative of skipping >2-channel
+/// files would have been a silent coverage hole over the multichannel decode and
+/// interleave paths — the ones most likely to be wrong.
+///
+/// The permutation is derived from what the decoder declares rather than
+/// hardcoded per format, so a decoder that reports its order honestly is checked
+/// correctly, and one that reports it *wrongly* still fails here (the samples
+/// land in the wrong slots). Formats whose order already is WAVE order report
+/// `None`, or a layout equal to the standard one, and pass through untouched.
+fn reorder_to_wave(
+    samples: Vec<i32>,
+    channels: usize,
+    layout: Option<soul_audio_core::channels::ChannelLayout>,
+) -> Vec<i32> {
+    use soul_audio_core::channels::ChannelLayout;
+
+    if channels < 3 {
+        return samples; // mono/stereo: no ordering to disagree about
+    }
+    let Some(ours) = layout else {
+        return samples;
+    };
+    let Some(wave) = ChannelLayout::standard(channels as u16) else {
+        return samples;
+    };
+    if ours.speakers() == wave.speakers() {
+        return samples;
+    }
+    // For each WAVE slot, which of our slots drives that speaker.
+    let mut pick = Vec::with_capacity(channels);
+    for &spk in wave.speakers() {
+        match ours.speakers().iter().position(|&s| s == spk) {
+            Some(i) => pick.push(i),
+            // An unmapped speaker means the two layouts are not permutations of
+            // one another; comparing would be meaningless, so leave the samples
+            // alone and let the mismatch be reported honestly.
+            None => return samples,
+        }
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for frame in samples.chunks_exact(channels) {
+        for &i in &pick {
+            out.push(frame[i]);
+        }
+    }
+    out
 }
 
 /// Parse a canonical PCM WAV into interleaved `i32` samples (16/24/32-bit int,
@@ -311,6 +402,14 @@ fn parse_wav_samples(wav: &[u8]) -> Vec<i32> {
         "reference WAV is not integer PCM (tag {fmt_tag})"
     );
     match bits {
+        // 8-bit WAV PCM is the one depth RIFF stores **unsigned**, biased by
+        // 128 — every other width is two's complement. Both reference decoders
+        // write it that way for an 8-bit source, so it has to be un-biased here
+        // or every sample would differ by exactly 128. Found by the generated
+        // option matrix (`testdata/generate-codec-matrix.sh`): no committed
+        // fixture is 8-bit, so this arm had never been reached and the harness
+        // simply panicked on the depth.
+        8 => data.iter().map(|&b| i32::from(b) - 128).collect(),
         16 => data
             .chunks_exact(2)
             .map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])))

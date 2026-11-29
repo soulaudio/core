@@ -23,3 +23,7 @@
 # Generated seek-accuracy corpus (testdata/generate-seek-corpus.sh) — ffmpeg
 # output, reproducible on demand, never committed.
 /testdata/seek-corpus-local/
+# Generated lossless encoder-option matrix (testdata/generate-codec-matrix.sh)
+# — reference-encoder output for the reference-differential sweep, reproducible
+# on demand, never committed.
+/testdata/codec-matrix-local/
