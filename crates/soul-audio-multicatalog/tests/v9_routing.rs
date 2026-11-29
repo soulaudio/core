@@ -2,9 +2,10 @@
 //! persistent references, and routing of every v9 `Catalog` accessor.
 
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, FolderId, FolderRec, GenreId,
-    GhostRec, JournalRec, LYRICS_SYNCED, LoudnessRec, NO_FOLDER, PlaylistId, SEGMENT_HTOA,
-    SideDetail, SideFileRec, SideKind, SideRole, StrRef, TrackId, TrackRec,
+    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, CatalogInvalidate, FolderId,
+    FolderRec, GenreId, GhostRec, Invalidate, JournalRec, LYRICS_SYNCED, LoudnessRec, NO_FOLDER,
+    PlaylistId, SEGMENT_HTOA, SideDetail, SideFileRec, SideKind, SideRole, StrRef, TrackId,
+    TrackRec,
 };
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
@@ -21,7 +22,7 @@ fn bake(input: &CatalogInput) -> IndexReader<SliceSource<'static>> {
     IndexReader::new(SliceSource::new(b))
 }
 
-fn member(source_uid: u64, title: &str, uid: u32) -> Box<dyn Catalog + Send> {
+fn member(source_uid: u64, title: &str, uid: u32) -> Box<dyn CatalogInvalidate + Send> {
     let input = CatalogInput {
         tracks: vec![TrackInput {
             title: title.into(),
@@ -193,6 +194,13 @@ impl Catalog for Huge {
     fn playlist_track(&self, _: PlaylistId, _: u32) -> Result<TrackId, CatalogError> {
         Err(CatalogError::OutOfRange)
     }
+}
+
+// `Huge` has nothing cached — a no-op keeps it usable as a `MultiCatalog`
+// member (same pattern as `impl Invalidate for SliceSource`).
+impl Invalidate for Huge {
+    fn invalidate_all(&mut self) {}
+    fn invalidate_range(&mut self, _lo: u64, _hi: u64) {}
 }
 
 #[test]

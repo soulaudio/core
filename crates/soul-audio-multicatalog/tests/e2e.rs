@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use soul_audio_catalog::{BrowseAxis, Catalog, StrRef};
+use soul_audio_catalog::{BrowseAxis, Catalog, CatalogInvalidate, StrRef};
 use soul_audio_core::{Decoder, SliceSource, open};
 use soul_audio_index::IndexReader;
 use soul_audio_multicatalog::{MultiCatalog, unpack};
@@ -45,7 +45,7 @@ fn make_source(tag: &str, files: &[(&str, &str, &str)]) -> PathBuf {
 
 /// Scan + bake `root` through the real importer, leak the bytes for a `'static`
 /// reader, and box it as a `Catalog` member.
-fn baked(root: &Path) -> Box<dyn Catalog + Send> {
+fn baked(root: &Path) -> Box<dyn CatalogInvalidate + Send> {
     let bytes: &'static [u8] = Vec::leak(soul_audio_import::bake(root).expect("bake"));
     Box::new(IndexReader::new(SliceSource::new(bytes)))
 }

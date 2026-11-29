@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, FolderId, FolderRec, GenreId,
-    NO_FOLDER, PackedDate, PlaylistId, StrRef, TrackId, TrackRec,
+    AlbumId, AlbumRec, ArtistId, BrowseAxis, Catalog, CatalogError, CatalogInvalidate, FolderId,
+    FolderRec, GenreId, Invalidate, NO_FOLDER, PackedDate, PlaylistId, StrRef, TrackId, TrackRec,
 };
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
@@ -24,7 +24,7 @@ const AXES: [BrowseAxis; 5] = [
     BrowseAxis::Genre,
 ];
 
-fn bake(i: &CatalogInput) -> Box<dyn Catalog + Send> {
+fn bake(i: &CatalogInput) -> Box<dyn CatalogInvalidate + Send> {
     let b: &'static [u8] = Vec::leak(write_index(i).unwrap());
     Box::new(IndexReader::new(SliceSource::new(b)))
 }
@@ -280,6 +280,14 @@ impl Catalog for NoArtists {
     fn playlist_track(&self, _: PlaylistId, _: u32) -> Result<TrackId, CatalogError> {
         Err(CatalogError::OutOfRange)
     }
+}
+
+// `NoArtists` wraps an `IndexReader<SliceSource>` with nothing of its own
+// cached — a no-op keeps it usable as a `MultiCatalog` member (same pattern
+// as `impl Invalidate for SliceSource`).
+impl Invalidate for NoArtists {
+    fn invalidate_all(&mut self) {}
+    fn invalidate_range(&mut self, _lo: u64, _hi: u64) {}
 }
 
 #[test]

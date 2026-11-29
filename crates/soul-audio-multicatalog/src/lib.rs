@@ -65,9 +65,9 @@
 use std::sync::Mutex;
 
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, DiscRec, FolderId,
-    FolderRec, GenreId, GhostRec, JournalRec, LoudnessRec, Mbid, NO_FOLDER, PlaylistId, Segment,
-    SideDetail, SideFileRec, StrRef, TrackId, TrackRec, Uid,
+    AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, CatalogInvalidate,
+    DiscRec, FolderId, FolderRec, GenreId, GhostRec, JournalRec, LoudnessRec, Mbid, NO_FOLDER,
+    PlaylistId, Segment, SideDetail, SideFileRec, StrRef, TrackId, TrackRec, Uid,
 };
 use soul_audio_index::collation::key_into;
 
@@ -156,7 +156,7 @@ struct Cache {
     ranks: Option<Result<Ranks, CatalogError>>,
 }
 
-type Member = Box<dyn Catalog + Send>;
+type Member = Box<dyn CatalogInvalidate + Send>;
 
 /// Rank every entity of every member over `(collation key, source, local)`.
 fn global_ranks(
@@ -167,16 +167,16 @@ fn global_ranks(
     let mut all: Vec<(Vec<u8>, u32, u32)> = Vec::new();
     let mut lower = String::new();
     for (s, m) in members.iter().enumerate() {
-        for l in 0..count(&**m) {
+        for l in 0..count((**m).as_catalog()) {
             let mut k = Vec::new();
-            key_into(&name(&**m, l)?, &mut k, &mut lower);
+            key_into(&name((**m).as_catalog(), l)?, &mut k, &mut lower);
             all.push((k, s as u32, l));
         }
     }
     all.sort_unstable();
     let mut out: Vec<Vec<u32>> = members
         .iter()
-        .map(|m| vec![0; count(&**m) as usize])
+        .map(|m| vec![0; count((**m).as_catalog()) as usize])
         .collect();
     for (r, (_, s, l)) in all.into_iter().enumerate() {
         out[s as usize][l as usize] = r as u32;
@@ -348,10 +348,10 @@ impl MultiCatalog {
     }
 
     /// Borrow member `s`, or `OutOfRange` if the source index is unknown.
-    fn member(&self, s: u32) -> Result<&(dyn Catalog + Send), CatalogError> {
+    fn member(&self, s: u32) -> Result<&dyn Catalog, CatalogError> {
         self.members
             .get(s as usize)
-            .map(|b| &**b)
+            .map(|b| (**b).as_catalog())
             .ok_or(CatalogError::OutOfRange)
     }
 
@@ -361,11 +361,11 @@ impl MultiCatalog {
         &self,
         mut i: u32,
         count: impl Fn(&dyn Catalog) -> u32,
-    ) -> Result<(u32, u32, &(dyn Catalog + Send)), CatalogError> {
+    ) -> Result<(u32, u32, &dyn Catalog), CatalogError> {
         for (s, m) in self.members.iter().enumerate() {
-            let n = count(&**m);
+            let n = count((**m).as_catalog());
             if i < n {
-                return Ok((s as u32, i, &**m));
+                return Ok((s as u32, i, (**m).as_catalog()));
             }
             i -= n;
         }
@@ -433,7 +433,7 @@ impl MultiCatalog {
         let streams: Vec<TitleStream> = self
             .members
             .iter()
-            .map(|m| TitleStream::read(&**m))
+            .map(|m| TitleStream::read((**m).as_catalog()))
             .collect::<Result<_, _>>()?;
         let total: usize = streams.iter().map(|t| t.locals.len()).sum();
         let mut prefixes: Vec<Vec<u128>> =

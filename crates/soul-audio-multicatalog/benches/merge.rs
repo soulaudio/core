@@ -7,7 +7,7 @@
 //! Prints `BENCH <metric> <value>` lines for `cargo xtask bench-check`.
 //! Run: `cargo bench -p soul-audio-multicatalog --bench merge`
 
-use soul_audio_catalog::{BrowseAxis, Catalog};
+use soul_audio_catalog::{BrowseAxis, Catalog, CatalogInvalidate};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::benchkit::{measure, time_ms};
@@ -32,7 +32,9 @@ fn all_axes_ms(members: &[&'static [u8]]) -> f64 {
     let multi = MultiCatalog::new(
         members
             .iter()
-            .map(|&b| Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>)
+            .map(|&b| {
+                Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn CatalogInvalidate + Send>
+            })
             .collect(),
     );
     time_ms(|| {

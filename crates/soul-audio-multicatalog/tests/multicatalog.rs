@@ -6,7 +6,9 @@
 //! uses globally-distinct, collation-non-colliding names so every order is
 //! unambiguous.
 
-use soul_audio_catalog::{BrowseAxis, Catalog, CatalogError, NO_FOLDER, PackedDate, StrRef};
+use soul_audio_catalog::{
+    BrowseAxis, Catalog, CatalogError, CatalogInvalidate, NO_FOLDER, PackedDate, StrRef,
+};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::write_index;
@@ -234,7 +236,7 @@ fn to_union(ms: &[MemberData]) -> CatalogInput {
 
 /// Bake `input` and wrap the reader as a `'static` boxed `Catalog` (leaks the
 /// bytes — fine in a test).
-fn boxed_member(input: &CatalogInput) -> Box<dyn Catalog + Send> {
+fn boxed_member(input: &CatalogInput) -> Box<dyn CatalogInvalidate + Send> {
     let bytes: &'static [u8] = Vec::leak(write_index(input).unwrap());
     Box::new(IndexReader::new(SliceSource::new(bytes)))
 }
@@ -480,8 +482,8 @@ fn merge_orders_albums_chronologically_across_sources() {
     let a: &'static [u8] = Vec::leak(write_index(&one_album("X", "Zzz", 1990, "s0_old")).unwrap());
     let b: &'static [u8] = Vec::leak(write_index(&one_album("X", "Aaa", 2000, "s1_new")).unwrap());
     let multi = MultiCatalog::new(vec![
-        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
-        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
+        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn CatalogInvalidate + Send>,
+        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn CatalogInvalidate + Send>,
     ]);
     let order: Vec<String> = (0..multi.order_len(BrowseAxis::ArtistAlbumTrack))
         .map(|i| {
@@ -562,8 +564,8 @@ fn merge_orders_artists_by_sort_name_across_sources() {
         .unwrap(),
     );
     let multi = MultiCatalog::new(vec![
-        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
-        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
+        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn CatalogInvalidate + Send>,
+        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn CatalogInvalidate + Send>,
     ]);
     let order: Vec<String> = (0..multi.order_len(BrowseAxis::ArtistAlbumTrack))
         .map(|i| {
@@ -635,8 +637,8 @@ fn merge_orders_tracks_by_genre_across_sources() {
     let a: &'static [u8] = Vec::leak(write_index(&one_genre("Rock", "rock_track")).unwrap());
     let b: &'static [u8] = Vec::leak(write_index(&one_genre("Ambient", "ambient_track")).unwrap());
     let multi = MultiCatalog::new(vec![
-        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn Catalog + Send>,
-        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn Catalog + Send>,
+        Box::new(IndexReader::new(SliceSource::new(a))) as Box<dyn CatalogInvalidate + Send>,
+        Box::new(IndexReader::new(SliceSource::new(b))) as Box<dyn CatalogInvalidate + Send>,
     ]);
     // Aggregated genre count is the sum across sources.
     assert_eq!(multi.genre_count(), 2);
@@ -1041,7 +1043,7 @@ fn seventeen_sources_panics() {
             playlists: vec![],
         }))
     };
-    let members: Vec<Box<dyn Catalog + Send>> = (0..17).map(|_| one()).collect();
+    let members: Vec<Box<dyn CatalogInvalidate + Send>> = (0..17).map(|_| one()).collect();
     let _ = MultiCatalog::new(members);
 }
 
@@ -1210,7 +1212,8 @@ fn art_id_source_routes_when_nonzero_stays_zero_when_zero() {
     let album_art_id = vec![7u32; input1.albums.len()];
     let bytes1: &'static [u8] =
         Vec::leak(soul_audio_index::build::write_index_with_art(&input1, &album_art_id).unwrap());
-    let m1: Box<dyn Catalog + Send> = Box::new(IndexReader::new(SliceSource::new(bytes1)));
+    let m1: Box<dyn CatalogInvalidate + Send> =
+        Box::new(IndexReader::new(SliceSource::new(bytes1)));
     let multi = MultiCatalog::new(vec![m0, m1]);
 
     // Source 1's album (reached from its track) carries art_id packed with source 1.
@@ -1325,7 +1328,7 @@ fn multi_disc_fields_route_per_source() {
 #[test]
 fn file_name_and_mbid_route_to_the_owning_source() {
     let ms = dataset();
-    let members: Vec<Box<dyn Catalog + Send>> =
+    let members: Vec<Box<dyn CatalogInvalidate + Send>> =
         ms.iter().map(|m| boxed_member(&to_input(m))).collect();
     let multi = MultiCatalog::new(members);
     for (s, m) in ms.iter().enumerate() {

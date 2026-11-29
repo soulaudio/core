@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use soul_audio_catalog::{BrowseAxis, Catalog, NO_FOLDER, PackedDate};
+use soul_audio_catalog::{BrowseAxis, Catalog, CatalogInvalidate, NO_FOLDER, PackedDate};
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
 use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput, write_index};
@@ -89,7 +89,7 @@ fn synth(n: u32, seed: u64) -> CatalogInput {
     }
 }
 
-fn member(n: u32, seed: u64) -> Box<dyn Catalog + Send> {
+fn member(n: u32, seed: u64) -> Box<dyn CatalogInvalidate + Send> {
     let bytes: &'static [u8] = Vec::leak(write_index(&synth(n, seed)).unwrap());
     Box::new(IndexReader::new(SliceSource::new(bytes)))
 }
