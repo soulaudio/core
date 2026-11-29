@@ -21,3 +21,9 @@ pub use folders::Folders;
 pub use invalidate::Invalidate;
 pub use repository::Repository;
 pub use tracks::Tracks;
+
+// Re-exported so callers (e.g. `soul-audio-firmware`) can name the reader type
+// that backs `Repository::open` without taking a direct dependency on
+// `soul-audio-index` themselves — this crate is the sanctioned owner of that
+// dependency; everyone else reaches the index only through here.
+pub use soul_audio_index::IndexReader;

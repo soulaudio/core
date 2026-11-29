@@ -3,10 +3,11 @@
 //!
 //! The desktop scans a library and bakes `/.soulidx/index.sidx` onto the card
 //! (see `soul-audio-import`); the device only ever **reads** it. This module is
-//! that read: open the index over the card's byte source, walk the catalog, and
-//! locate a track's physical coordinates (`folder / file`) so the decoder can
-//! open it. It is `no_std` + **no-alloc** — every string is copied into a fixed
-//! caller stack buffer, exactly as it must run on the H743.
+//! that read: open the index over the card's byte source through
+//! [`soul_audio_repository::Repository`] — the sanctioned, caching read API —
+//! and locate a track's physical coordinates (`folder / file`) so the decoder
+//! can open it. It is `no_std` + **no-alloc** — every string is copied into a
+//! fixed caller stack buffer, exactly as it must run on the H743.
 //!
 //! Status, mirroring `sd_source`: the logic here is complete and **links into the
 //! thumbv7em binary** (it is generic over any [`SeekSource`], so the host tests
@@ -17,9 +18,14 @@
 
 #![allow(dead_code)] // driven once the board SD stack (sd_source) is wired
 
-use soul_audio_catalog::Catalog;
 use soul_audio_core::SeekSource;
-use soul_audio_index::IndexReader;
+use soul_audio_repository::{CachedSource, IndexReader, Repository};
+
+/// The DAP's view onto the card-baked index: a [`Repository`] over the card's
+/// [`IndexReader`], itself block-cached by an `N`-frame [`CachedSource`]. This
+/// crate reaches the index only through the repository — never directly — so
+/// `N` is the one knob a caller picks (e.g. in `main`) when opening the card.
+pub type CardRepo<S, const N: usize> = Repository<IndexReader<CachedSource<S, N>>>;
 
 /// Longest on-card relative folder path the DAP will reconstruct (`/`-separated,
 /// relative to the card root). A handful of nested album folders fit easily.
@@ -60,11 +66,12 @@ impl Located {
 ///
 /// `S` is the card's [`crate::sd_source::SdSource`] on hardware; in host tests it
 /// is any seekable byte source, which is precisely why the format is shared.
-pub fn locate<S: SeekSource>(reader: &IndexReader<S>, id: u32) -> Option<Located> {
-    if id >= reader.track_count() {
+pub fn locate<S: SeekSource, const N: usize>(repo: &CardRepo<S, N>, id: u32) -> Option<Located> {
+    let tracks = repo.tracks();
+    if id >= tracks.count() {
         return None;
     }
-    let rec = reader.track(id).ok()?;
+    let rec = tracks.by_id(id).ok()?;
 
     let mut out = Located {
         folder: [0; MAX_FOLDER],
@@ -74,13 +81,14 @@ pub fn locate<S: SeekSource>(reader: &IndexReader<S>, id: u32) -> Option<Located
         sample_rate: rec.sample_rate,
         channels: rec.channels,
     };
-    out.folder_len = reader.folder_path(rec.folder, &mut out.folder).ok()?;
-    out.file_len = reader.file_name(id, &mut out.file).ok()?;
+    out.folder_len = repo.folders().path(rec.folder, &mut out.folder).ok()?;
+    out.file_len = tracks.file_name(id, &mut out.file).ok()?;
     Some(out)
 }
 
 /// Number of tracks on the card's baked index — the DAP's library size, read with
-/// a single seek. A convenience wrapper so `main` need not import [`Catalog`].
-pub fn track_count<S: SeekSource>(reader: &IndexReader<S>) -> u32 {
-    reader.track_count()
+/// a single seek. A convenience wrapper so `main` need not reach into the
+/// repository's slices itself.
+pub fn track_count<S: SeekSource, const N: usize>(repo: &CardRepo<S, N>) -> u32 {
+    repo.tracks().count()
 }

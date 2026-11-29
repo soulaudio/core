@@ -2374,7 +2374,7 @@ dependencies = [
  "panic-probe",
  "soul-audio-catalog",
  "soul-audio-core",
- "soul-audio-index",
+ "soul-audio-repository",
  "static_cell",
 ]
 
