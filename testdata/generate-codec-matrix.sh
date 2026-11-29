@@ -301,13 +301,79 @@ for rate in 96000 192000; do
     fi
 done
 
+# ---- multichannel lossy (Vorbis / Opus) -----------------------------------
+#
+# Vorbis and Opus order multichannel streams by **mapping family 1** — centre
+# *second* (`L C R Ls Rs LFE`), not WAVEFORMATEXTENSIBLE's `L R C LFE Ls Rs`.
+# Both decoders declare that order, nothing had ever checked the declaration
+# against a reference above two channels, and the differential suites compare
+# raw interleaved PCM — so the check needs real per-channel content or it proves
+# nothing.
+#
+# **The content matters more than the encode here.** The first version of this
+# built its source with `amix` + `aformat=channel_layouts=5.1`, which puts *all*
+# the energy in one channel and leaves the other five at exactly zero. Five
+# silent reference channels make any nonzero sample in ours pure error, so the
+# SNR collapsed to 0 dB on a perfectly good decode, and a wrong permutation
+# would have scored the same as the right one. A distinct tone per channel is
+# what makes the comparison able to tell them apart — `join` builds that; `amix`
+# cannot.
+echo "multichannel lossy:"
+mc_source() { # layout name -> path
+    local layout=$1 name=$2
+    local out="$SRC/$name.wav"
+    [ -f "$out" ] && {
+        echo "$out"
+        return 0
+    }
+    local -a args=()
+    local -a labels=()
+    local n=0 f
+    # One distinct frequency per channel; the 90 Hz slot lands on the LFE in 5.1.
+    for f in 300 700 1100 90 1900 2600; do
+        args+=(-f lavfi -i "sine=frequency=$f:sample_rate=48000:duration=$DUR")
+        labels+=("[$n]")
+        n=$((n + 1))
+        [ "$layout" = quad ] && [ "$n" -eq 4 ] && break
+    done
+    if "$FF" -hide_banner -loglevel error "${args[@]}" \
+        -filter_complex "${labels[*]}join=inputs=$n:channel_layout=$layout[a]" \
+        -map "[a]" -c:a pcm_s16le -y "$out" 2>/dev/null; then
+        echo "$out"
+    else
+        return 1
+    fi
+}
+
+for layout in 5.1 quad; do
+    tag=${layout/./}
+    if s=$(mc_source "$layout" "mc-$tag"); then
+        out="$OUT/vorbis-mc$tag.ogg"
+        if "$FF" -hide_banner -loglevel error -i "$s" -c:a libvorbis -q:a 6 -y "$out" 2>/dev/null; then
+            note_made
+        else
+            note_skip "vorbis-mc$tag" "ffmpeg libvorbis rejected $layout"
+        fi
+        out="$OUT/opus-mc$tag.opus"
+        if "$FF" -hide_banner -loglevel error -i "$s" -c:a libopus -b:a 256k -y "$out" 2>/dev/null; then
+            note_made
+        else
+            note_skip "opus-mc$tag" "ffmpeg libopus rejected $layout"
+        fi
+    else
+        note_skip "mc-$tag" "ffmpeg could not build a per-channel-distinct $layout source"
+    fi
+done
+
 # ---- coverage -------------------------------------------------------------
 echo
 echo "matrix: $made file(s) in $OUT, $skipped skipped"
 printf '  %-8s %s\n' \
     "wv" "$(find "$OUT" -maxdepth 1 -name 'wv-*.wv' | wc -l)" \
     "flac" "$(find "$OUT" -maxdepth 1 -name 'flac-*.flac' | wc -l)" \
-    "alac" "$(find "$OUT" -maxdepth 1 -name 'alac-*.m4a' | wc -l)"
+    "alac" "$(find "$OUT" -maxdepth 1 -name 'alac-*.m4a' | wc -l)" \
+    "vorbis" "$(find "$OUT" -maxdepth 1 -name 'vorbis-*.ogg' | wc -l)" \
+    "opus" "$(find "$OUT" -maxdepth 1 -name 'opus-*.opus' | wc -l)"
 [ "$made" -gt 0 ] || {
     echo "nothing was generated — every encode failed" >&2
     exit 1
