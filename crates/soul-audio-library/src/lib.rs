@@ -2,14 +2,18 @@
 //! `Repository<MultiCatalog>` the app reads through, built from per-source
 //! `.soulidx` blobs via the sanctioned `CachedSource` reader. No raw
 //! `IndexReader` is constructed outside this crate.
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
 use soul_audio_catalog::{Catalog, CatalogError};
-use soul_audio_multicatalog::{MultiCatalog, unpack};
-use soul_audio_playlist::TrackLocator;
+use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
+use soul_audio_playlist::{
+    CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, TrackLocator, TrackRef,
+    resolve_locator_ids,
+};
 use soul_audio_repository::{CachedSource, IndexReader, Repository};
 
 /// Owning, in-memory `.soulidx` bytes for one source. Cloned (`Arc`) into each
@@ -64,6 +68,12 @@ fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> O
 pub struct Library {
     roots: Vec<PathBuf>,
     counts: Vec<usize>,
+    /// Per-source random identity (`0` = ephemeral), captured at build time so
+    /// [`resolve_playlist`](Self::resolve_playlist) can tell "source not
+    /// loaded" (falls through to the fallbacks) from "source loaded but this
+    /// uid is a ghost" (reports [`RefHit::Missing`], never healed) without
+    /// re-deriving it from the catalog on every resolve.
+    source_uids: Vec<u64>,
     catalog: Mutex<Repository<MultiCatalog>>,
 }
 
@@ -73,16 +83,19 @@ impl Library {
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
         let mut counts = Vec::with_capacity(bytes.len());
+        let mut source_uids = Vec::with_capacity(bytes.len());
         let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
             Vec::with_capacity(bytes.len());
         for blob in bytes {
             let reader = reader_for(blob);
             counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
             members.push(Box::new(reader));
         }
         Library {
             roots: roots.to_vec(),
             counts,
+            source_uids,
             catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
         }
     }
@@ -134,30 +147,34 @@ impl Library {
     /// file name.
     #[must_use]
     pub fn locate(&self, id: u32) -> Option<Located> {
-        self.read(|repo| {
-            let cat = repo.catalog();
-            let (source, _) = unpack(id);
-            let source = source as usize;
-            // Bounds-check the source even though nothing here indexes
-            // `roots`, `path_of` relies on this to reject an out-of-range id
-            // the same way it always has.
-            if source >= self.roots.len() {
-                return None;
+        self.read(|repo| self.locate_in(repo.catalog(), id))
+    }
+
+    /// [`locate`](Self::locate) against an already-locked catalog, so a batch
+    /// (e.g. [`resolve_playlist`](Self::resolve_playlist)'s track stream) can
+    /// resolve many ids under one lock instead of re-locking per id.
+    fn locate_in(&self, cat: &MultiCatalog, id: u32) -> Option<Located> {
+        let (source, _) = unpack(id);
+        let source = source as usize;
+        // Bounds-check the source even though nothing here indexes
+        // `roots`, `path_of` relies on this to reject an out-of-range id
+        // the same way it always has.
+        if source >= self.roots.len() {
+            return None;
+        }
+        let t = cat.track(id).ok()?;
+        // The folder path + file name are buffer-writing accessors
+        // (`folder_path`/`file_name`); resolve each into an owned String.
+        let rel_str = read_string(|b| cat.folder_path(t.folder, b))?;
+        let name = read_string(|b| cat.file_name(id, b))?;
+        let mut rel = PathBuf::new();
+        if !rel_str.is_empty() {
+            for seg in rel_str.split('/') {
+                rel.push(seg);
             }
-            let t = cat.track(id).ok()?;
-            // The folder path + file name are buffer-writing accessors
-            // (`folder_path`/`file_name`); resolve each into an owned String.
-            let rel_str = read_string(|b| cat.folder_path(t.folder, b))?;
-            let name = read_string(|b| cat.file_name(id, b))?;
-            let mut rel = PathBuf::new();
-            if !rel_str.is_empty() {
-                for seg in rel_str.split('/') {
-                    rel.push(seg);
-                }
-            }
-            rel.push(&name);
-            Some(Located { source, rel })
-        })
+        }
+        rel.push(&name);
+        Some(Located { source, rel })
     }
 
     /// A durable [`TrackLocator`] for the current track `id`: the absolute
@@ -173,12 +190,136 @@ impl Library {
             path: path.to_string_lossy().replace('\\', "/"),
         })
     }
+
+    /// Resolve durable locators back to **current** track ids, surviving a
+    /// rescan that renumbered them. Exact-locator (`Local` path) match only;
+    /// `None` for anything that doesn't match (a missing file, a moved file,
+    /// or a `Remote` locator, which this local-only `Library` can never
+    /// produce or match), matched by [`TrackLocator::key`] so separator/case
+    /// differences don't matter. STREAMS the catalog through the no_std
+    /// [`resolve_locator_ids`], holding only the INPUT locators' keys
+    /// (O(locators) memory, not O(catalog)).
+    #[must_use]
+    pub fn resolve_locators(&self, locs: &[TrackLocator]) -> Vec<Option<u32>> {
+        resolve_locator_ids(
+            locs,
+            (0..self.counts.len()).flat_map(move |source| {
+                (0..self.counts[source] as u32).filter_map(move |local| {
+                    let id = pack(source as u32, local);
+                    let loc = self.locator_of(id)?;
+                    Some((loc.key(), id))
+                })
+            }),
+        )
+    }
+
+    /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`]
+    /// view-model (per-entry availability, the available play context + its
+    /// index map, total duration) by resolving each entry's stable
+    /// [`TrackRef`] first and only then STREAMING this library's catalog for
+    /// the locator / audio-key / MBID fallbacks (.soulidx v9 order). Memory is
+    /// O(playlist), not O(catalog): only the playlist's own keys are held, and
+    /// the per-track [`CatalogTrack`]s flow straight through without being
+    /// collected.
+    ///
+    /// The `by_ref` closure routes a ref through
+    /// [`MultiCatalog::resolve_persistent`]: a live track is
+    /// [`RefHit::Live`]; a uid that a **loaded** source knows only as a ghost
+    /// (the file is missing) is [`RefHit::Missing`] (rendered distinctly,
+    /// with NO fallback, so a deleted track never silently heals onto a
+    /// same-audio copy); anything else (source not loaded, stale
+    /// `source_uid`, unknown uid) is [`RefHit::Unknown`] and falls through to
+    /// the fallbacks.
+    #[must_use]
+    pub fn resolve_playlist(&self, entries: &[PlaylistEntry]) -> ResolvedPlaylist {
+        self.read(|repo| {
+            let cat = repo.catalog();
+            // The `source_uid`s this library has loaded: a ref to any other
+            // source is Unknown (offline), never Missing.
+            let loaded: HashSet<u64> = self
+                .source_uids
+                .iter()
+                .copied()
+                .filter(|&u| u != 0)
+                .collect();
+            // Built once, and only when a leftover ref actually needs the
+            // distinction (a fully-live or fully-offline playlist never reads
+            // the ghost table).
+            let mut ghosts: Option<HashSet<TrackRef>> = None;
+            let by_ref = |r: TrackRef| -> RefHit {
+                if let Some(id) = cat.resolve_persistent(r) {
+                    return RefHit::Live(id, duration_in(cat, id));
+                }
+                if !loaded.contains(&r.source_uid) {
+                    return RefHit::Unknown;
+                }
+                let table = ghosts.get_or_insert_with(|| {
+                    (0..cat.ghost_count())
+                        .filter_map(|i| cat.ghost_ref(i))
+                        .collect()
+                });
+                if table.contains(&r) {
+                    RefHit::Missing
+                } else {
+                    RefHit::Unknown
+                }
+            };
+            let tracks = (0..self.counts.len()).flat_map(move |source| {
+                (0..self.counts[source] as u32)
+                    .filter_map(move |local| self.catalog_track(cat, pack(source as u32, local)))
+            });
+            ResolvedPlaylist::resolve_with(entries, by_ref, tracks)
+        })
+    }
+
+    /// One live track as the [`resolve_playlist`](Self::resolve_playlist)
+    /// fallback stream sees it: its locator key, current id, tag duration,
+    /// audio key and MBID. Built under the caller's catalog lock (takes
+    /// `&cat`, never re-locks).
+    fn catalog_track(&self, cat: &MultiCatalog, id: u32) -> Option<CatalogTrack<String>> {
+        let located = self.locate_in(cat, id)?;
+        let root = self.roots.get(located.source)?;
+        let path = root.join(located.rel);
+        let locator_key = TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        }
+        .key();
+        let audio_key = cat.audio_key(id).map(|k| k.0).filter(|&k| k != 0);
+        let mbid = cat.mbid(id).map(|m| {
+            let mut buf = [0u8; 36];
+            m.write_text(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        Some(CatalogTrack {
+            locator_key,
+            id,
+            duration_secs: duration_in(cat, id),
+            audio_key,
+            mbid,
+        })
+    }
+
+    /// The tag-derived duration (seconds) for `id`, if known (`> 0`). Used to
+    /// fill a gap when the decoder can't report a length, keeping the
+    /// progress bar consistent with the track list.
+    #[must_use]
+    pub fn duration_of(&self, id: u32) -> Option<f64> {
+        self.read(|repo| duration_in(repo.catalog(), id))
+    }
+}
+
+/// Track `id`'s tag-derived duration (seconds) when known (`> 0`), reading
+/// `cat` directly so a caller already holding the catalog lock does not
+/// re-lock. The shared body of [`Library::duration_of`] and the playlist
+/// resolver.
+fn duration_in(cat: &MultiCatalog, id: u32) -> Option<f64> {
+    let t = cat.track(id).ok()?;
+    (t.duration_ms > 0).then(|| f64::from(t.duration_ms) / 1000.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soul_audio_multicatalog::pack;
 
     // Bake `n` synthetic tracks to .soulidx bytes via the real baker.
     fn blob(n: u32, seed: u64) -> IndexBlob {
@@ -250,5 +391,145 @@ mod tests {
         }
 
         assert_eq!(lib.locator_of(pack(2, 0)), None);
+    }
+
+    /// A unique scratch directory under the OS temp dir, cleared if a
+    /// previous run left it behind.
+    fn tmpdir(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("soul_audio_library_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A minimal valid PCM WAV of `frames` stereo frames at `rate` (silence):
+    /// enough for the importer to bake a real track out of it.
+    fn wav(rate: u32, frames: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let block_align = channels * bits / 8;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u32::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.resize(v.len() + data_len as usize, 0);
+        v
+    }
+
+    #[test]
+    fn resolve_locators_survives_a_rescan_that_renumbers_ids() {
+        let root = tmpdir("ws2_rescan_renumber");
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("c.wav"), wav(48_000, 48_000)).unwrap();
+        let blob1: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib1 = Library::from_source_bytes(std::slice::from_ref(&root), vec![blob1]);
+        // Find b.wav's id WITHOUT views(): scan this crate's own path_of over
+        // 0..len.
+        let b_id = (0..lib1.len() as u32)
+            .find(|&id| lib1.path_of(id).is_some_and(|p| p.ends_with("b.wav")))
+            .unwrap();
+        let loc = lib1.locator_of(b_id).unwrap();
+
+        // Insert an alphabetically-earlier file in the SAME dir: b.wav's id
+        // shifts. Re-bake the same dir: same paths, renumbered ids.
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob2: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib2 = Library::from_source_bytes(std::slice::from_ref(&root), vec![blob2]);
+
+        let resolved =
+            lib2.resolve_locators(std::slice::from_ref(&loc))[0].expect("resolves after rescan");
+        assert!(lib2.path_of(resolved).is_some_and(|p| p.ends_with("b.wav")));
+        assert_ne!(resolved, b_id); // id genuinely renumbered
+    }
+
+    #[test]
+    fn resolve_locators_returns_none_for_a_locator_with_no_matching_track() {
+        let root = tmpdir("ws2_resolve_missing");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+        let miss = TrackLocator::Local {
+            path: "D:/nope/gone.flac".into(),
+        };
+        assert_eq!(lib.resolve_locators(&[miss]), vec![None]);
+    }
+
+    #[test]
+    fn duration_of_reports_a_positive_tag_duration_and_none_out_of_range() {
+        let root = tmpdir("ws2_duration_of");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+        // a.wav is 48_000 frames at 48 kHz, roughly 1 s: some positive duration.
+        assert!(lib.duration_of(0).is_some_and(|d| d > 0.0));
+        assert_eq!(lib.duration_of(pack(1, 0)), None);
+    }
+
+    #[test]
+    fn resolve_playlist_resolves_an_entry_by_locator_and_reports_total_duration() {
+        let root = tmpdir("ws2_resolve_playlist");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+
+        let a_id = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("a.wav")))
+            .unwrap();
+        let a_loc = lib.locator_of(a_id).unwrap();
+
+        let entries = vec![
+            soul_audio_playlist::PlaylistEntry {
+                locator: a_loc,
+                snapshot: soul_audio_playlist::TrackSnapshot {
+                    title: "a".into(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: 1,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+            soul_audio_playlist::PlaylistEntry {
+                locator: TrackLocator::Local {
+                    path: "D:/nope/gone.wav".into(),
+                },
+                snapshot: soul_audio_playlist::TrackSnapshot {
+                    title: "gone".into(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: 3,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+        ];
+
+        let resolved = lib.resolve_playlist(&entries);
+        assert_eq!(resolved.resolved, vec![Some(a_id), None]);
+        assert_eq!(resolved.play_ids, vec![a_id]);
+        // a's live duration (falling back to its 1s snapshot if unknown) +
+        // the unresolved "gone" entry's 3s snapshot.
+        let expected = lib.duration_of(a_id).unwrap_or(1.0) + 3.0;
+        assert_eq!(resolved.total_secs, expected);
     }
 }
