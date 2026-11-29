@@ -24,6 +24,13 @@ soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
 # e2e only: real filesystem scan + bake of on-disk fixtures (dev-dep, so it does
 # not enter this crate's normal-dependency surface or shift its tier).
 soul-audio-import = { path = "../soul-audio-import" }
+# `invalidate_tests` wraps a member in the real block cache (`CachedSource`) so
+# invalidation is exercised over genuine caching, not a stub. Dev-only: this
+# does not enter the crate's normal-dependency surface or shift its tier.
+soul-audio-repository = { path = "../soul-audio-repository" }
+# `invalidate_tests`' `SwitchSource` fixture implements the raw `embedded_io`
+# read/seek traits directly (the same ones `SeekSource` blanket-implements over).
+embedded-io = { workspace = true }
 
 # MultiCatalog merge budget (spec §5) for `cargo xtask bench-check`: every
 # browse axis materialized over 1M synthetic tracks, k = 4 and the k = 1 fast path.

@@ -901,3 +901,228 @@ impl Catalog for MultiCatalog {
         try_pack(s, self.member(s)?.playlist_track(local, i)?)
     }
 }
+
+impl soul_audio_catalog::Invalidate for MultiCatalog {
+    fn invalidate_all(&mut self) {
+        for m in &mut self.members {
+            m.invalidate_all();
+        }
+        self.clear_memo();
+    }
+    fn invalidate_range(&mut self, lo: u64, hi: u64) {
+        for m in &mut self.members {
+            m.invalidate_range(lo, hi);
+        }
+        self.clear_memo();
+    }
+}
+
+impl MultiCatalog {
+    /// Drop the lazily-built merge state so the next read rebuilds it over the
+    /// (now invalidated) members.
+    fn clear_memo(&mut self) {
+        // `invalidate_all`/`invalidate_range` take `&mut self`, so `get_mut`
+        // reaches the `Cache` directly, with no lock needed.
+        let c = self.cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        const NONE_ORDER: Option<Vec<u32>> = None;
+        c.orders = [NONE_ORDER; AXIS_COUNT];
+        c.ranks = None;
+    }
+}
+
+#[cfg(test)]
+mod invalidate_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use embedded_io::{ErrorType, Read, Seek, SeekFrom};
+    use soul_audio_catalog::{Catalog, Invalidate};
+    use soul_audio_index::IndexReader;
+    use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput, write_index};
+    use soul_audio_repository::CachedSource;
+
+    // Serves `a` while the shared flag is false, `b` once flipped true.
+    // IMPORTANT: the flag is `Arc<AtomicBool>` (Send + Sync), NOT `Rc<Cell<bool>>`.
+    // `Member = Box<dyn CatalogInvalidate + Send>` requires the source to be
+    // `Send`; `Rc` is `!Send`, and even `Arc<Cell<bool>>` is `!Send` (`Cell: !Sync`).
+    // Only `Arc<AtomicBool>` keeps `SwitchSource: Send` so it coerces into `Member`.
+    struct SwitchSource {
+        a: Vec<u8>,
+        b: Vec<u8>,
+        on_b: Arc<AtomicBool>,
+        pos: u64,
+    }
+    impl SwitchSource {
+        fn new(a: Vec<u8>, b: Vec<u8>, on_b: Arc<AtomicBool>) -> Self {
+            Self { a, b, on_b, pos: 0 }
+        }
+        fn buf(&self) -> &[u8] {
+            if self.on_b.load(Ordering::SeqCst) {
+                &self.b
+            } else {
+                &self.a
+            }
+        }
+    }
+    impl ErrorType for SwitchSource {
+        type Error = core::convert::Infallible;
+    }
+    impl Read for SwitchSource {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize, Self::Error> {
+            let buf = self.buf();
+            let n = (buf.len() as u64)
+                .saturating_sub(self.pos)
+                .min(out.len() as u64) as usize;
+            out[..n].copy_from_slice(&buf[self.pos as usize..self.pos as usize + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+    impl Seek for SwitchSource {
+        fn seek(&mut self, from: SeekFrom) -> Result<u64, Self::Error> {
+            let len = self.buf().len() as u64;
+            self.pos = match from {
+                SeekFrom::Start(o) => o,
+                SeekFrom::End(o) => (len as i64 + o) as u64,
+                SeekFrom::Current(o) => (self.pos as i64 + o) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// A minimal one-track `.soulidx`: `title` is the track's title (and is
+    /// baked into `file_name` too). Every other entity (1 artist, 1 genre, 1
+    /// album, 2 folders) is fixed, so two bakes that only vary `title` (kept
+    /// the same byte length across calls — see [`member`]) produce
+    /// byte-identical section layouts, differing only in the heap bytes the
+    /// title occupies. That matters because `IndexReader::new` parses the
+    /// header/section table once, eagerly, from whichever buffer is live at
+    /// construction time (always `a`, here) and never re-parses it — so a
+    /// *count* (`track_count`, `order_len`, …) can never change post-flip,
+    /// invalidated or not. Equal-length titles over an otherwise-identical
+    /// shape keep every byte range `self.sec`/`self.h` recorded for `a` valid
+    /// for `b` too, so the *content* a live read serves is the only — and a
+    /// genuinely cache-sensitive — observable.
+    fn minimal_input(title: &str) -> CatalogInput {
+        CatalogInput {
+            tracks: vec![TrackInput {
+                title: title.into(),
+                folder: 1,
+                disc_no: 1,
+                track_no: 1,
+                file_name: format!("{title}.flac"),
+                uid: 1,
+                ..Default::default()
+            }],
+            artists: vec!["A".into()],
+            genres: vec!["G".into()],
+            albums: vec![AlbumMeta {
+                title: "X".into(),
+                folder: 1,
+                disc_count: 1,
+                ..Default::default()
+            }],
+            folders: vec![
+                FolderInput::default(),
+                FolderInput {
+                    path: "X".into(),
+                    parent: 0,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// A member whose single track is titled `title_a` while the shared flag
+    /// is false, `title_b` (same byte length as `title_a` — see
+    /// [`minimal_input`]) once flipped true. Returns the boxed member and the
+    /// shared flip flag; flip the backing buffer with
+    /// `flag.store(true, Ordering::SeqCst)`.
+    fn member(
+        title_a: &str,
+        title_b: &str,
+    ) -> (Box<dyn CatalogInvalidate + Send>, Arc<AtomicBool>) {
+        assert_eq!(
+            title_a.len(),
+            title_b.len(),
+            "fixture titles must share a byte length so both bakes share one section layout"
+        );
+        let a = write_index(&minimal_input(title_a)).unwrap();
+        let b = write_index(&minimal_input(title_b)).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let src = SwitchSource::new(a, b, flag.clone());
+        (
+            Box::new(IndexReader::new(CachedSource::<_, 4>::new(src))),
+            flag,
+        )
+    }
+
+    /// Resolve track `id`'s title into an owned `String` (through whatever
+    /// caching the catalog — and, for a `MultiCatalog`, its member — does).
+    fn title_of(cat: &dyn Catalog, id: u32) -> String {
+        let rec = cat.track(id).unwrap();
+        let mut buf = [0u8; 32];
+        let n = cat.resolve_str(rec.title, &mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn invalidate_fans_out_to_member_caches() {
+        // single member; prime the cache on A ("aaaaa"), flip to B ("zzzzz"),
+        // still cached ⇒ "aaaaa"; invalidate ⇒ "zzzzz".
+        let (m, flag) = member("aaaaa", "zzzzz");
+        let mut multi = MultiCatalog::new(vec![m]);
+
+        assert_eq!(title_of(&multi, pack(0, 0)), "aaaaa");
+        flag.store(true, Ordering::SeqCst);
+        assert_eq!(
+            title_of(&multi, pack(0, 0)),
+            "aaaaa",
+            "the member's block cache must still serve the pre-flip read"
+        );
+        multi.invalidate_all();
+        assert_eq!(
+            title_of(&multi, pack(0, 0)),
+            "zzzzz",
+            "invalidate_all must fan out to the member's cache"
+        );
+    }
+
+    #[test]
+    fn invalidate_clears_the_merge_memo() {
+        // Two members (k > 1): `order()` materializes and memoizes a merged
+        // Title order the first time it's read. Build the memo while member 0
+        // sorts first ("aaaaa" < "mmmmm"), flip both members' content so the
+        // *un-memoized* order would put member 1 first ("mmmmm" < "zzzzz"),
+        // then confirm `invalidate_all` clears the memo too: without that,
+        // the stale materialized `Vec` would keep answering with the
+        // pre-flip order even though both members' own caches were fanned
+        // out and cleared.
+        let (m0, flag0) = member("aaaaa", "zzzzz");
+        let (m1, flag1) = member("mmmmm", "mmmmm");
+        let mut multi = MultiCatalog::new(vec![m0, m1]);
+
+        assert_eq!(multi.order(BrowseAxis::Title, 0).unwrap(), pack(0, 0));
+        assert_eq!(multi.order(BrowseAxis::Title, 1).unwrap(), pack(1, 0));
+        assert_eq!(
+            multi.cached_axes(),
+            1,
+            "the Title order must be memoized by now"
+        );
+
+        flag0.store(true, Ordering::SeqCst);
+        flag1.store(true, Ordering::SeqCst);
+
+        // Stale: the memoized order keeps answering with the pre-flip order.
+        assert_eq!(multi.order(BrowseAxis::Title, 0).unwrap(), pack(0, 0));
+
+        multi.invalidate_all();
+        assert_eq!(
+            multi.order(BrowseAxis::Title, 0).unwrap(),
+            pack(1, 0),
+            "invalidate_all must clear the merge memo so it rebuilds over fresh member reads"
+        );
+        assert_eq!(multi.order(BrowseAxis::Title, 1).unwrap(), pack(0, 0));
+    }
+}

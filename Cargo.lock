@@ -2417,10 +2417,12 @@ dependencies = [
 name = "soul-audio-multicatalog"
 version = "0.1.0"
 dependencies = [
+ "embedded-io 0.6.1",
  "soul-audio-catalog",
  "soul-audio-core",
  "soul-audio-import",
  "soul-audio-index",
+ "soul-audio-repository",
 ]
 
 [[package]]
