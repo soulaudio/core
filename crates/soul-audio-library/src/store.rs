@@ -11,14 +11,15 @@
 //! `relink`) land in later tasks; their outcome/error types are defined here
 //! so the crate compiles against the full planned surface from the start.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use soul_audio_catalog::LoudnessRec;
-use soul_audio_import::{Ghost, Metadata, ScanCache, SkippedGroup, journal};
+use soul_audio_import::{Ghost, Metadata, ScanCache, ScanProgress, SkippedGroup, journal};
 
-use crate::{IndexBlob, Library};
+use crate::{IndexBlob, Library, ScanStatePersister};
 
 /// One configured source's write-side state: its warm [`ScanCache`] (identity
 /// and metadata, carried across rescans), the last bytes baked for it (`None`
@@ -224,6 +225,220 @@ impl LibraryStore {
             .collect();
         self.snapshot = Arc::new(Library::from_source_bytes(&roots, bytes));
     }
+
+    /// Whether the store currently holds baked bytes for `root`.
+    fn has_bytes(&self, root: &Path) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.root.as_path() == root && s.bytes.is_some())
+    }
+
+    /// Insert or update the source for `root` with fresh `source_uid`/`cache`/
+    /// `bytes`, preserving its `published` flag (set later by the publish pass).
+    /// A new source is appended; the publish/retire/reorder passes fix ordering.
+    fn upsert_source(
+        &mut self,
+        root: PathBuf,
+        source_uid: u64,
+        cache: ScanCache,
+        bytes: Option<IndexBlob>,
+    ) {
+        if let Some(s) = self.sources.iter_mut().find(|s| s.root == root) {
+            s.source_uid = source_uid;
+            s.cache = cache;
+            s.bytes = bytes;
+        } else {
+            self.sources.push(SourceState {
+                root,
+                source_uid,
+                cache,
+                bytes,
+                published: false,
+            });
+        }
+    }
+
+    /// Rescan the configured sources, owning the whole unit-of-work: decide which
+    /// roots to re-read (full vs scoped), scan + bake them, persist each root's
+    /// identity BEFORE publishing it (holding a persist-failed root to its prior
+    /// bytes), reuse unaffected roots' bytes verbatim, retire de-configured roots,
+    /// and rebuild the published snapshot once at the end.
+    ///
+    /// `to_scan` is the enabled + reachable subset of `configured`, in configured
+    /// order (the host does that filtering). `affected` is `None` for a full
+    /// rescan, `Some` for a scoped (watcher-driven) one. `still_current` is checked
+    /// right before persisting: if it returns `false` the result is discarded and
+    /// nothing is mutated (a concurrent config change raced this scan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescan(
+        &mut self,
+        to_scan: &[PathBuf],
+        configured: &HashSet<PathBuf>,
+        affected: Option<&HashSet<PathBuf>>,
+        loudness: &HashMap<u64, LoudnessRec>,
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        still_current: &dyn Fn() -> bool,
+        persister: &dyn ScanStatePersister,
+    ) -> anyhow::Result<RescanOutcome> {
+        // 1. Which of `to_scan` to actually re-read: a full rescan reads all of
+        //    them; a scoped one reads only the affected roots plus any root the
+        //    store has no bytes for yet (first time seen).
+        let rescan_roots: Vec<PathBuf> = to_scan
+            .iter()
+            .filter(|root| match affected {
+                None => true,
+                Some(aff) => aff.contains(*root) || !self.has_bytes(root.as_path()),
+            })
+            .cloned()
+            .collect();
+
+        // 2. Priors for the rescanned roots: the store's warm cache, else the
+        //    persister's durable prior, else a cold default.
+        let priors: Vec<ScanCache> = rescan_roots
+            .iter()
+            .map(|root| {
+                self.sources
+                    .iter()
+                    .find(|s| &s.root == root)
+                    .map(|s| s.cache.clone())
+                    .or_else(|| persister.load_prior(root))
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        // 3. Scan + bake the affected roots.
+        let build = Library::scan_many_incremental(
+            &rescan_roots,
+            &priors,
+            max_threads,
+            target,
+            progress,
+            loudness,
+        )?;
+
+        // 4. Stale bail BEFORE any mutation: a concurrent config change raced this
+        //    scan, so discard it and commit nothing.
+        if !still_current() {
+            return Ok(RescanOutcome {
+                snapshot: self.snapshot.clone(),
+                committed: Vec::new(),
+                not_saved: Vec::new(),
+                removed: Vec::new(),
+                skipped: Vec::new(),
+                truncate_marks: Vec::new(),
+                metadata: Vec::new(),
+                stale: true,
+            });
+        }
+
+        // 5. Persist-identity-before-publish, per rescanned root.
+        let mut committed = Vec::new();
+        let mut not_saved = Vec::new();
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut truncate_marks = Vec::new();
+        let mut metadata = Vec::new();
+        for rs in build.roots {
+            // A reset means the root was still on record with a DIFFERENT uid
+            // (its durable identity was lost and a fresh namespace was minted). A
+            // never-seen root (`None`) is a first scan, NOT a reset - mirror the
+            // host's `is_some_and`, not a bare `!= Some(..)` which misreads `None`.
+            let identity_reset = persister
+                .recorded_source_uid(&rs.root)
+                .is_some_and(|recorded| recorded != rs.source_uid);
+            match persister.persist_identity(&rs.root, rs.cache.identity()) {
+                Ok(()) => {
+                    if !rs.removed.is_empty() {
+                        removed.push((rs.root.clone(), rs.removed.clone()));
+                    }
+                    if !rs.skipped.is_empty() {
+                        skipped.push((rs.root.clone(), rs.skipped.clone()));
+                    }
+                    // Only a root that actually read journal lines has a mark to
+                    // truncate (the host guards this; an empty mark is a no-op we
+                    // must not surface).
+                    if !rs.journal_mark.is_empty() {
+                        truncate_marks.push((rs.root.clone(), rs.journal_mark.clone()));
+                    }
+                    metadata.push((rs.root.clone(), rs.cache.metadata().clone()));
+                    committed.push(CommittedRoot {
+                        root: rs.root.clone(),
+                        source_uid: rs.source_uid,
+                        identity_reset,
+                        missing: rs.ghosts.len(),
+                        moved: rs.moves.len(),
+                        relinked: rs.relinked.len(),
+                    });
+                    self.upsert_source(rs.root, rs.source_uid, rs.cache, Some(rs.bytes));
+                }
+                Err(e) => {
+                    not_saved.push((rs.root.clone(), e.to_string()));
+                    // Hold the last saved state (persist failed, so the fresh uids are
+                    // NOT durable and must not be published): an existing source keeps
+                    // its prior bytes + cache + uid untouched, falling back to empty
+                    // bytes only if it never baked any; a brand-new root is held as an
+                    // empty source with a DEFAULT cache (never the scan's un-persisted
+                    // fresh identity), matching the host's `prior.unwrap_or_default()`.
+                    if let Some(i) = self.sources.iter().position(|s| s.root == rs.root) {
+                        if self.sources[i].bytes.is_none() {
+                            self.sources[i].bytes = Some(soul_audio_import::empty_index()?.into());
+                        }
+                    } else {
+                        let cache = ScanCache::default();
+                        let source_uid = cache.source_uid();
+                        self.sources.push(SourceState {
+                            root: rs.root.clone(),
+                            source_uid,
+                            cache,
+                            bytes: Some(soul_audio_import::empty_index()?.into()),
+                            published: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 6. Publish: a source contributes to the snapshot iff its root is in
+        //    `to_scan` (reused, unaffected roots keep their existing bytes).
+        let to_scan_set: HashSet<&PathBuf> = to_scan.iter().collect();
+        for s in &mut self.sources {
+            s.published = to_scan_set.contains(&s.root);
+        }
+
+        // 7. Retire + drop any source whose root is no longer configured.
+        let mut i = 0;
+        while i < self.sources.len() {
+            if configured.contains(&self.sources[i].root) {
+                i += 1;
+            } else {
+                persister.retire(&self.sources[i].root);
+                self.sources.remove(i);
+            }
+        }
+
+        // 8. Order published sources by `to_scan` (snapshot = configured order),
+        //    then rebuild the snapshot once.
+        self.sources.sort_by_key(|s| {
+            to_scan
+                .iter()
+                .position(|r| r == &s.root)
+                .unwrap_or(usize::MAX)
+        });
+        self.rebuild();
+
+        Ok(RescanOutcome {
+            snapshot: self.snapshot.clone(),
+            committed,
+            not_saved,
+            removed,
+            skipped,
+            truncate_marks,
+            metadata,
+            stale: false,
+        })
+    }
 }
 
 impl Default for LibraryStore {
@@ -313,5 +528,372 @@ mod tests {
         store.rebuild();
 
         assert_eq!(store.snapshot().roots(), [published_root].as_slice());
+    }
+
+    // --- rescan ---------------------------------------------------------
+
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A [`ScanStatePersister`] that records every `persist_identity`/`retire`
+    /// call and can be told to fail `persist_identity` for a given set of
+    /// roots, so a test can drive the held-back (persist-failed) path.
+    #[derive(Default)]
+    struct RecordingPersister {
+        fail: HashSet<PathBuf>,
+        persisted: Mutex<Vec<PathBuf>>,
+        retired: Mutex<Vec<PathBuf>>,
+    }
+
+    impl RecordingPersister {
+        fn failing(roots: &[PathBuf]) -> RecordingPersister {
+            RecordingPersister {
+                fail: roots.iter().cloned().collect(),
+                ..RecordingPersister::default()
+            }
+        }
+        fn persisted_roots(&self) -> Vec<PathBuf> {
+            self.persisted.lock().unwrap().clone()
+        }
+        fn retired_roots(&self) -> Vec<PathBuf> {
+            self.retired.lock().unwrap().clone()
+        }
+    }
+
+    impl ScanStatePersister for RecordingPersister {
+        fn persist_identity(
+            &self,
+            root: &std::path::Path,
+            _identity: &soul_audio_import::Identity,
+        ) -> std::io::Result<()> {
+            self.persisted.lock().unwrap().push(root.to_path_buf());
+            if self.fail.contains(root) {
+                Err(std::io::Error::other("persist boom"))
+            } else {
+                Ok(())
+            }
+        }
+        fn persist_metadata(&self, _root: &std::path::Path, _metadata: &Metadata) {}
+        fn retire(&self, root: &std::path::Path) {
+            self.retired.lock().unwrap().push(root.to_path_buf());
+        }
+    }
+
+    /// A unique scratch directory under the OS temp dir, cleared if a previous
+    /// run left it behind.
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "soul_audio_library_store_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A minimal valid PCM WAV of `frames` stereo frames at `rate` (silence):
+    /// enough for the importer to bake a real track out of it.
+    fn wav(rate: u32, frames: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let block_align = channels * bits / 8;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u32::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.resize(v.len() + data_len as usize, 0);
+        v
+    }
+
+    fn configured_set(roots: &[PathBuf]) -> HashSet<PathBuf> {
+        roots.iter().cloned().collect()
+    }
+
+    fn bytes_for(store: &LibraryStore, root: &PathBuf) -> IndexBlob {
+        store
+            .source_bytes()
+            .into_iter()
+            .find(|(r, _)| r == root)
+            .map(|(_, b)| b)
+            .expect("root has baked bytes")
+    }
+
+    #[test]
+    fn rescan_full_over_two_roots_aggregates_both_counts() {
+        let root_a = tmpdir("rescan_full_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root_a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("rescan_full_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root_a.clone(), root_b.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        let persister = RecordingPersister::default();
+
+        let out = store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &persister,
+            )
+            .unwrap();
+
+        assert!(!out.stale);
+        // snapshot track count == sum of both roots (2 + 1).
+        assert_eq!(out.snapshot.read(|r| r.catalog().track_count()), 3);
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 3);
+        // published in to_scan order.
+        assert_eq!(store.snapshot().roots(), to_scan.as_slice());
+        assert_eq!(out.committed.len(), 2);
+        assert!(out.not_saved.is_empty());
+        // both roots had their identity persisted before publish.
+        assert_eq!(persister.persisted_roots().len(), 2);
+    }
+
+    #[test]
+    fn rescan_scoped_reuses_the_unaffected_roots_bytes() {
+        let root_a = tmpdir("rescan_scoped_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("rescan_scoped_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root_b.join("b2.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root_a.clone(), root_b.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+
+        // Full scan to populate both roots.
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 3);
+        let root_b_before = bytes_for(&store, &root_b);
+
+        // Add a file to root_a, scoped rescan of only root_a: root_b is reused.
+        std::fs::write(root_a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let affected: HashSet<PathBuf> = [root_a.clone()].into_iter().collect();
+        let persister = RecordingPersister::default();
+        let out = store
+            .rescan(
+                &to_scan,
+                &configured,
+                Some(&affected),
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &persister,
+            )
+            .unwrap();
+
+        // Only root_a was re-scanned (persisted); root_b was never touched.
+        assert_eq!(persister.persisted_roots(), vec![root_a.clone()]);
+        // Snapshot still carries both roots, with root_a's new file (2 + 2).
+        assert_eq!(out.snapshot.read(|r| r.catalog().track_count()), 4);
+        assert_eq!(store.snapshot().roots(), to_scan.as_slice());
+        // root_b's bytes are the SAME allocation, reused verbatim.
+        let root_b_after = bytes_for(&store, &root_b);
+        assert!(
+            Arc::ptr_eq(&root_b_after, &root_b_before),
+            "root_b bytes reused verbatim (same Arc)"
+        );
+    }
+
+    #[test]
+    fn rescan_persist_failure_holds_prior_bytes_and_lists_not_saved() {
+        let root_a = tmpdir("rescan_fail_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("rescan_fail_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root_a.clone(), root_b.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+
+        // First successful scan: both committed, both single-track.
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        let prior_b = bytes_for(&store, &root_b);
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 2);
+
+        // Add a file to root_b, then rescan with a persister that fails root_b.
+        std::fs::write(root_b.join("b2.wav"), wav(48_000, 48_000)).unwrap();
+        let failing = RecordingPersister::failing(std::slice::from_ref(&root_b));
+        let out = store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &failing,
+            )
+            .unwrap();
+
+        // root_b held back: listed in not_saved, keeps its prior bytes.
+        assert_eq!(out.not_saved.len(), 1);
+        assert_eq!(out.not_saved[0].0, root_b);
+        let held_b = bytes_for(&store, &root_b);
+        assert!(
+            Arc::ptr_eq(&held_b, &prior_b),
+            "root_b retains its last saved bytes"
+        );
+        // Only root_a committed.
+        assert_eq!(out.committed.len(), 1);
+        assert_eq!(out.committed[0].root, root_a);
+        // Published library still reflects root_b's OLD count (b2.wav not live): 2.
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 2);
+    }
+
+    #[test]
+    fn rescan_retires_and_drops_a_deconfigured_root() {
+        let root_a = tmpdir("rescan_retire_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("rescan_retire_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut store = LibraryStore::new();
+        let both = vec![root_a.clone(), root_b.clone()];
+        let target = AtomicUsize::new(1);
+        store
+            .rescan(
+                &both,
+                &configured_set(&both),
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 2);
+
+        // Reconfigure to only root_a: root_b is de-configured.
+        let only_a = vec![root_a.clone()];
+        let persister = RecordingPersister::default();
+        store
+            .rescan(
+                &only_a,
+                &configured_set(&only_a),
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &persister,
+            )
+            .unwrap();
+
+        // root_b retired durably, dropped from the store, gone from the snapshot.
+        assert_eq!(persister.retired_roots(), vec![root_b.clone()]);
+        assert!(store.source_bytes().iter().all(|(r, _)| *r != root_b));
+        assert_eq!(store.snapshot().roots(), only_a.as_slice());
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 1);
+    }
+
+    #[test]
+    fn rescan_stale_bails_without_mutating_anything() {
+        let root_a = tmpdir("rescan_stale_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root_a.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        let snapshot_before = store.snapshot();
+        let bytes_before = store.source_bytes();
+
+        // A concurrent config change makes this result stale: bail, commit nothing.
+        let persister = RecordingPersister::default();
+        let out = store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &mut |_| {},
+                &|| false,
+                &persister,
+            )
+            .unwrap();
+
+        assert!(out.stale);
+        assert!(out.committed.is_empty());
+        assert!(out.not_saved.is_empty());
+        assert!(out.removed.is_empty());
+        assert!(out.metadata.is_empty());
+        // Nothing was persisted or retired.
+        assert!(persister.persisted_roots().is_empty());
+        assert!(persister.retired_roots().is_empty());
+        // The handed-back snapshot is the UNCHANGED prior one; store state intact.
+        assert!(Arc::ptr_eq(&out.snapshot, &snapshot_before));
+        assert!(Arc::ptr_eq(&store.snapshot(), &snapshot_before));
+        assert_eq!(store.source_bytes(), bytes_before);
     }
 }
