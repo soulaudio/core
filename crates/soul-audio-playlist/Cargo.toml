@@ -14,7 +14,11 @@ default = []
 # Opt-in (de)serialization of the locator/snapshot/playlist types. Off by default
 # so the no_std / `--no-default-features` surface stays within the T1 external
 # set {embedded-io, libm}. serde is pulled with `alloc` + `derive`, no std.
-serde = ["dep:serde"]
+serde = ["dep:serde", "soul-audio-catalog/serde"]
+
+[dependencies]
+# The shared `TrackRef` (no_std, no-alloc kernel crate; no new external deps).
+soul-audio-catalog = { path = "../soul-audio-catalog" }
 
 [dependencies.serde]
 version = "1"

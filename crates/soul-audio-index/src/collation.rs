@@ -34,13 +34,30 @@ const ARTICLES: &[&str] = &[
 /// A byte-comparable collation key: `key(a).cmp(&key(b))` is the browse order.
 #[must_use]
 pub fn key(s: &str) -> Vec<u8> {
-    let lower = s.to_lowercase();
-    let primary = strip_article(&lower);
-    let mut out = Vec::with_capacity(lower.len() * 2 + 2);
-    natural_into(primary, &mut out);
-    out.push(0x00); // section break: article-stripped primary, then full-name tiebreak
-    natural_into(&lower, &mut out);
+    let mut out = Vec::new();
+    key_into(s, &mut out, &mut String::new());
     out
+}
+
+/// [`key`] written into `out` (cleared first), lower-casing through `lower`:
+/// reusing both buffers makes a bulk key pass allocation-free once they have
+/// grown. The bytes are exactly those of [`key`].
+pub fn key_into(s: &str, out: &mut Vec<u8>, lower: &mut String) {
+    lower.clear();
+    if s.is_ascii() {
+        // `str::to_lowercase` on ASCII is exactly the ASCII mapping.
+        lower.push_str(s);
+        lower.make_ascii_lowercase();
+    } else {
+        // Non-ASCII keeps the full Unicode rules (e.g. final sigma).
+        lower.push_str(&s.to_lowercase());
+    }
+    let primary = strip_article(lower);
+    out.clear();
+    out.reserve(lower.len() * 2 + 2);
+    natural_into(primary, out);
+    out.push(0x00); // section break: article-stripped primary, then full-name tiebreak
+    natural_into(lower, out);
 }
 
 /// Drop a single leading article, but only if a non-empty remainder follows.
@@ -60,34 +77,36 @@ fn strip_article(lower: &str) -> &str {
 /// `0x01, len, digits` (leading zeros trimmed), so "2" (len 1) sorts before "10"
 /// (len 2). Other scalars pass through as their UTF-8 bytes.
 fn natural_into(s: &str, out: &mut Vec<u8>) {
-    let mut chars = s.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            let mut digits = String::new();
-            while let Some(&d) = chars.peek() {
-                if d.is_ascii_digit() {
-                    digits.push(d);
-                    chars.next();
-                } else {
-                    break;
-                }
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
             }
-            let trimmed = digits.trim_start_matches('0');
-            let t = if trimmed.is_empty() { "0" } else { trimmed };
+            let run = &b[start..i];
+            let zeros = run.iter().take_while(|&&d| d == b'0').count();
+            let t: &[u8] = if zeros == run.len() {
+                b"0"
+            } else {
+                &run[zeros..]
+            };
             out.push(0x01);
             out.push(t.len().min(255) as u8);
-            out.extend_from_slice(t.as_bytes());
+            out.extend_from_slice(t);
         } else {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            chars.next();
+            // Not an ASCII digit: copy the byte (UTF-8 continuation bytes are
+            // never ASCII digits, so every scalar passes through whole).
+            out.push(b[i]);
+            i += 1;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::key;
+    use super::{key, key_into};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -125,5 +144,68 @@ mod tests {
         // "The" alone (no following word) must not collapse to an empty key.
         assert!(!key("The").is_empty());
         assert_ne!(key("The"), key(""));
+    }
+
+    /// The pre-buffer-reuse algorithm, verbatim: `key_into` must match it byte
+    /// for byte (baked order tables depend on it).
+    fn reference_key(s: &str) -> Vec<u8> {
+        let lower = s.to_lowercase();
+        let primary = super::strip_article(&lower);
+        let mut out = Vec::new();
+        ref_natural(primary, &mut out);
+        out.push(0x00);
+        ref_natural(&lower, &mut out);
+        out
+    }
+
+    fn ref_natural(part: &str, out: &mut Vec<u8>) {
+        let mut chars = part.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                let mut digits = alloc::string::String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        digits.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let trimmed = digits.trim_start_matches('0');
+                let t = if trimmed.is_empty() { "0" } else { trimmed };
+                out.push(0x01);
+                out.push(t.len().min(255) as u8);
+                out.extend_from_slice(t.as_bytes());
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                chars.next();
+            }
+        }
+    }
+
+    #[test]
+    fn key_into_matches_the_reference_and_reuses_buffers() {
+        let (mut out, mut lower) = (Vec::new(), alloc::string::String::new());
+        for s in [
+            "",
+            "0",
+            "000",
+            "The",
+            "The Beatles",
+            "L'Amour 007",
+            "Track 2 of 10",
+            "ΟΔΟΣ ΣΟΦΙΑΣ",
+            "İstanbul",
+            "夜に駆ける 2",
+            "Ária ÀB",
+            "🎵 99 Luftballons",
+            "a1b22c333",
+            &"9".repeat(300),
+        ] {
+            key_into(s, &mut out, &mut lower);
+            assert_eq!(out, reference_key(s), "{s}");
+            assert_eq!(key(s), out, "{s}");
+        }
     }
 }

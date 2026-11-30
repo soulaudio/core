@@ -57,10 +57,15 @@ fn the_architecture_doc_points_at_a_spec_that_exists() {
         "docs/ARCHITECTURE.md no longer names {pointer} as the canonical layout"
     );
     let spec = read(pointer);
-    for label in ["HEADER", "TRACK RECORD", "ALBUM RECORD", "FOLDER RECORD"] {
+    // v9 is columnar: the canonical module doc names each section — HEADER, the
+    // section DIRECTORY, then the per-entity tables (TRACKS/ALBUMS/FOLDERS, …).
+    // Hold the doc to naming the format's load-bearing sections so a silent
+    // layout change is caught here before it ships baked cards the reader cannot
+    // read. (Labels are alignment-padded in the doc, so match the prefix only.)
+    for label in ["HEADER", "DIRECTORY", "TRACKS", "ALBUMS", "FOLDERS"] {
         assert!(
-            spec.contains(&format!("//! {label} (")),
-            "the canonical spec no longer documents a {label}"
+            spec.contains(&format!("//! {label}")),
+            "the canonical spec no longer documents a {label} section"
         );
     }
 }

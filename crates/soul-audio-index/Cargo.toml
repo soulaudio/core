@@ -35,14 +35,26 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 name = "roundtrip"
 required-features = ["build"]
 
-# Counting-allocator probe over real baked v8 bytes (needs the baker).
+# Counting-allocator probe over real baked v9 bytes (needs the baker).
 [[test]]
 name = "reader_no_alloc"
+required-features = ["build"]
+
+# Corrupt / truncated / foreign files never panic the reader (bakes fixtures).
+[[test]]
+name = "corrupt"
 required-features = ["build"]
 
 # Reader performance baseline (hand-rolled timer, no criterion — matches
 # soul-audio-core's throughput bench). Needs `build` to bake the fixtures.
 [[bench]]
 name = "reader"
+harness = false
+required-features = ["build"]
+
+# Bake budgets (spec §5) for `cargo xtask bench-check`: in-memory bake time,
+# allocator-counted peak, to-file equality, bytes/track over `build::synth`.
+[[bench]]
+name = "bake"
 harness = false
 required-features = ["build"]

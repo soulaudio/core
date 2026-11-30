@@ -49,6 +49,8 @@ pub fn read_dsf<S: SeekSource>(
         sample_rate: Some(sample_rate),
         channels: Some(channels as u16),
         total_frames: Some(sample_count),
+        bits_per_sample: Some(1),
+        flac_md5: None,
     };
 
     if metadata_ptr != 0 {
@@ -140,6 +142,7 @@ mod tests {
         let facts = super::read_dsf(&mut src, &mut scratch, &mut c).unwrap();
         assert_eq!(facts.sample_rate, Some(2_822_400));
         assert_eq!(facts.channels, Some(2));
+        assert_eq!(facts.bits_per_sample, Some(1));
         assert_eq!(facts.total_frames, Some(5_644_800));
         assert!(
             c.fields

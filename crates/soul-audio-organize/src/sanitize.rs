@@ -10,62 +10,14 @@
 //! …) gets a `_` appended so it can never name a real device; and an empty
 //! result becomes `_`. All other Unicode is preserved verbatim.
 
-/// Windows-reserved device names, checked case-insensitively. `COM1`..=`COM9`
-/// and `LPT1`..=`LPT9` are handled separately (a single trailing digit `1`–`9`).
-const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+pub(crate) use soul_audio_index::names::{sanitize_file_name, sanitize_segment};
 
-/// Windows-illegal filename characters.
+/// Windows-illegal filename characters, replaced with `_` when sanitizing a
+/// source file's extension. The segment/file-name sanitizers themselves live in
+/// `soul_audio_index::names`; the extension is sanitized here because it is the
+/// one destination path component taken from the source file name rather than a
+/// template.
 const ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-
-/// Is `stem` (the part of a segment before its first `.`) a reserved device name?
-fn is_reserved_stem(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    if RESERVED.contains(&upper.as_str()) {
-        return true;
-    }
-    if let Some(rest) = upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"))
-    {
-        // Exactly one digit, 1–9 (COM0, COM10, COM are all fine).
-        let mut chars = rest.chars();
-        if let (Some(d), None) = (chars.next(), chars.next()) {
-            return d.is_ascii_digit() && d != '0';
-        }
-    }
-    false
-}
-
-/// Make `s` safe as a file **name** that keeps its extension: like
-/// [`sanitize_segment`], except that a reserved device stem gets its `_`
-/// before the extension (`con.txt` → `con_.txt`, not `con.txt_`).
-pub(crate) fn sanitize_file_name(s: &str) -> String {
-    let mut out = clean(s);
-    let stem_end = out.find('.').unwrap_or(out.len());
-    if is_reserved_stem(&out[..stem_end]) {
-        out.insert(stem_end, '_');
-    }
-    out
-}
-
-/// Illegal/control characters → `_`, surrounding spaces and trailing dots
-/// trimmed, empty → `_` (the shared part of the two sanitizers).
-fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if ILLEGAL.contains(&c) || matches!(c, '\u{0}'..='\u{1f}') {
-            out.push('_');
-        } else {
-            out.push(c);
-        }
-    }
-    let trimmed = out.trim_start_matches(' ').trim_end_matches([' ', '.']);
-    if trimmed.is_empty() {
-        "_".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
 
 /// Sanitize a file **extension** taken from a source file name, returning
 /// `None` when nothing usable is left (so the caller appends no `.` at all).
@@ -81,8 +33,8 @@ fn clean(s: &str) -> String {
 /// `track.` is the sharper case: appending an empty extension leaves a trailing
 /// dot, which Windows silently strips — so the planned path and the path that
 /// actually appears on disk differ, and a collision the planner thought it had
-/// resolved can reappear. [`clean`] already trims trailing dots for exactly
-/// this reason; this keeps the append from putting one back.
+/// resolved can reappear. The segment sanitizers already trim trailing dots for
+/// exactly this reason; this keeps the append from putting one back.
 ///
 /// Legitimate extensions (`flac`, `mp3`, `M4A`) pass through untouched, case
 /// preserved.
@@ -101,19 +53,6 @@ pub(crate) fn sanitize_extension(ext: &str) -> Option<String> {
         .trim_start_matches(' ')
         .trim_end_matches([' ', '.']);
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-/// Make `s` safe to use as a single path segment on the host filesystem.
-pub(crate) fn sanitize_segment(s: &str) -> String {
-    // Windows strips trailing dots/spaces; also drop surrounding spaces. Leading
-    // dots are preserved on purpose.
-    let mut out = clean(s);
-    // Reserved-name check on the stem (before any `.`), so `CON.foo` is caught too.
-    let stem = out.split('.').next().unwrap_or(&out);
-    if is_reserved_stem(stem) {
-        out.push('_');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -187,5 +126,13 @@ mod tests {
             sanitize_segment("...And Justice for All"),
             "...And Justice for All"
         );
+    }
+
+    #[test]
+    fn fullwidth_cjk_and_trailing_dot_titles() {
+        assert_eq!(sanitize_segment("Re：Zero"), "Re：Zero");
+        assert_eq!(sanitize_segment("夜に駆ける?"), "夜に駆ける_");
+        assert_eq!(sanitize_segment("Vol. 2."), "Vol. 2");
+        assert_eq!(sanitize_segment("*"), "_");
     }
 }

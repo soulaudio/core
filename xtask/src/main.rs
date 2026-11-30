@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::process::{Command, exit};
 
+mod bench_check;
 mod commit_msg;
 mod convolve_tables;
 mod filterbank_tables;
@@ -18,7 +19,7 @@ mod sbr_tables;
 mod silk_tables;
 mod vorbis_tables;
 
-const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|check-commit-msg <file>|gen-resample-tables|gen-convolve-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
+const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|bench-check|check-commit-msg <file>|gen-resample-tables|gen-convolve-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -29,6 +30,19 @@ fn main() {
         "ci" => verify(),
         "precommit" => gate::precommit(),
         "qa-audio" => qa_audio(),
+        // Read-only scan + bake of a real library (SOUL_REAL_LIB); never part of `ci`.
+        "real-lib-check" => run(&[
+            "test",
+            "-p",
+            "soul-audio-import",
+            "--test",
+            "real_library",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ]),
+        // Release benches vs the v9 budgets (spec §5); its own CI job, never part of `ci`.
+        "bench-check" => bench_check::run(),
         "check-commit-msg" => commit_msg::check(std::env::args().nth(2)),
         "gen-resample-tables" => resample_tables::run(),
         "check-resample-tables" => resample_tables::check(),
@@ -121,9 +135,13 @@ fn verify() -> Result<(), String> {
         "-D",
         "warnings",
     ])?;
-    // Rustdoc of the std adapters whose docs link into `build`-gated and
-    // private items: a broken or private intra-doc link is an error. Scoped to
-    // these crates (cheap: no codegen) rather than the whole workspace.
+    // Rustdoc gate for every crate the v9 data layer touches: a broken or
+    // private intra-doc link (a renamed/removed item a doc still names, a public
+    // doc pointing at a private item) is an error. Scoped to these crates
+    // (cheap: no codegen) rather than the whole workspace. `soul-audio-index`
+    // under `build` covers both the no_std reader and the std baker; the
+    // `soul-audio-tags` kernel doc is checked under `std` so its `alloc`/`std`
+    // items resolve.
     for args in [
         &[
             "doc",
@@ -135,6 +153,16 @@ fn verify() -> Result<(), String> {
         ][..],
         &["doc", "--no-deps", "-p", "soul-audio-import"][..],
         &["doc", "--no-deps", "-p", "soul-audio-organize"][..],
+        &["doc", "--no-deps", "-p", "soul-audio-catalog"][..],
+        &["doc", "--no-deps", "-p", "soul-audio-multicatalog"][..],
+        &[
+            "doc",
+            "--no-deps",
+            "-p",
+            "soul-audio-tags",
+            "--features",
+            "std",
+        ][..],
     ] {
         run_env(&[("RUSTDOCFLAGS", "-D warnings")], args)?;
     }

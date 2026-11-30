@@ -38,6 +38,7 @@ const MANIFEST: &[(&str, Tier)] = &[
     ("soul-audio-tags", Tier::Kernel),
     ("soul-audio-catalog", Tier::Kernel),
     ("soul-audio-index", Tier::Kernel), // default surface = the no-alloc reader
+    ("soul-audio-repository", Tier::Kernel), // sanctioned caching read layer over the index
     ("soul-audio-loudness", Tier::Kernel), // BS.1770 analyzer: no_std, no-alloc, libm-free
     // --- no_std + alloc (T1) ---
     ("soul-audio-queue", Tier::NoStdAlloc),
@@ -54,11 +55,12 @@ const MANIFEST: &[(&str, Tier)] = &[
     ("soul-audio-cli", Tier::StdAdapter),
     ("soul-audio-import", Tier::StdAdapter),
     ("soul-audio-organize", Tier::StdAdapter),
-    // reserved (planned) — enforced the moment they land in the workspace:
     ("soul-audio-artbake", Tier::StdAdapter),
+    ("soul-audio-multicatalog", Tier::StdAdapter),
+    ("soul-audio-library", Tier::StdAdapter),
+    // reserved (planned) — enforced the moment they land in the workspace:
     ("soul-audio-remote", Tier::StdAdapter),
     ("soul-audio-server", Tier::StdAdapter),
-    ("soul-audio-multicatalog", Tier::StdAdapter),
     ("soul-audio-mutable", Tier::StdAdapter),
     // --- Tests ---
     ("architecture-tests", Tier::Tests),

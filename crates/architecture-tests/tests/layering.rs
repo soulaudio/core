@@ -169,3 +169,32 @@ fn import_sits_above_the_shared_layer() {
         );
     }
 }
+
+/// Workspace crates allowed a direct normal dependency on `soul-audio-index`:
+/// the sanctioned read API (`soul-audio-repository`) and the std bakers that
+/// write the format (`soul-audio-multicatalog`, `soul-audio-import`,
+/// `soul-audio-organize`). Everyone else — notably `soul-audio-firmware` —
+/// must reach the index only through `soul-audio-repository`.
+const INDEX_DIRECT_DEP_ALLOWLIST: &[&str] = &[
+    "soul-audio-repository",
+    "soul-audio-multicatalog",
+    "soul-audio-import",
+    "soul-audio-organize",
+];
+
+#[test]
+fn index_is_only_reached_through_the_repository_or_internal_bakers() {
+    let md = MetadataCommand::new().exec().unwrap();
+    for id in &md.workspace_members {
+        let p = &md[id];
+        if normal_dep_names(p).contains(&"soul-audio-index".to_string()) {
+            assert!(
+                INDEX_DIRECT_DEP_ALLOWLIST.contains(&p.name.as_str()),
+                "{} has a direct normal dependency on soul-audio-index, but is not in \
+                 the allowlist {INDEX_DIRECT_DEP_ALLOWLIST:?} — read the card index \
+                 through soul-audio-repository instead",
+                p.name
+            );
+        }
+    }
+}

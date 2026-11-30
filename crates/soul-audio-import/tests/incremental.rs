@@ -89,8 +89,11 @@ fn incremental_bakes_identical_index_to_full_scan() {
     std::fs::copy(testdata("arted.flac"), root.join("album/02.flac")).unwrap();
     std::fs::copy(testdata("complex.flac"), root.join("03.flac")).unwrap();
 
-    let incremental = scan_incremental(&root, &ScanCache::default(), 8, &mut noop).unwrap();
-    let from_incremental = write_index(&incremental.input);
+    let mut incremental = scan_incremental(&root, &ScanCache::default(), 8, &mut noop).unwrap();
+    // `bake` is a one-shot (ephemeral, `source_uid` 0); a cold incremental
+    // scan mints a random one.
+    incremental.input.source_uid = 0;
+    let from_incremental = write_index(&incremental.input).unwrap();
     let from_full = bake(&root).unwrap();
     assert_eq!(
         from_incremental, from_full,
@@ -104,11 +107,14 @@ fn thread_count_does_not_change_the_result() {
     for i in 0..6 {
         std::fs::copy(testdata("tagged.flac"), root.join(format!("{i:02}.flac"))).unwrap();
     }
-    let one = scan_incremental(&root, &ScanCache::default(), 1, &mut noop).unwrap();
-    let many = scan_incremental(&root, &ScanCache::default(), 16, &mut noop).unwrap();
+    let mut one = scan_incremental(&root, &ScanCache::default(), 1, &mut noop).unwrap();
+    let mut many = scan_incremental(&root, &ScanCache::default(), 16, &mut noop).unwrap();
+    // Each cold scan mints its own random `source_uid`.
+    one.input.source_uid = 0;
+    many.input.source_uid = 0;
     assert_eq!(
-        write_index(&one.input),
-        write_index(&many.input),
+        write_index(&one.input).unwrap(),
+        write_index(&many.input).unwrap(),
         "parallel extraction must be deterministic (results placed in walk order)"
     );
 }
@@ -130,10 +136,12 @@ fn throttled_scan_bakes_identical_index_under_a_changing_target() {
             std::thread::sleep(std::time::Duration::from_millis(4));
             target.store(2, Ordering::SeqCst);
         });
-        let out = scan_incremental_throttled(&root, &ScanCache::default(), 16, &target, &mut noop)
-            .unwrap();
+        let mut out =
+            scan_incremental_throttled(&root, &ScanCache::default(), 16, &target, &mut noop)
+                .unwrap();
+        out.input.source_uid = 0;
         assert_eq!(
-            write_index(&out.input),
+            write_index(&out.input).unwrap(),
             bake(&root).unwrap(),
             "a throttled scan whose target moves mid-run still bakes a byte-identical index"
         );

@@ -1,0 +1,1087 @@
+//! The sanctioned library data-access surface for std consumers (desktop,
+//! server/CLI). This is the StdAdapter-tier sibling of
+//! [`soul-audio-repository`](soul_audio_repository): the repository stays
+//! `no_std` and read-only, so everything that needs `std` — scanning,
+//! baking, aggregating multiple sources, id/locator plumbing — lives here
+//! instead. [`Library`] owns the one `Repository<MultiCatalog>` the app
+//! reads through, built from per-source `.soulidx` blobs via the sanctioned
+//! `CachedSource` reader; no raw `IndexReader` is constructed outside the
+//! repository crate.
+//!
+//! # Read vs. write
+//!
+//! The crate is split along the same line as the rest of the data-access
+//! layer:
+//!
+//! - **Read**: [`Library::read`] hands a closure `&Repository<MultiCatalog>`
+//!   under the internal lock (`MultiCatalog` is `Send` but not `Sync`, so
+//!   `Library` serializes reads behind a `Mutex` and callers share
+//!   `Arc<Library>`). Use the repository's slices for per-entity reads, or
+//!   [`Repository::catalog`] when a projection needs the full `Catalog`
+//!   trait — e.g. building a view that groups tracks by album/artist/folder.
+//!   Id/locator helpers ([`Library::path_of`], [`Library::locate`],
+//!   [`Library::locator_of`], [`Library::resolve_locators`],
+//!   [`Library::resolve_playlist`], [`Library::duration_of`]) read the same
+//!   way, under the same lock.
+//! - **Write (unit-of-work)**: [`Library::scan`] / [`Library::scan_many`] /
+//!   [`Library::scan_many_incremental`] are the sanctioned way to populate a
+//!   `Library` from disk. Each scans the watched root(s), bakes the result
+//!   via [`soul_audio_import::bake`] / [`soul_audio_import::bake_input`]
+//!   (never a direct `soul-audio-index` dependency — that stays behind the
+//!   repository and the importer), and reads the baked bytes back through
+//!   the sanctioned `CachedSource` reader. [`Library::from_source_bytes`]
+//!   skips the scan and builds straight from already-baked per-source
+//!   blobs.
+//!
+//! # Rescan is reconstruction, not in-place invalidation
+//!
+//! A rescan does not mutate the existing `Repository`/`MultiCatalog` in
+//! place: `scan_many` and `scan_many_incremental` each build a **brand new**
+//! `Library` — fresh per-source readers over freshly baked bytes, wrapped in
+//! a fresh `MultiCatalog` and `Repository`. The caller swaps the old
+//! `Library` out for the new one (e.g. behind an `Arc`). This matters
+//! because `IndexReader` parses a source's header/section table once at
+//! construction; cache invalidation alone only refreshes block-cache
+//! *content*, never structural layout (track/album/artist counts, section
+//! offsets) — see [`soul-audio-repository`](soul_audio_repository) and the
+//! design spec for the header-reparse caveat. Reconstruction sidesteps that
+//! limitation entirely: a rescanned root always gets a freshly-parsed
+//! reader.
+//!
+//! [`Library::scan_many_incremental`] is the warm path: files unchanged
+//! since a prior [`soul_audio_import::ScanCache`] are reused rather than
+//! re-read, and the result ([`IncrementalBuild`]) carries back not just the
+//! new `library` but the updated per-root caches (persist them for the next
+//! warm startup), detected removals/skips, the re-baked bytes, and the
+//! full per-root [`RootScan`] (cache identity, moves, ghosts, relinks) the
+//! host needs to persist identity **before** publishing the new `Library`.
+//!
+//! # Examples
+//!
+//! Build from already-baked bytes and read a count through the repository:
+//!
+//! ```no_run
+//! use std::path::PathBuf;
+//! use soul_audio_library::Library;
+//! use soul_audio_catalog::Catalog;
+//!
+//! let bytes = std::fs::read("library.soulidx").unwrap().into();
+//! let lib = Library::from_source_bytes(&[PathBuf::from("/music")], vec![bytes]);
+//!
+//! let total = lib.read(|repo| repo.catalog().track_count());
+//! println!("{total} tracks");
+//! ```
+//!
+//! The incremental rescan shape (cold scan, no prior cache):
+//!
+//! ```no_run
+//! use std::collections::HashMap;
+//! use std::path::PathBuf;
+//! use std::sync::atomic::AtomicUsize;
+//! use soul_audio_library::Library;
+//!
+//! let roots = vec![PathBuf::from("/music")];
+//! let target = AtomicUsize::new(4); // live worker-count throttle, shared across roots
+//! let build = Library::scan_many_incremental(
+//!     &roots,
+//!     &[],                 // no prior ScanCache per root => a cold scan
+//!     4,                   // max worker threads
+//!     &target,
+//!     &mut |_progress| {}, // per-root ScanProgress callback
+//!     &HashMap::new(),     // audio_key -> LoudnessRec stamps, if any are known
+//! )?;
+//!
+//! // Persist `build.roots[i].cache` identity BEFORE swapping in the new
+//! // library — identity must survive a crash between bake and publish.
+//! let lib = build.library;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+
+use embedded_io_adapters::std::FromStd;
+use soul_audio_catalog::{Catalog, CatalogError, LoudnessRec};
+use soul_audio_import::{CoverChoice, Move, ScanCache, ScanProgress, SkippedGroup, journal};
+use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
+use soul_audio_playlist::{
+    CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, TrackLocator, TrackRef,
+    resolve_locator_ids,
+};
+use soul_audio_repository::{CachedSource, IndexReader, Repository};
+
+mod persist;
+pub use persist::{NoopPersister, ScanStatePersister};
+
+mod store;
+pub use store::{
+    CommittedRoot, LibraryStore, RelinkOutcome, RescanOutcome, StoreGhost, StoreWriteError,
+};
+
+/// Owning, in-memory `.soulidx` bytes for one source. Cloned (`Arc`) into each
+/// reader's `Cursor`.
+pub type IndexBlob = Arc<[u8]>;
+
+/// Per-source cached reader over owning in-memory bytes. `N = 0` = passthrough
+/// (the desktop's current cost-free setting; the seam for `N > 0` later).
+type MemReader = IndexReader<CachedSource<FromStd<Cursor<IndexBlob>>, 0>>;
+
+fn reader_for(blob: IndexBlob) -> MemReader {
+    IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob))))
+}
+
+/// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
+/// check a baked blob's version without constructing a reader themselves.
+#[must_use]
+pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
+    reader_for(blob.clone()).format_version()
+}
+
+/// Whether `blob` is the current `.soulidx` format version.
+#[must_use]
+pub fn index_is_current(blob: &IndexBlob) -> bool {
+    reader_for(blob.clone()).is_current()
+}
+
+/// The result of [`Library::locate`]: which source a track belongs to and its
+/// path relative to that source's root, e.g. for a remote source, whose
+/// "root" isn't a real local directory, the relative path (not an absolute
+/// local one) is what a caller needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+    /// Index into [`Library::source_counts`]'s order, the compound id's
+    /// source bits.
+    pub source: usize,
+    /// The file's path relative to that source's root, native components.
+    pub rel: PathBuf,
+}
+
+/// Resolve a buffer-writing catalog accessor (`folder_path`/`file_name`) into
+/// an owned `String`, growing the scratch buffer on
+/// [`CatalogError::Truncated`]. `None` on any other read error or invalid
+/// UTF-8.
+fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> Option<String> {
+    let mut buf = vec![0u8; 256];
+    loop {
+        match f(&mut buf) {
+            Ok(n) => return String::from_utf8(buf[..n].to_vec()).ok(),
+            Err(CatalogError::Truncated) => {
+                let next = (buf.len() * 2).min(64 * 1024);
+                if next == buf.len() {
+                    return None;
+                }
+                buf.resize(next, 0);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The result of an [incremental scan](Library::scan_many_incremental): the
+/// baked library plus the warm cache and deletions, carried back so the host
+/// can persist the cache and warn about removals.
+pub struct IncrementalBuild {
+    /// The baked, aggregated library (identical to a full [`scan_many`](Library::scan_many)).
+    pub library: Library,
+    /// The updated [`ScanCache`] per root, **parallel to the `roots`** passed in,
+    /// persist it (keyed by root path) to make the next startup a warm diff.
+    pub caches: Vec<ScanCache>,
+    /// Deletions detected since the prior cache, as `(root, removed file paths)`,
+    /// only for roots that had any. These are genuine per-file removals (the host
+    /// only scans *available* roots, so an offline drive never lands here).
+    pub removed: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// Audio files the scan walked past without importing, as `(root, groups)`
+    /// for each root that skipped any, counts per extension, with the reason.
+    ///
+    /// Carried out of the scan rather than dropped because a silent skip is
+    /// indistinguishable from a broken scan: a user whose `.aac` rips never
+    /// appear has no way to learn that this build's decoder is gated off. Shaped
+    /// like [`removed`](Self::removed), per affected root, empty otherwise, so
+    /// the host can surface it the same way it surfaces deletions.
+    pub skipped: Vec<(PathBuf, Vec<SkippedGroup>)>,
+    /// The baked `.soulidx` bytes per root, **parallel to the `roots`** passed in.
+    /// Each root bakes independently, so these can be cached and later fed back to
+    /// [`Library::from_source_bytes`] to rebuild an unaffected root without
+    /// re-scanning it, the basis for a scoped rescan. Each is a shared
+    /// [`IndexBlob`], so carrying it back and caching it costs no blob copy.
+    pub bytes: Vec<IndexBlob>,
+    /// The full per-root scan result, **parallel to the `roots`** passed in: the
+    /// identity-bearing [`RootScan`] the host persists from. The `library`,
+    /// `caches`, `bytes`, `removed` and `skipped` fields above are derived from
+    /// these and kept so the host's existing destructure keeps compiling.
+    pub roots: Vec<RootScan>,
+}
+
+/// One watched root's complete incremental-scan result: its baked bytes, the warm
+/// [`ScanCache`] (whose identity the host persists durably **before** publishing
+/// the bake), and everything the scan reconciled against the prior cache (moves,
+/// new ghosts, relinks, the move-journal mark to truncate, and the cover
+/// candidates to load). The `source_uid` is the root's random library id (`0`
+/// only for an ephemeral scan). One per root returned by
+/// [`scan_many_incremental`](Library::scan_many_incremental).
+#[derive(Debug)]
+pub struct RootScan {
+    /// The watched folder this result is for.
+    pub root: PathBuf,
+    /// The root's random library id (`Catalog::source_uid`); `0` only when ephemeral.
+    pub source_uid: u64,
+    /// The updated warm cache: its identity is persisted durably before the bake
+    /// is published; the metadata half makes the next scan a warm diff.
+    pub cache: ScanCache,
+    /// The freshly baked `.soulidx` bytes for this root (shared [`IndexBlob`]).
+    pub bytes: IndexBlob,
+    /// Files present in the prior cache but gone from disk, sorted.
+    pub removed: Vec<PathBuf>,
+    /// Vanished tracks matched to a new path (uid kept), sorted by new path.
+    pub moves: Vec<Move>,
+    /// Uids of the tracks this scan turned into ghosts (newly missing files).
+    pub ghosts: Vec<u32>,
+    /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
+    pub relinked: Vec<(u32, PathBuf)>,
+    /// Move-journal entries that could not be applied (never fatal).
+    pub journal_ignored: Vec<(PathBuf, PathBuf)>,
+    /// The journal lines this scan read; pass to [`journal::truncate`] only
+    /// **after** persisting `cache.identity()`.
+    pub journal_mark: journal::Mark,
+    /// Audio files the scan walked past without importing, grouped by extension.
+    pub skipped: Vec<SkippedGroup>,
+    /// Each album's cover candidates, best first, aligned to the baked albums.
+    pub covers: Vec<Vec<CoverChoice>>,
+}
+
+/// The sanctioned library aggregate: roots + per-source track counts + the
+/// cached read surface behind a `Mutex` (`MultiCatalog` is `Send` but not
+/// `Sync`, so callers share `Arc<Library>` and serialize reads here).
+pub struct Library {
+    roots: Vec<PathBuf>,
+    counts: Vec<usize>,
+    /// Per-source random identity (`0` = ephemeral), captured at build time so
+    /// [`resolve_playlist`](Self::resolve_playlist) can tell "source not
+    /// loaded" (falls through to the fallbacks) from "source loaded but this
+    /// uid is a ghost" (reports [`RefHit::Missing`], never healed) without
+    /// re-deriving it from the catalog on every resolve.
+    source_uids: Vec<u64>,
+    catalog: Mutex<Repository<MultiCatalog>>,
+}
+
+// The desktop shares `Arc<Library>` across threads; guard that a future
+// non-Send/Sync catalog member can't silently break adoption.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Library>();
+};
+
+impl Library {
+    /// Build from already-baked per-source blobs (no scan). Mirrors the app's
+    /// `from_source_bytes` but routes every reader through `CachedSource`.
+    #[must_use]
+    pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
+        debug_assert_eq!(roots.len(), bytes.len(), "one baked index per root");
+        let mut counts = Vec::with_capacity(bytes.len());
+        let mut source_uids = Vec::with_capacity(bytes.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(bytes.len());
+        for blob in bytes {
+            let reader = reader_for(blob);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
+            members.push(Box::new(reader));
+        }
+        Library {
+            roots: roots.to_vec(),
+            counts,
+            source_uids,
+            catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+        }
+    }
+
+    /// Scan + bake a single watched folder, read back through the shared
+    /// index, the `N = 1` case of [`scan_many`](Self::scan_many).
+    pub fn scan(root: &Path) -> anyhow::Result<Library> {
+        Self::scan_many(&[root.to_owned()])
+    }
+
+    /// Scan + bake each watched folder (folder-isolation, tag reading, every
+    /// supported format, all the importer's, shared with the DAP) via
+    /// [`soul_audio_import::bake`], reading each back through the sanctioned
+    /// `CachedSource` reader and aggregating them into one
+    /// `Repository<MultiCatalog>`. Robustness (unreadable tags degrade,
+    /// unreadable subdirs skip, symlink cycles terminate, only an unreadable
+    /// root errors) is the importer's. Errors if any root fails to scan.
+    pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        for root in roots {
+            let bytes: IndexBlob = soul_audio_import::bake(root)?.into();
+            let reader = reader_for(bytes);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
+            members.push(Box::new(reader));
+        }
+        Ok(Library {
+            roots: roots.to_vec(),
+            counts,
+            source_uids,
+            catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+        })
+    }
+
+    /// Scan + bake each watched folder **incrementally**: unchanged files are
+    /// reused from `priors[i]` (the cache returned by a previous build for
+    /// `roots[i]`), only new/changed files are re-read, and extraction fans out the
+    /// I/O across up to `max_threads` workers while honouring a **live** `target`
+    /// (shared across all roots), the host moves `target` as CPU load changes, so a
+    /// scan already in flight throttles when the machine is busy and opens back up
+    /// when it frees. Produces a library byte-identical to [`scan_many`](Self::scan_many)
+    /// for the same tree, it only changes *how much work* is done, plus the updated
+    /// per-root [`ScanCache`] (persist it for a warm next startup) and the
+    /// deletions detected per root (for a removal warning). A missing or short
+    /// `priors` entry (`priors.get(i)` is `None`) is treated as an empty cache (a
+    /// cold scan of that root). Errors if any root fails to scan.
+    ///
+    /// `loudness` stamps any known per-track R128 loudness (keyed by the
+    /// retag-stable content audio key) into the baked `.soulidx`; the metadata
+    /// scan itself never computes loudness. A track with no content key
+    /// (audio key `0`, an ephemeral build) is never stamped.
+    ///
+    /// `progress` is forwarded per root to the underlying scan, each root reports a
+    /// monotonic `done/total` within its own scan phase, so with multiple roots
+    /// the count restarts at each one (fine for the single-root common case; a
+    /// coarse "root i of n" is a future refinement).
+    pub fn scan_many_incremental(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+    ) -> anyhow::Result<IncrementalBuild> {
+        let max_threads = max_threads.max(1);
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
+        for (i, root) in roots.iter().enumerate() {
+            let prior = priors.get(i).cloned().unwrap_or_default();
+            let mut outcome = soul_audio_import::scan_incremental_throttled(
+                root,
+                &prior,
+                max_threads,
+                target,
+                progress,
+            )?;
+            // Stamp any known per-track loudness into the record so the baked `.soulidx`
+            // carries it (for a rebake-persistent column); the metadata scan itself
+            // never computes loudness (the deferred Tier-2 sweep does). Keyed by the
+            // retag-stable AUDIO KEY (content-derived), so a measured loudness still lands on
+            // a track whose file was moved/renamed or whose tags changed since. A track with
+            // no content key (`audio_key == 0`, an ephemeral build) is never stamped.
+            if !loudness.is_empty() {
+                for t in &mut outcome.input.tracks {
+                    if t.audio_key != 0
+                        && let Some(m) = loudness.get(&t.audio_key)
+                    {
+                        t.loudness = Some(*m);
+                    }
+                }
+            }
+            // A bake failure for a root is a scan error for that root, surfaced like
+            // an unreadable root.
+            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
+                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                .into();
+            // Keep the baked bytes so an unaffected root can be reused verbatim on a
+            // scoped rescan; the reader and the carried-back copy SHARE one allocation
+            // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
+            let reader = reader_for(bytes.clone());
+            // Per-member source_uid: `MultiCatalog::source_uid()` is 0 for k != 1, so
+            // read it off the member before it is boxed into the aggregate.
+            let source_uid = soul_audio_catalog::Catalog::source_uid(&reader);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(source_uid);
+            members.push(Box::new(reader));
+            root_scans.push(RootScan {
+                root: root.clone(),
+                source_uid,
+                cache: outcome.cache,
+                bytes,
+                removed: outcome.removed,
+                moves: outcome.moves,
+                ghosts: outcome.ghosts,
+                relinked: outcome.relinked,
+                journal_ignored: outcome.journal_ignored,
+                journal_mark: outcome.journal_mark,
+                skipped: outcome.skipped,
+                covers: outcome.covers,
+            });
+        }
+        // The legacy `caches`/`bytes`/`removed`/`skipped` fields are derived from the
+        // per-root scans so a destructure against them keeps working even though the
+        // per-root `roots` field above carries the same information. `removed`/`skipped`
+        // list only the roots that had any, keeping "did this scan remove/skip
+        // anything?" an `is_empty()` rather than a search. (`bytes` clone is an `Arc`
+        // refcount bump.)
+        let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
+        let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
+        let removed = root_scans
+            .iter()
+            .filter(|r| !r.removed.is_empty())
+            .map(|r| (r.root.clone(), r.removed.clone()))
+            .collect();
+        let skipped = root_scans
+            .iter()
+            .filter(|r| !r.skipped.is_empty())
+            .map(|r| (r.root.clone(), r.skipped.clone()))
+            .collect();
+        Ok(IncrementalBuild {
+            library: Library {
+                roots: roots.to_vec(),
+                counts,
+                source_uids,
+                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+            },
+            caches,
+            removed,
+            skipped,
+            bytes: all_bytes,
+            roots: root_scans,
+        })
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.counts.iter().sum()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn source_counts(&self) -> Vec<(PathBuf, usize)> {
+        self.roots
+            .iter()
+            .cloned()
+            .zip(self.counts.iter().copied())
+            .collect()
+    }
+
+    /// The configured source roots, one per aggregated source (index = compound-id source bits).
+    #[must_use]
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Per-source durable `source_uid`s, parallel to `roots`/`source_counts`. Keys durable
+    /// identity across rescans (a source's uid is stable even as its tracks renumber).
+    #[must_use]
+    pub fn source_uids(&self) -> &[u64] {
+        &self.source_uids
+    }
+
+    /// Read through the Repository under the lock. The closure receives the
+    /// sanctioned `&Repository<MultiCatalog>` — use its slices or
+    /// `repo.catalog()` for full-`Catalog`-trait projections.
+    pub fn read<R>(&self, f: impl FnOnce(&Repository<MultiCatalog>) -> R) -> R {
+        let repo = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        f(&repo)
+    }
+
+    /// The absolute file path for track `id`: `roots[source] / folder.path /
+    /// file_name`. The compound id's source selects the physical root; the
+    /// `/`-separated, root-relative `folder.path` is re-split into native
+    /// components.
+    #[must_use]
+    pub fn path_of(&self, id: u32) -> Option<PathBuf> {
+        let located = self.locate(id)?;
+        let root = self.roots.get(located.source)?;
+        Some(root.join(located.rel))
+    }
+
+    /// The source index + root-relative path for track `id`, without joining
+    /// it to that source's physical root, the piece [`path_of`](Self::path_of)
+    /// needs before it resolves to an absolute local path, and what a remote
+    /// source (whose "root" isn't a real local directory) needs instead. The
+    /// compound id's source bits select the source; the `/`-separated
+    /// `folder.path` is re-split into native components and joined with the
+    /// file name.
+    #[must_use]
+    pub fn locate(&self, id: u32) -> Option<Located> {
+        self.read(|repo| self.locate_in(repo.catalog(), id))
+    }
+
+    /// [`locate`](Self::locate) against an already-locked catalog, so a batch
+    /// (e.g. [`resolve_playlist`](Self::resolve_playlist)'s track stream) can
+    /// resolve many ids under one lock instead of re-locking per id.
+    fn locate_in(&self, cat: &MultiCatalog, id: u32) -> Option<Located> {
+        let (source, _) = unpack(id);
+        let source = source as usize;
+        // Bounds-check the source even though nothing here indexes
+        // `roots`, `path_of` relies on this to reject an out-of-range id
+        // the same way it always has.
+        if source >= self.roots.len() {
+            return None;
+        }
+        let t = cat.track(id).ok()?;
+        // The folder path + file name are buffer-writing accessors
+        // (`folder_path`/`file_name`); resolve each into an owned String.
+        let rel_str = read_string(|b| cat.folder_path(t.folder, b))?;
+        let name = read_string(|b| cat.file_name(id, b))?;
+        let mut rel = PathBuf::new();
+        if !rel_str.is_empty() {
+            for seg in rel_str.split('/') {
+                rel.push(seg);
+            }
+        }
+        rel.push(&name);
+        Some(Located { source, rel })
+    }
+
+    /// A durable [`TrackLocator`] for the current track `id`: the absolute
+    /// path (forward-slash normalized), independent of the volatile compound
+    /// id a rescan can renumber. Playlists store this instead of the id.
+    /// Every source behind this `Library` is local, so this always yields
+    /// `Local` (or `None` for an id that doesn't resolve); a remote source's
+    /// own locator is built by its own layer.
+    #[must_use]
+    pub fn locator_of(&self, id: u32) -> Option<TrackLocator> {
+        let path = self.path_of(id)?;
+        Some(TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        })
+    }
+
+    /// Resolve durable locators back to **current** track ids, surviving a
+    /// rescan that renumbered them. Exact-locator (`Local` path) match only;
+    /// `None` for anything that doesn't match (a missing file, a moved file,
+    /// or a `Remote` locator, which this local-only `Library` can never
+    /// produce or match), matched by [`TrackLocator::key`] so separator/case
+    /// differences don't matter. STREAMS the catalog through the no_std
+    /// [`resolve_locator_ids`], holding only the INPUT locators' keys
+    /// (O(locators) memory, not O(catalog)).
+    #[must_use]
+    pub fn resolve_locators(&self, locs: &[TrackLocator]) -> Vec<Option<u32>> {
+        resolve_locator_ids(
+            locs,
+            (0..self.counts.len()).flat_map(move |source| {
+                (0..self.counts[source] as u32).filter_map(move |local| {
+                    let id = pack(source as u32, local);
+                    let loc = self.locator_of(id)?;
+                    Some((loc.key(), id))
+                })
+            }),
+        )
+    }
+
+    /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`]
+    /// view-model (per-entry availability, the available play context + its
+    /// index map, total duration) by resolving each entry's stable
+    /// [`TrackRef`] first and only then STREAMING this library's catalog for
+    /// the locator / audio-key / MBID fallbacks (.soulidx v9 order). Memory is
+    /// O(playlist), not O(catalog): only the playlist's own keys are held, and
+    /// the per-track [`CatalogTrack`]s flow straight through without being
+    /// collected.
+    ///
+    /// The `by_ref` closure routes a ref through
+    /// [`MultiCatalog::resolve_persistent`]: a live track is
+    /// [`RefHit::Live`]; a uid that a **loaded** source knows only as a ghost
+    /// (the file is missing) is [`RefHit::Missing`] (rendered distinctly,
+    /// with NO fallback, so a deleted track never silently heals onto a
+    /// same-audio copy); anything else (source not loaded, stale
+    /// `source_uid`, unknown uid) is [`RefHit::Unknown`] and falls through to
+    /// the fallbacks.
+    #[must_use]
+    pub fn resolve_playlist(&self, entries: &[PlaylistEntry]) -> ResolvedPlaylist {
+        self.read(|repo| {
+            let cat = repo.catalog();
+            // The `source_uid`s this library has loaded: a ref to any other
+            // source is Unknown (offline), never Missing.
+            let loaded: HashSet<u64> = self
+                .source_uids
+                .iter()
+                .copied()
+                .filter(|&u| u != 0)
+                .collect();
+            // Built once, and only when a leftover ref actually needs the
+            // distinction (a fully-live or fully-offline playlist never reads
+            // the ghost table).
+            let mut ghosts: Option<HashSet<TrackRef>> = None;
+            let by_ref = |r: TrackRef| -> RefHit {
+                if let Some(id) = cat.resolve_persistent(r) {
+                    return RefHit::Live(id, duration_in(cat, id));
+                }
+                if !loaded.contains(&r.source_uid) {
+                    return RefHit::Unknown;
+                }
+                let table = ghosts.get_or_insert_with(|| {
+                    (0..cat.ghost_count())
+                        .filter_map(|i| cat.ghost_ref(i))
+                        .collect()
+                });
+                if table.contains(&r) {
+                    RefHit::Missing
+                } else {
+                    RefHit::Unknown
+                }
+            };
+            let tracks = (0..self.counts.len()).flat_map(move |source| {
+                (0..self.counts[source] as u32)
+                    .filter_map(move |local| self.catalog_track(cat, pack(source as u32, local)))
+            });
+            ResolvedPlaylist::resolve_with(entries, by_ref, tracks)
+        })
+    }
+
+    /// One live track as the [`resolve_playlist`](Self::resolve_playlist)
+    /// fallback stream sees it: its locator key, current id, tag duration,
+    /// audio key and MBID. Built under the caller's catalog lock (takes
+    /// `&cat`, never re-locks).
+    fn catalog_track(&self, cat: &MultiCatalog, id: u32) -> Option<CatalogTrack<String>> {
+        let located = self.locate_in(cat, id)?;
+        let root = self.roots.get(located.source)?;
+        let path = root.join(located.rel);
+        let locator_key = TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        }
+        .key();
+        let audio_key = cat.audio_key(id).map(|k| k.0).filter(|&k| k != 0);
+        let mbid = cat.mbid(id).map(|m| {
+            let mut buf = [0u8; 36];
+            m.write_text(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        Some(CatalogTrack {
+            locator_key,
+            id,
+            duration_secs: duration_in(cat, id),
+            audio_key,
+            mbid,
+        })
+    }
+
+    /// The tag-derived duration (seconds) for `id`, if known (`> 0`). Used to
+    /// fill a gap when the decoder can't report a length, keeping the
+    /// progress bar consistent with the track list.
+    #[must_use]
+    pub fn duration_of(&self, id: u32) -> Option<f64> {
+        self.read(|repo| duration_in(repo.catalog(), id))
+    }
+}
+
+/// Track `id`'s tag-derived duration (seconds) when known (`> 0`), reading
+/// `cat` directly so a caller already holding the catalog lock does not
+/// re-lock. The shared body of [`Library::duration_of`] and the playlist
+/// resolver.
+fn duration_in(cat: &MultiCatalog, id: u32) -> Option<f64> {
+    let t = cat.track(id).ok()?;
+    (t.duration_ms > 0).then(|| f64::from(t.duration_ms) / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bake `n` synthetic tracks to .soulidx bytes via the real baker.
+    fn blob(n: u32, seed: u64) -> IndexBlob {
+        let input = soul_audio_index::build::synth::synth(n, seed, false);
+        soul_audio_index::build::write_index(&input).unwrap().into()
+    }
+
+    #[test]
+    fn index_format_version_and_is_current_read_a_baked_blob_without_a_reader() {
+        let blob = blob(2, 7);
+        assert!(index_format_version(&blob).is_some());
+        assert!(index_is_current(&blob));
+    }
+
+    #[test]
+    fn index_format_version_and_is_current_read_an_empty_index_blob() {
+        let bytes: IndexBlob = soul_audio_import::empty_index().unwrap().into();
+        assert!(index_format_version(&bytes).is_some());
+        assert!(index_is_current(&bytes));
+    }
+
+    #[test]
+    fn from_source_bytes_aggregates_counts() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let lib = Library::from_source_bytes(&roots, vec![blob(3, 1), blob(5, 2)]);
+        assert_eq!(lib.len(), 8);
+        assert!(!lib.is_empty());
+        assert_eq!(
+            lib.source_counts(),
+            vec![(PathBuf::from("/a"), 3), (PathBuf::from("/b"), 5)]
+        );
+        // read accessor reaches the aggregate through the Repository
+        let total = lib.read(|repo| repo.catalog().track_count());
+        assert_eq!(total, 8);
+    }
+
+    #[test]
+    fn roots_and_source_uids_are_parallel_to_source_counts() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let lib = Library::from_source_bytes(&roots, vec![blob(3, 1), blob(5, 2)]);
+        assert_eq!(lib.roots(), roots.as_slice());
+        assert_eq!(lib.source_uids().len(), 2);
+        assert_eq!(lib.source_uids().len(), lib.source_counts().len());
+    }
+
+    #[test]
+    fn locate_and_path_of_route_a_compound_id_to_its_source_root() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let lib = Library::from_source_bytes(&roots, vec![blob(3, 1), blob(5, 2)]);
+
+        let located0 = lib.locate(0).expect("track 0 (source 0) locates");
+        assert_eq!(located0.source, 0);
+        assert_eq!(
+            lib.path_of(0).unwrap(),
+            PathBuf::from("/a").join(&located0.rel),
+            "root joined with the relative path matches path_of"
+        );
+
+        let id1 = pack(1, 0);
+        let located1 = lib.locate(id1).expect("track 0 of source 1 locates");
+        assert_eq!(located1.source, 1);
+        assert_eq!(
+            lib.path_of(id1).unwrap(),
+            PathBuf::from("/b").join(&located1.rel)
+        );
+
+        // Out-of-range source (only 2 roots): rejected the same way an
+        // out-of-range local id is.
+        assert_eq!(lib.locate(pack(2, 0)), None);
+        assert_eq!(lib.path_of(pack(2, 0)), None);
+    }
+
+    #[test]
+    fn locator_of_returns_a_local_locator_whose_id_round_trips_through_pack_unpack() {
+        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let lib = Library::from_source_bytes(&roots, vec![blob(3, 1), blob(5, 2)]);
+
+        let id = pack(1, 0);
+        let located = lib.locate(id).unwrap();
+        // The compound id's source/local round-trips through unpack/pack:
+        // `locate` reports the same source `pack` encoded, and re-packing
+        // the unpacked local half reproduces the original id.
+        let (source, local) = unpack(id);
+        assert_eq!(source as usize, located.source);
+        assert_eq!(pack(source, local), id);
+
+        let loc = lib.locator_of(id).expect("id resolves to a locator");
+        let key = located.rel.to_string_lossy().replace('\\', "/");
+        match loc {
+            TrackLocator::Local { path } => assert!(path.ends_with(&key)),
+            TrackLocator::Remote { .. } => panic!("expected a local locator"),
+        }
+
+        assert_eq!(lib.locator_of(pack(2, 0)), None);
+    }
+
+    /// A unique scratch directory under the OS temp dir, cleared if a
+    /// previous run left it behind.
+    fn tmpdir(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("soul_audio_library_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A minimal valid PCM WAV of `frames` stereo frames at `rate` (silence):
+    /// enough for the importer to bake a real track out of it.
+    fn wav(rate: u32, frames: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let block_align = channels * bits / 8;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u32::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.resize(v.len() + data_len as usize, 0);
+        v
+    }
+
+    #[test]
+    fn scan_many_scans_and_bakes_real_roots_and_aggregates_their_counts() {
+        let root_a = tmpdir("ws3_scan_many_a");
+        std::fs::write(root_a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root_a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let root_b = tmpdir("ws3_scan_many_b");
+        std::fs::write(root_b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+
+        let lib = Library::scan_many(&[root_a.clone(), root_b.clone()]).unwrap();
+
+        assert_eq!(lib.len(), 3);
+        assert_eq!(
+            lib.source_counts(),
+            vec![(root_a.clone(), 2), (root_b.clone(), 1)]
+        );
+        assert_eq!(lib.roots(), [root_a, root_b].as_slice());
+    }
+
+    #[test]
+    fn scan_scans_a_single_root_the_same_as_scan_many_with_one_root() {
+        let root = tmpdir("ws3_scan_single");
+        std::fs::write(root.join("only.wav"), wav(48_000, 48_000)).unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.source_counts(), vec![(root, 1)]);
+    }
+
+    #[test]
+    fn resolve_locators_survives_a_rescan_that_renumbers_ids() {
+        let root = tmpdir("ws2_rescan_renumber");
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("c.wav"), wav(48_000, 48_000)).unwrap();
+        let blob1: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib1 = Library::from_source_bytes(std::slice::from_ref(&root), vec![blob1]);
+        // Find b.wav's id WITHOUT views(): scan this crate's own path_of over
+        // 0..len.
+        let b_id = (0..lib1.len() as u32)
+            .find(|&id| lib1.path_of(id).is_some_and(|p| p.ends_with("b.wav")))
+            .unwrap();
+        let loc = lib1.locator_of(b_id).unwrap();
+
+        // Insert an alphabetically-earlier file in the SAME dir: b.wav's id
+        // shifts. Re-bake the same dir: same paths, renumbered ids.
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob2: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib2 = Library::from_source_bytes(std::slice::from_ref(&root), vec![blob2]);
+
+        let resolved =
+            lib2.resolve_locators(std::slice::from_ref(&loc))[0].expect("resolves after rescan");
+        assert!(lib2.path_of(resolved).is_some_and(|p| p.ends_with("b.wav")));
+        assert_ne!(resolved, b_id); // id genuinely renumbered
+    }
+
+    #[test]
+    fn resolve_locators_returns_none_for_a_locator_with_no_matching_track() {
+        let root = tmpdir("ws2_resolve_missing");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+        let miss = TrackLocator::Local {
+            path: "D:/nope/gone.flac".into(),
+        };
+        assert_eq!(lib.resolve_locators(&[miss]), vec![None]);
+    }
+
+    #[test]
+    fn duration_of_reports_a_positive_tag_duration_and_none_out_of_range() {
+        let root = tmpdir("ws2_duration_of");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+        // a.wav is 48_000 frames at 48 kHz, roughly 1 s: some positive duration.
+        assert!(lib.duration_of(0).is_some_and(|d| d > 0.0));
+        assert_eq!(lib.duration_of(pack(1, 0)), None);
+    }
+
+    #[test]
+    fn resolve_playlist_resolves_an_entry_by_locator_and_reports_total_duration() {
+        let root = tmpdir("ws2_resolve_playlist");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        let blob: IndexBlob = soul_audio_import::bake(&root).unwrap().into();
+        let lib = Library::from_source_bytes(&[root], vec![blob]);
+
+        let a_id = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("a.wav")))
+            .unwrap();
+        let a_loc = lib.locator_of(a_id).unwrap();
+
+        let entries = vec![
+            soul_audio_playlist::PlaylistEntry {
+                locator: a_loc,
+                snapshot: soul_audio_playlist::TrackSnapshot {
+                    title: "a".into(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: 1,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+            soul_audio_playlist::PlaylistEntry {
+                locator: TrackLocator::Local {
+                    path: "D:/nope/gone.wav".into(),
+                },
+                snapshot: soul_audio_playlist::TrackSnapshot {
+                    title: "gone".into(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: 3,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+        ];
+
+        let resolved = lib.resolve_playlist(&entries);
+        assert_eq!(resolved.resolved, vec![Some(a_id), None]);
+        assert_eq!(resolved.play_ids, vec![a_id]);
+        // a's live duration (falling back to its 1s snapshot if unknown) +
+        // the unresolved "gone" entry's 3s snapshot.
+        let expected = lib.duration_of(a_id).unwrap_or(1.0) + 3.0;
+        assert_eq!(resolved.total_secs, expected);
+    }
+
+    #[test]
+    fn scan_many_incremental_cold_scan_bakes_a_real_root_with_an_empty_prior() {
+        let root = tmpdir("ws3_incremental_cold");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[], // no priors at all => every root is treated as a cold scan
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(build.library.len(), 2);
+        assert_eq!(build.library.source_counts(), vec![(root.clone(), 2)]);
+        assert_eq!(build.caches.len(), 1);
+        assert_eq!(build.bytes.len(), 1);
+        assert_eq!(build.roots.len(), 1);
+        assert_eq!(build.roots[0].root, root);
+        assert!(build.removed.is_empty());
+        assert!(build.skipped.is_empty());
+    }
+
+    #[test]
+    fn scan_many_incremental_warm_rescan_picks_up_additions_and_removals() {
+        let root = tmpdir("ws3_incremental_warm");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let target = AtomicUsize::new(1);
+
+        // Cold scan: one file.
+        let build0 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build0.library.len(), 1);
+
+        // Warm rescan with the prior cache: add a second file, count grows,
+        // nothing removed/skipped.
+        std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
+        let build1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build0.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build1.library.len(), 2);
+        assert!(build1.removed.is_empty());
+        assert!(build1.skipped.is_empty());
+
+        // Warm rescan again with THIS build's prior cache: remove a.wav, the
+        // deletion is detected and reported both on the per-root `RootScan`
+        // and the flattened `removed` field.
+        std::fs::remove_file(root.join("a.wav")).unwrap();
+        let build2 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build1.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build2.library.len(), 1);
+        assert_eq!(build2.roots[0].removed, vec![root.join("a.wav")]);
+        assert_eq!(
+            build2.removed,
+            vec![(root.clone(), vec![root.join("a.wav")])]
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_stamps_loudness_keyed_by_audio_key() {
+        let root = tmpdir("ws3_incremental_loudness");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        let target = AtomicUsize::new(1);
+
+        // First scan (no loudness known yet) to discover the track's real,
+        // content-derived audio key.
+        let build0 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let audio_key = build0
+            .library
+            .read(|repo| repo.catalog().audio_key(0))
+            .expect("a real file bakes a non-zero audio key")
+            .0;
+        assert_ne!(audio_key, 0);
+        assert_eq!(build0.library.read(|repo| repo.catalog().loudness(0)), None);
+
+        // Rescan with the prior cache (a warm, unchanged diff) but a loudness
+        // map keyed by that audio key: the stamp must still land, proving the
+        // scan rebuilds `CatalogInput` (and this method re-stamps it) even
+        // when no file content changed.
+        let rec = LoudnessRec {
+            integrated_lufs: -14.0,
+            lra: 5.0,
+            true_peak_dbtp: -1.0,
+            plr: 13.0,
+            dr: 10.0,
+        };
+        let loudness = HashMap::from([(audio_key, rec)]);
+        let build1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &build0.caches,
+            1,
+            &target,
+            &mut |_| {},
+            &loudness,
+        )
+        .unwrap();
+        assert_eq!(
+            build1.library.read(|repo| repo.catalog().loudness(0)),
+            Some(rec)
+        );
+    }
+}

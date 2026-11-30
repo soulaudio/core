@@ -34,15 +34,23 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
 3. **One on-disk format, `.soulidx`**, for desktop cache, DAP SD card, and
    server. Fixed-width records → O(1) seek; desktop-baked pre-sorted order
    tables → zero on-device sort; string heap; in-index playlists; `extended.blob`
-   (Tier-2/3) and `art.blob` (1-bit e-ink). The current format is **v9**; the
-   canonical byte layout is the `soul-audio-index` module doc
-   (`crates/soul-audio-index/src/lib.rs`), and the reader is exact-match on the
-   version (any other version reads as an empty catalog; the desktop re-bakes,
-   a remote server and its clients must match). Records only ever grow by
-   **appending** fields so existing offsets never move (v8 appended a per-track
-   `disc_subtitle` and a per-album `disc_count` + MusicBrainz release id; v9
-   appended a per-track `cue_start_frames`/`cue_frames`, the slice of a shared
-   audio file that a cue-sheet track plays).
+   (Tier-2/3) and `art.blob` (1-bit e-ink).
+   The current format is **v9**; the canonical byte layout is the
+   `soul-audio-index` module doc (`crates/soul-audio-index/src/lib.rs`), and the
+   reader is exact-match on the version (any other version reads as an empty
+   catalog; the desktop re-bakes, a remote server and its clients must match).
+   v9 is a layout change, not an append: a 64 B header, a **section directory**
+   (unknown sections are skipped, so optional sections can be added within v9),
+   narrow fixed rows with 2- or 3-byte ids, 5-byte string refs, track records
+   baked in Artist→Album→Disc→Track order (that axis is the identity), and file
+   names stored as a template id when the organizer's own naming rule
+   (`soul_audio_index::names`) reproduces them byte-exactly. **TrackIds are
+   dense positions and are not stable across bakes**: persistent references use
+   the per-root **uid** (`(source_uid, uid)`), which the importer keeps across
+   renames, moves and retags (audio key / journal / MusicBrainz matching);
+   vanished tracks are kept as **ghosts**. Non-audio **side files** (scans,
+   booklets, logs, cues, lyrics) are indexed per album, classified by one rule,
+   `soul_audio_tags::side`, shared with the organizer.
    **Album identity** is `(album root folder, title, MusicBrainz release id)`:
    the album root is a track's folder, or its parent when that folder is a disc
    folder (`CD1`, `Disc 2 - Liyue`, …) below the scan root — one rule,
@@ -58,9 +66,16 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
    identity is a **compound `(source, id)`** ref.
 6. **Desktop = multi-source aggregator** (`MultiCatalog`) over `{ local dirs… } ∪
    { remote servers… }`; **DAP = single SD source**. The DAP's simplicity is the
-   `N = 1` case, not a special path.
+   `N = 1` case, not a special path. The aggregate merges each browse axis by
+   **global entity rank** (every artist/album/folder/genre collated once over
+   the union, exactly the rank the baker would assign) and **passes a single
+   source through** unmerged (`k = 1`); the compound `(source, local)` ids it
+   hands out are **checked** (overflow errors, never silently masks), and a
+   persistent reference is `(source_uid, uid)` (`TrackRef`), not a packed id.
 7. **Local directories persist as local `.soulidx` caches** (dogfood the format,
-   avoid re-scanning big libraries; re-bake incrementally on change).
+   avoid re-scanning big libraries; re-bake on change — a warm rescan with no
+   changes opens no file; incremental index *segments* are a reserved seam, the
+   `DELTA` section tag).
 8. **Tauri is a desktop app, never a website. Local is in-process** (Tauri IPC →
    library → file; audio direct). **No local HTTP server** (Tauri + local-first
    both call it an anti-pattern: latency, an open port, attack surface).
@@ -93,10 +108,10 @@ build.
 
 | Tier | Constraint | Members |
 | --- | --- | --- |
-| **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-loudness` |
+| **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-repository` (sanctioned caching read layer over the index), `soul-audio-loudness` |
 | **T1 — no_std + alloc** | `no_std`; may use `alloc`; no `std`-only dep; deps ⊆ {`embedded-io`, `libm`} ∪ T0 ∪ T1 (+ `serde` behind an **optional** feature, off by default — keeps the no-default surface within the set) | `soul-audio-queue`, `soul-audio-engine`, `soul-audio-control`, `soul-audio-eq` (RBJ EQ design; no-alloc + `libm`), `soul-audio-dsp` (DSP-chain + audio-profile model; optional serde exchange format), `soul-audio-playlist` (editable playlist model + durable track locators + cover selection; DAP-reusable) |
 | **Firmware** | `no_std` binary; may depend on T0/T1 + embedded HAL; **never** a std-adapter | `soul-audio-firmware` |
-| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-service`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`; *planned:* `soul-audio-artbake`, `soul-audio-remote`, `soul-audio-server`, `soul-audio-multicatalog`, `soul-audio-mutable` |
+| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-service`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`, `soul-audio-library`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
 | **Tests** | may depend on anything; nothing depends on it | `architecture-tests` |
 
 > `soul-audio-index`'s **`build` feature is `std`** (the baker); its default
@@ -148,15 +163,23 @@ gate. Adding a crate or a dep that violates these fails CI.
 | The reader path never allocates | `no_alloc.rs` (counting `GlobalAlloc` probe) |
 | Every crate is classified; deps flow one way; no_std tiers carry no std dep; firmware excludes std adapters | `tiers.rs` (manifest-driven, `cargo_metadata`) |
 | Core/catalog/index stay lean (exact allowlists) | `layering.rs` |
+| The card index is reached only through the repository or internal bakers (no direct-dep bypass) | `layering.rs` (`index_is_only_reached_through_the_repository_or_internal_bakers`) |
+| Raw reader construction (`IndexReader::new`/`CachedSource::new`) is sealed to repository/library/index — closes the symbol-level escape hatch the dep-edge tests above can't see (e.g. via `soul-audio-repository`'s public re-export) | `sealed_reader.rs` |
 | `.soulidx` round-trips (bake → read) | `soul-audio-index/tests/roundtrip.rs` |
+| `.soulidx` v9 optional sections, segments and limits round-trip | `soul-audio-index/tests/{roundtrip,v9_sections,segments,bake_stream}.rs` |
 | Desktop pipeline (scan → bake → read) | `soul-audio-import/tests/` |
+| Identity survives rename / move / retag / re-encode; ghosts relink | `soul-audio-import/tests/identity.rs`, `tests/segments.rs` |
+| Side files attributed and classified by the shared rule | `soul-audio-import/tests/side_files.rs`, `soul-audio-tags` `side` unit tests |
 | Organize and import agree on album identity (organize ∘ import round-trip) | `soul-audio-organize/tests/multi_disc_e2e.rs` |
-| *(planned)* on-disk export round-trip over a `File` SeekSource | `soul-audio-import` export test |
+| On-disk export round-trip over a `File` SeekSource | `soul-audio-import/tests/export_roundtrip.rs` |
+| Bake / merge / DAP-read budgets (spec §5) | `cargo xtask bench-check` (separate CI job) |
+| Real library stays lean and untouched | `cargo xtask real-lib-check` (manual, read-only) |
 
-**Reserved rules:** `tiers.rs` lists the planned std-adapter crates
-(`artbake`/`remote`/`server`/`multicatalog`/`mutable`) with their tier; the test
-skips crates not yet in the workspace and enforces the moment they appear — so a
-new crate can only land in its documented tier.
+**Reserved rules:** `tiers.rs` also lists the still-planned std-adapter crates
+(`remote`/`server`/`mutable`) with their tier; the test skips crates not yet in
+the workspace and enforces the moment they appear — so a new crate can only land
+in its documented tier. (`artbake` and `multicatalog` have since landed and are
+classified as Std adapters above.)
 
 ## 8. Specs (depth)
 
@@ -169,7 +192,8 @@ new crate can only land in its documented tier.
 
 Multi-user auth + permissions; content upload/ingest; server DB authority +
 snapshot baker; OpenSubsonic facade; managed-library (sync-to-device, file
-organization); cross-source dedup; incremental re-bake; enrichment backend. Each
+organization); cross-source dedup; incremental index segments (the `DELTA`
+section tag is reserved in v9, with no reader/writer); enrichment backend. Each
 is a new adapter or field behind an existing port — none changes the core, the
 format, or the DAP.
 

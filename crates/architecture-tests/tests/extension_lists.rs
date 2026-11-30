@@ -47,6 +47,7 @@ const NON_AUDIO: &[&str] = &[
     "pcm", // committed reference decodes (`*.ref.pcm`, `*.fixed.pcm`)
     "bit", // MPEG/Opus conformance bitstreams (not containers)
     "dec", // Opus conformance reference output
+    "bin", // serialized identity blob (`identity-v1.bin`), the on-disk scan-state format fixture
     "sh", "py", "md", "png", "json", "txt", "toml", "lock", "wv2",
 ];
 

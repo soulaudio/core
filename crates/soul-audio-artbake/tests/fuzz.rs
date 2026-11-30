@@ -239,8 +239,12 @@ fn drive(bytes: &[u8]) {
                         assert_eq!(n, 0, "art id 0 must read as absent");
                     }
                 }
-                Err(CatalogError::OutOfRange | CatalogError::Truncated | CatalogError::Corrupt) => {
-                }
+                Err(
+                    CatalogError::OutOfRange
+                    | CatalogError::Truncated
+                    | CatalogError::Corrupt
+                    | CatalogError::Overflow,
+                ) => {}
                 Err(CatalogError::Io) => {}
             }
         }

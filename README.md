@@ -304,6 +304,7 @@ fixtures in `testdata/` are decoded in the same suite and checked bit-exact
 
 ```sh
 cargo xtask qa-audio             # by-ear QA: play every testdata/ fixture + a gapless queue
+cargo xtask bench-check          # release benches vs the .soulidx budgets (own CI job, not in `ci`)
 ```
 
 `qa-audio` is the one check tests can't make — that it actually *sounds* right

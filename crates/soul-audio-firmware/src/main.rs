@@ -24,7 +24,7 @@ use static_cell::StaticCell;
 /// type-checked against the real reader; driven from `main` once the SD
 /// `VolumeManager` in [`sd_source`] is brought up. The intended first-light flow
 /// is: `embassy_stm32::init` → bring up SPI/SD → [`sd_source::SdSource`] over
-/// `/.soulidx/index.sidx` → [`soul_audio_index::IndexReader`] →
+/// `/.soulidx/index.sidx` → [`soul_audio_repository::Repository::open`] →
 /// [`playback::locate`] track 0 → open `card_root / folder / file` over the same
 /// `SdSource` → [`soul_audio_core::open`] → `decode_into` → [`sai_out::SaiOut`].
 mod playback;

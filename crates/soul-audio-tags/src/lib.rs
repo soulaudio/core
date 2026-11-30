@@ -1,4 +1,22 @@
-//! no_std, no-alloc audio tag + cover-art reader. See the design spec.
+//! no_std, no-alloc audio tag + cover-art reader, and the file-classification
+//! rules the importer and organizer share.
+//!
+//! [`read`] sniffs a container and streams normalized [`Field`]s + [`Picture`]
+//! descriptors into a [`TagSink`], returning [`StreamFacts`] (sample rate,
+//! channels, frame count, FLAC MD5) read in the same pass. Beyond tags, this
+//! crate owns the rules that must be identical on both sides of the "desktop
+//! bakes, device reads" split:
+//! - [`side`] — the **one** side-file classifier (kind + role + disc) for the
+//!   importer (which indexes scans / booklets / logs / cue sheets / lyrics) and
+//!   the organizer (which moves them);
+//! - [`media_info`] — header-only image dimensions (no decode) and a best-effort
+//!   PDF page count for those side files;
+//! - [`disc_folder`] — the `CD1` / `Disc 2 - Liyue` / `Side A` matcher that folds
+//!   a disc folder into its album;
+//! - [`payload`] — the retag-stable audio-payload regions the importer hashes
+//!   into a track's audio key.
+//!
+//! See the design spec for rationale.
 #![cfg_attr(not(test), no_std)] // matches soul-audio-core; std is available under `cargo test`
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
@@ -28,12 +46,17 @@ mod dsf;
 mod id3v2;
 mod locate;
 mod matroska;
+pub mod media_info;
 mod mp3;
 mod mp4;
 mod ogg;
 #[cfg(feature = "alloc")]
 mod owned;
+/// Retag-stable audio payload regions (the importer hashes them into the
+/// audio key). `no_std`, no-alloc.
+pub mod payload;
 mod riff;
+pub mod side;
 #[cfg(test)]
 pub(crate) mod testfix;
 mod util;
@@ -135,6 +158,10 @@ pub struct StreamFacts {
     pub total_frames: Option<u64>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    /// Bits per sample (PCM depth; `1` for DSD), `None` when the container does not say.
+    pub bits_per_sample: Option<u8>,
+    /// FLAC STREAMINFO MD5 of the decoded audio, `None` when absent or all zero.
+    pub flac_md5: Option<[u8; 16]>,
 }
 
 /// Streaming visitor. `value`/`raw_key` borrow internal scratch — copy what you keep.

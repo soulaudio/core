@@ -18,10 +18,12 @@ doctest = false
 
 [dependencies]
 soul-audio-core = { path = "../soul-audio-core" }
-# The no-alloc `.soulidx` reader + catalog ports (default features = reader, NOT
-# the std `build` baker) — the DAP reads the card-baked index, never bakes.
+# The catalog record/port types, plus the sanctioned caching read API over the
+# card-baked `.soulidx` (default features = the no-alloc reader, NOT the std
+# `build` baker) — the DAP reads the card-baked index, never bakes, and never
+# reaches `soul-audio-index` directly; it goes through the repository.
 soul-audio-catalog = { path = "../soul-audio-catalog" }
-soul-audio-index = { path = "../soul-audio-index" }
+soul-audio-repository = { path = "../soul-audio-repository" }
 embedded-io = { workspace = true }
 cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = "0.7"

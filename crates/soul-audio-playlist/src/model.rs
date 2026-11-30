@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::locator::{TrackLocator, TrackSnapshot};
+use crate::track_ref::{HexU64, TrackRef};
 
 /// A playlist's stable identity. Never reused across playlists, even after
 /// one is deleted (so a stale reference, e.g. from a crashed write, can't
@@ -16,8 +17,10 @@ pub type PlaylistId = u64;
 
 /// One track in a playlist: the durable [`TrackLocator`] it resolves through
 /// plus the [`TrackSnapshot`] captured when it was added (so the row renders
-/// even if the source is unreachable or has since been retagged), and an
-/// optional MusicBrainz id for future enrichment matching.
+/// even if the source is unreachable or has since been retagged), an optional
+/// MusicBrainz id, and (v9) the stable [`TrackRef`] and audio key that
+/// [`ResolvedPlaylist::resolve_with`](crate::ResolvedPlaylist::resolve_with)
+/// resolves by.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlaylistEntry {
@@ -28,6 +31,32 @@ pub struct PlaylistEntry {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub mbid: Option<String>,
+    /// The track's stable `(source_uid, uid)` (.soulidx v9): resolved first,
+    /// without streaming the catalog. Absent on entries written before v9
+    /// (and then filled in by a head healing the entry). Read leniently: a
+    /// malformed or wrong-typed value loads as `None` (the entry then
+    /// resolves by its fallbacks and heals) instead of failing the playlist.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            deserialize_with = "crate::track_ref::lenient",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub track_ref: Option<TrackRef>,
+    /// The track's audio key (.soulidx v9; `0`/absent = none): the fallback
+    /// after the locator, matching a moved or re-rooted file by content.
+    /// Read leniently, like `track_ref`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            deserialize_with = "crate::track_ref::lenient",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub audio_key: Option<HexU64>,
 }
 
 /// A user-created, ordered collection of tracks.
@@ -132,6 +161,8 @@ mod tests {
                         disc_no: None,
                     },
                     mbid: None,
+                    track_ref: None,
+                    audio_key: None,
                 })
                 .collect(),
         }
@@ -174,5 +205,39 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let back: Playlist = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
+    }
+
+    // A playlist written before v9 (no `track_ref` / `audio_key`) loads
+    // unchanged, and an entry without them writes exactly the old shape.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_pre_v9_entry_loads_and_writes_back_byte_identical() {
+        let old = r#"{"locator":{"kind":"local","path":"D:/m/a.flac"},"snapshot":{"title":"A","artist":"B","album":"C","duration_secs":180},"mbid":"5b11f4ce-a62d-471e-81fc-a69a8278c7da"}"#;
+        let e: PlaylistEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.track_ref, None);
+        assert_eq!(e.audio_key, None);
+        assert_eq!(
+            e.mbid.as_deref(),
+            Some("5b11f4ce-a62d-471e-81fc-a69a8278c7da")
+        );
+        assert_eq!(serde_json::to_string(&e).unwrap(), old);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn an_entry_with_a_ref_and_audio_key_round_trips_as_strings() {
+        let mut p = pl(&["a"]);
+        p.entries[0].track_ref = Some(TrackRef {
+            source_uid: u64::MAX,
+            uid: 9,
+        });
+        p.entries[0].audio_key = Some(HexU64(0x8000_0000_0000_00ff));
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(
+            json.contains(r#""track_ref":"ffffffffffffffff:9""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""audio_key":"80000000000000ff""#), "{json}");
+        assert_eq!(serde_json::from_str::<Playlist>(&json).unwrap(), p);
     }
 }

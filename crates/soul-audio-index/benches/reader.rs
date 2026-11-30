@@ -17,7 +17,11 @@
 //!    a 20-row screen, scroll, jump-to, open-a-track) at 100k/1M tracks —
 //!    reporting cold block-reads and a modeled milliseconds-per-action.
 //!
+//! At 1M it also prints the gated `BENCH dap_cold_screen_blocks_1m` and
+//! `BENCH dap_random_track_blocks_1m` lines for `cargo xtask bench-check`.
+//!
 //! Run: `cargo bench -p soul-audio-index --bench reader --features build`
+//! (`-- --budgets` runs only the 1M DAP model).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
@@ -92,67 +96,74 @@ fn strider(n: u32) -> impl Fn() -> u32 {
 // Catalog synthesis
 // ---------------------------------------------------------------------------
 
-/// Synthesize a realistic catalog of `n` tracks: ~12 tracks/album, ~4
-/// albums/artist, one folder per album. Generated, not read from disk.
+/// The shared realistic synthetic library (`build::synth`, device core: no
+/// uids/keys/side files), so the DAP numbers see real-shaped rows and names.
 fn synth(n: u32) -> CatalogInput {
-    let albums = (n / 12).max(1);
-    let artists = (albums / 4).max(1);
+    soul_audio_index::build::synth::synth(n, 7, false)
+}
 
-    let artist_names = (0..artists).map(|a| format!("Artist {a:05}")).collect();
-    let folders = (0..albums)
-        .map(|f| FolderInput {
-            path: format!("Music/Artist {:05}/Album {f:05}", f % artists),
-            parent: soul_audio_catalog::NO_FOLDER,
-        })
-        .collect();
-    let album_metas = (0..albums)
-        .map(|a| {
-            let year = 1960 + (a % 60) as u16;
-            AlbumMeta {
+/// v8 on the SAME data (`synth(1M, 7, false)`), recorded once with the v8
+/// baker and this bench's screen model (base `ad1b171`, a v8 port of
+/// `build::synth`, identical `the_v8_baseline_data_is_frozen` fingerprint):
+/// the first cold Album screen and its mean over the 500 start rows below.
+const V8_COLD_SCREEN_1M: f64 = 14.0;
+const V8_COLD_SCREEN_MEAN_1M: f64 = 17.13;
+
+/// The uniform pre-v9 reader-bench library (one artist per album, 12
+/// tracks/album, `Track NNNNNN - …` titles): the shape behind the spec's
+/// "cold screen <= 8 blocks (v8: 12)".
+fn synth_uniform(n: u32) -> CatalogInput {
+    let albums = n.div_ceil(12);
+    let artists = (albums / 4).max(1);
+    CatalogInput {
+        artists: (0..artists).map(|a| format!("Artist {a:05}")).collect(),
+        folders: (0..albums)
+            .map(|f| FolderInput {
+                path: format!("Music/Artist {:05}/Album {f:05}", f % artists),
+                parent: soul_audio_catalog::NO_FOLDER,
+            })
+            .collect(),
+        albums: (0..albums)
+            .map(|a| AlbumMeta {
                 title: format!("Album {a:05}"),
                 album_artist: a % artists,
-                original_date: soul_audio_catalog::PackedDate::from_year(year),
-                release_date: soul_audio_catalog::PackedDate::from_year(year),
-                disc_count: 1,
-                mb_album_id: String::new(),
+                original_date: soul_audio_catalog::PackedDate::from_year(1960 + (a % 60) as u16),
                 folder: a,
-            }
-        })
-        .collect();
-    let tracks = (0..n)
-        .map(|i| {
-            let album = i / 12;
-            TrackInput {
-                title: format!("Track {i:06} - a representative title"),
-                artist: album % artists,
-                album,
-                album_artist: album % artists,
-                genre: 0,
-                folder: album,
-                track_no: (i % 12 + 1) as u16,
-                disc_no: 1,
-                duration_ms: 180_000 + (i % 120_000),
-                sample_rate: 44_100,
-                channels: 2,
-                file_name: format!("{:02} - Track {i:06}.flac", i % 12 + 1),
-                mbid: String::new(),
-                disc_subtitle: String::new(),
-                loudness: None,
-                cue_range: None,
-            }
-        })
-        .collect();
-
-    CatalogInput {
-        tracks,
-        artists: artist_names,
-        artist_sorts: Vec::new(),
-        genres: Vec::new(),
-        albums: album_metas,
-        folders,
-        playlists: Vec::new(),
-        covers: Vec::new(),
+                disc_count: 1,
+                ..Default::default()
+            })
+            .collect(),
+        tracks: (0..n)
+            .map(|i| {
+                let album = i / 12;
+                TrackInput {
+                    title: format!("Track {i:06} - a representative title"),
+                    artist: album % artists,
+                    album,
+                    folder: album,
+                    track_no: (i % 12 + 1) as u16,
+                    disc_no: 1,
+                    duration_ms: 180_000 + (i % 120_000),
+                    sample_rate: 44_100,
+                    channels: 2,
+                    file_name: format!("{:02} - Track {i:06}.flac", i % 12 + 1),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        genres: vec!["Genre".into()],
+        ..Default::default()
     }
+}
+
+/// Cold blocks of the first 20-row Album screen of `bytes`.
+fn cold_first_screen(bytes: &[u8]) -> u64 {
+    let m = Rc::new(Meter::default());
+    let r: Reader = IndexReader::new(Metered::new(bytes, m.clone()));
+    let len = r.order_len(BrowseAxis::Album);
+    m.reset(0);
+    render_screen(&r, BrowseAxis::Album, 0, 20, len);
+    m.misses.get()
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +286,7 @@ fn open_track(r: &Reader, tid: u32) {
     let mut f = [0u8; 128];
     let rec = r.track(tid).unwrap();
     let _ = r.folder_path(rec.folder, &mut p);
-    let _ = r.resolve_str(rec.file_name, &mut f);
+    let _ = r.file_name(tid, &mut f);
 }
 
 /// Binary-search the Title order for `target`, resolving titles per probe.
@@ -308,7 +319,7 @@ fn report(label: &str, m: &Meter, over: u64) {
 
 fn dap_io_model(n: u32) {
     const ROWS: u32 = 20; // a typical e-ink list screen
-    let bytes = write_index(&synth(n));
+    let bytes = write_index(&synth(n)).unwrap();
 
     let m = Rc::new(Meter::default());
     m.reset(0);
@@ -328,6 +339,7 @@ fn dap_io_model(n: u32) {
     m.reset(0);
     render_screen(&r, BrowseAxis::Album, 0, ROWS, len);
     report("render album screen (20 rows), cold", &m, 1);
+    let cold_screen = m.misses.get();
 
     // Scroll 50 screens with the page cache warm — the real fast-scroll feel.
     m.reset(CACHE_BLOCKS);
@@ -341,8 +353,51 @@ fn dap_io_model(n: u32) {
         u64::from(screens),
     );
 
+    if n == 1_000_000 {
+        println!("BENCH dap_cold_screen_blocks_1m {cold_screen}");
+        println!(
+            "BENCH dap_cold_screen_over_v8_1m {}",
+            cold_screen as f64 - V8_COLD_SCREEN_1M
+        );
+        // A random track: its row, from a cold cache each time (a 28 B row
+        // straddles a 512 B block boundary ~5% of the time).
+        const SAMPLES: u32 = 10_000;
+        let id = strider(n);
+        let mut misses = 0u64;
+        for _ in 0..SAMPLES {
+            m.reset(0);
+            black_box(r.track(id()).unwrap());
+            misses += m.misses.get();
+        }
+        println!(
+            "BENCH dap_random_track_blocks_1m {:.3}",
+            misses as f64 / f64::from(SAMPLES)
+        );
+        // The cold Album screen averaged over spread start rows (gated
+        // against v8's mean on the same data).
+        const SCREENS: u32 = 500;
+        let mut total = 0u64;
+        for k in 0..SCREENS {
+            m.reset(0);
+            let start = (u64::from(k) * 2_654_435_761 % u64::from(len)) as u32;
+            render_screen(&r, BrowseAxis::Album, start, ROWS, len);
+            total += m.misses.get();
+        }
+        let mean = total as f64 / f64::from(SCREENS);
+        println!("BENCH dap_cold_screen_blocks_1m_mean {mean:.2}");
+        println!(
+            "BENCH dap_cold_screen_mean_over_v8_1m {:.2}",
+            mean - V8_COLD_SCREEN_MEAN_1M
+        );
+        let uniform = write_index(&synth_uniform(n)).unwrap();
+        println!(
+            "BENCH dap_cold_screen_blocks_1m_uniform {}",
+            cold_first_screen(&uniform)
+        );
+    }
+
     m.reset(0);
-    let _ = jump_to(&r, len, &format!("Track {:06}", n / 2));
+    let _ = jump_to(&r, len, "Midnight");
     report("jump-to-track (binary search), cold", &m, 1);
 
     m.reset(0);
@@ -356,9 +411,15 @@ fn dap_io_model(n: u32) {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // `--budgets` (`cargo xtask bench-check`): only the DAP model at 1M, which
+    // prints the gated `BENCH` lines; the ns/op table is informational.
+    if std::env::args().any(|a| a == "--budgets") {
+        dap_io_model(1_000_000);
+        return;
+    }
     println!("\n.soulidx reader — ns/op by catalog scale (best of {REPEAT}, in-memory source)\n");
     for &n in &[1_000u32, 10_000, 100_000] {
-        let bytes = write_index(&synth(n));
+        let bytes = write_index(&synth(n)).unwrap();
         let reader = IndexReader::new(SliceSource::new(&bytes));
         let album_count = reader.album_count();
         let order_len = reader.order_len(BrowseAxis::Title);
@@ -387,7 +448,7 @@ fn main() {
         bench("album_track(a, 0)", || {
             u64::from(reader.album_track(alb(), 0).unwrap_or(0))
         });
-        let target = format!("Track {:06}", n / 2);
+        let target = "Midnight";
         bench("binary_search title [O(log n)]", || {
             let (mut lo, mut hi) = (0u32, order_len);
             let mut buf = [0u8; 128];

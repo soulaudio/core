@@ -1,0 +1,22 @@
+[package]
+name = "soul-audio-library"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sanctioned desktop/server library data-access: owns Repository<MultiCatalog> + id/locator plumbing (read side)."
+
+[lints]
+workspace = true
+
+[dependencies]
+soul-audio-repository = { path = "../soul-audio-repository", features = ["std"] }
+soul-audio-multicatalog = { path = "../soul-audio-multicatalog" }
+soul-audio-catalog = { path = "../soul-audio-catalog", features = ["std"] }
+soul-audio-playlist = { path = "../soul-audio-playlist" }
+soul-audio-import = { path = "../soul-audio-import" }
+embedded-io-adapters = { workspace = true, features = ["std"] }
+anyhow = "1"
+
+[dev-dependencies]
+soul-audio-index = { path = "../soul-audio-index", features = ["build"] }

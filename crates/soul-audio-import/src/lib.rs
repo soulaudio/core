@@ -1,11 +1,103 @@
-//! Desktop library importer (std).
+//! Desktop library importer (std): scan a music tree, reconcile identity, bake a
+//! `.soulidx` the DAP reads verbatim.
 //!
-//! Walks a music tree, reads tags with `soul-audio-tags`, interns names into a
+//! Walks a music tree, reads tags with [`soul_audio_tags`], interns names into a
 //! dense-id catalog with **folder-isolation** (album identity = album root
 //! folder + title + MusicBrainz release id; a `CD1`/`Disc 2` folder folds into
-//! its parent), and bakes a `.soulidx` the DAP reads verbatim. This is the "desktop bakes,
-//! device reads" split from the architecture spec — the heavy scan happens here,
-//! never on the DAP.
+//! its parent via [`soul_audio_tags::disc_folder`]), and bakes the index with
+//! [`soul_audio_index::build`]. This is the "desktop bakes, device reads" split
+//! from the architecture spec — the heavy scan happens here, never on the DAP.
+//! The normative on-disk byte layout lives in the [`soul_audio_index`] module
+//! doc; the design rationale is the v9 spec
+//! (`docs/superpowers/specs/2026-11-26-soulidx-v9-design.md`).
+//!
+//! # Scanning
+//! [`scan_incremental`] walks + `stat`s every folder on every scan (there is **no
+//! folder-mtime gating**: it was measured slower and served stale side-file
+//! facts), re-reads only files whose [`FileStamp`] changed, and returns a
+//! [`ScanOutcome`] (the [`CatalogInput`] to bake, the updated [`ScanCache`], and
+//! what moved / ghosted / relinked). A
+//! warm rescan with no changes opens no file. [`scan`]/[`bake`]/[`export`] are
+//! one-shot convenience wrappers over an ephemeral cache.
+//!
+//! # Identity (move-proof uids)
+//! Every track gets a `u32` **uid**, minted monotonically per library root and
+//! **never reused**; `(source_uid, uid)` is global. Reconciliation on each scan
+//! carries a uid across a rename / move / retag / re-encode by matching vanished
+//! paths to new ones in order — journal → audio key ±1 ms → MusicBrainz
+//! recording id ±1 ms → same-folder-same-stem format change — see [`MatchRule`]
+//! (its module documents the full tie-break ordering). A live path whose audio
+//! key changed falls back to its own prior identity when the duration is
+//! unchanged (the same-path fallback). The **audio key** is 8 bytes: the first 8
+//! bytes of a non-zero FLAC STREAMINFO MD5, else XXH3-64 of the retag-stable
+//! audio payload ([`soul_audio_tags::payload`], hashed with `twox-hash`) — see
+//! [`content_key`]. An **album uid** is minted per album identity and inherited
+//! by a moved/renamed album from the vanished album the **majority of its
+//! tracks** came from. Unmatched vanished tracks become **ghosts**
+//! ([`Ghost`]) — kept, excluded from every order/count, and **never
+//! auto-purged**; [`purge_ghosts`] forgets them explicitly and [`relink`]
+//! re-attaches one to a path by hand. A ghost whose key/MBID reappears is
+//! relinked automatically by the same matching.
+//!
+//! # Move journal
+//! Anyone who moves files (our organizer in 0b, or a third party) records
+//! `old → new` in `<root>/.soulidx/moves.journal` via [`journal::record`]; the
+//! next scan applies it first (exact, so it beats every heuristic) and returns a
+//! [`journal::Mark`] the head truncates afterward. A **read-only library is
+//! never written**: a missing journal reads as empty and scanning writes
+//! nothing under the root. See the [`journal`] module for the locking, crash-
+//! safety and truncation contract.
+//!
+//! # Side files & covers
+//! Non-audio files (scans, booklets, logs, cue sheets, lyrics) are attributed to
+//! their album root and classified by [`soul_audio_tags::side`] — the one rule
+//! shared with the organizer — with header-only dimensions/page counts from
+//! [`soul_audio_tags::media_info`]. Files under a folder common to several
+//! albums are attributed to none. Cover art is chosen from the same walk (no
+//! per-album rescan, no track open); [`ScanOutcome::covers`] yields ordered
+//! candidates whose bytes are read lazily by [`load_covers`].
+//!
+//! # Cue images (Phase 0c seam)
+//! A single-file album cut by a cue sheet is modelled as **virtual tracks** (a
+//! `segments` row giving each one's sample range). v9 carries the format and
+//! identity; the parser is Phase 0c. [`scan_incremental_with`] takes a
+//! [`Segmenter`] (`{ id, cut }`) that turns an image + cue into a segment table;
+//! [`Segmenter::NONE`] (used by [`scan_incremental`]) makes no file an image.
+//! Segment uids survive rescans, moves of image + cue, and cue edits (carried by
+//! start sample, then by cue TRACK).
+//!
+//! # Cache versioning
+//! A [`ScanCache`] splits into two separately persisted halves
+//! ([`ScanCache::into_parts`] / [`ScanCache::from_parts`]): the disposable
+//! [`Metadata`] (`path → stamp + RawTrack`, [`SCAN_CACHE_VERSION`]) and the
+//! never-disposable [`Identity`] (uids, ghosts, the move log,
+//! [`IDENTITY_VERSION`], persisted via the core-owned [`Identity::encode`] /
+//! [`Identity::decode`] codec). Each half carries its own version so bumping the
+//! metadata schema re-reads files but **keeps every uid**.
+//!
+//! # Head integration (Phase 0b)
+//! The ng/desktop head owns persistence and publishing. The contract that keeps
+//! uids sound:
+//! 1. **Persist [`Identity`] atomically *before* publishing a bake** or handing
+//!    its uids to anyone. A bake carries freshly minted uids; if it is published
+//!    and the identity write is then lost, the next scan starts from the older
+//!    counter and re-mints those uids for other tracks (**uid reuse**). Write
+//!    the two halves separately ([`ScanCache::into_parts`]), each checked against
+//!    its own version on load ([`SCAN_CACHE_VERSION`] and [`IDENTITY_VERSION`]):
+//!    a newer [`Identity`] is [`IdentityDecodeError::NewerVersion`], never a
+//!    silent discard.
+//! 2. **After the identity is safely on disk, call [`journal::truncate`]** with
+//!    the scan's [`journal::Mark`] (`ScanOutcome::journal_mark`), retrying on
+//!    failure. Truncating first would lose the moves if the identity write then
+//!    failed; a crash between the two re-reads the same lines harmlessly.
+//! 3. **Detect an identity reset** by a changed [`source_uid`](ScanCache::source_uid)
+//!    in the bake ([`soul_audio_catalog::Catalog::source_uid`]): a lost identity
+//!    mints a new `source_uid` and new uids from 1 — a new namespace, not a
+//!    renumbering. Re-attach user data by path / audio key / MBID or drop it;
+//!    never read the new uids as the old ones.
+//! 4. **TrackIds are unstable across bakes** (dense ArtistAlbumTrack positions).
+//!    Persist uids / [`soul_audio_catalog::TrackRef`] `(source_uid, uid)`, never
+//!    TrackIds.
 #![forbid(unsafe_code)]
 #![deny(unconditional_recursion)]
 
@@ -14,22 +106,44 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use soul_audio_catalog::NO_FOLDER;
-use soul_audio_index::build::{AlbumMeta, CatalogInput, FolderInput, TrackInput};
+use soul_audio_catalog::{
+    FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
+    InfoKind, NO_FOLDER, SideKind,
+};
+use soul_audio_index::build::{
+    AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
+};
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
+mod identity;
+mod identity_codec;
+pub mod journal;
+mod keys;
+mod segments;
+mod sidefiles;
+mod walk;
 
-/// Extensions the decoders support (lower-cased comparison).
+pub use cover::CoverChoice;
+pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
+pub use identity_codec::{IDENTITY_MAGIC, IdentityDecodeError};
+pub use keys::{KIND_FLAC_MD5, content_key};
+use segments::{
+    CachedSegment, SegGone, carry_segments, link_cues, segment_duration_ms, segment_tables,
+    virtual_track,
+};
+pub use segments::{SegmentIdentity, SegmentSpec, Segmenter};
+pub use sidefiles::SideMeta;
+use walk::{WalkCtx, Walked};
+
+/// Extensions the decoders support (lower-cased comparison). Together with
+/// [`KNOWN_AUDIO_WE_DO_NOT_DECODE`] this is exactly
+/// `soul_audio_tags::side::AUDIO_EXTS`, pinned by a test.
 ///
 /// Every entry here is also gated on its decoder actually being compiled in —
 /// see [`is_supported`], which is what `"aac"` depends on.
 const SUPPORTED: &[&str] = &[
-    // `aifc` is AIFF-C — the compressed-variant extension that carries `sowt`
-    // (little-endian), `fl32`/`fl64` and `ulaw`/`alaw`. The decoder has always
-    // handled it (there are five `.aifc` fixtures), but neither this list nor
-    // the service's named it, so those files were skipped by both scanners.
     "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aifc", "aif",
     "dsf", "dff", "mka", "webm", "wv", "caf",
 ];
@@ -38,11 +152,12 @@ const SUPPORTED: &[&str] = &[
 /// silently dropping files — a user whose `.wma` rips vanish has no way to tell
 /// a deliberate limitation from a broken scan.
 ///
-/// Best-effort and deliberately short: the point is to name the common cases,
+/// Together with [`SUPPORTED`] this is exactly `soul_audio_tags::side::AUDIO_EXTS`
+/// (pinned by a test). Best-effort and deliberately short: the point is to name the common cases,
 /// not to enumerate every container in existence. Anything not here (artwork,
 /// cue sheets, text) is simply not audio and is never mentioned.
 const KNOWN_AUDIO_WE_DO_NOT_DECODE: &[&str] = &[
-    "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p", "aifc", "au", "ac3", "dts", "amr",
+    "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p", "au", "ac3", "dts", "amr",
 ];
 
 /// Why a file the scan walked past was not imported.
@@ -56,8 +171,6 @@ pub enum SkipReason {
     /// A recognised audio format this library does not decode at all.
     UnsupportedFormat,
 }
-
-mod cue;
 
 /// Files the scan passed over, grouped by extension: "12 .aac files, because the
 /// decoder is disabled". Grouped rather than listed because a real library
@@ -108,9 +221,6 @@ impl Skips {
     }
 }
 
-/// Last-resort recursion guard against a pathological tree.
-const MAX_DEPTH: usize = 64;
-
 /// Whether a scan should import `path`.
 ///
 /// The extension must be one the decoders handle AND its decoder must be built
@@ -135,71 +245,16 @@ fn is_supported(path: &Path) -> bool {
     ext != "aac" || soul_audio_core::AAC_ENABLED
 }
 
-/// Skip dotfiles / dot-dirs (macOS `._*` AppleDouble sidecars, `.DS_Store`, …).
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
-}
-
-/// Recursively collect supported files under `dir`, sorted for deterministic ids.
-/// Robust like the desktop service scan: symlink cycles terminate (canonical
-/// visited-set), an unreadable subdir is skipped with a warning, and only the
-/// root's own failure propagates.
-/// Whether `path` is a `.cue` sheet (the index of a single-file album).
-fn is_cue_sheet(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
-}
-
-fn walk(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    cues: &mut Vec<PathBuf>,
-    visited: &mut HashSet<PathBuf>,
-    skips: &mut Skips,
-    depth: usize,
-) -> std::io::Result<()> {
-    if depth >= MAX_DEPTH {
-        return Ok(());
-    }
-    let canon = std::fs::canonicalize(dir)?;
-    if !visited.insert(canon) {
-        return Ok(());
-    }
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if is_hidden(&path) {
-            continue;
-        }
-        if path.is_dir() {
-            if let Err(e) = walk(&path, out, cues, visited, skips, depth + 1) {
-                eprintln!("import: skipping unreadable dir {path:?}: {e}");
-            }
-        } else if is_supported(&path) {
-            out.push(path);
-        } else if is_cue_sheet(&path) {
-            // Not audio itself: the index of a single-file album, expanded
-            // into tracks after extraction (`cue::expand`).
-            cues.push(path);
-        } else {
-            // Not imported — tell the caller why, so the app can say so rather
-            // than leaving the user to wonder where their files went.
-            skips.record(&path);
-        }
-    }
-    Ok(())
-}
-
-fn read_meta(path: &Path) -> Option<(Tags, StreamFacts)> {
+/// Open `path` once: tags + stream facts, then the audio key over the same
+/// handle. A failed tag read (e.g. a tagless MP3 the sniffer cannot place)
+/// still yields the audio key, with default tags and facts.
+fn read_meta(path: &Path) -> Option<(Tags, StreamFacts, u64)> {
     let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut src = embedded_io_adapters::std::FromStd::new(file);
-    read_owned(&mut src).ok()
+    let (tags, facts) = read_owned(&mut src).unwrap_or_default();
+    let key = keys::audio_key(&mut src, len, &facts);
+    Some((tags, facts, key))
 }
 
 /// Dense-id interner for the three entity kinds, preserving first-seen order so
@@ -223,9 +278,10 @@ struct Interner {
     album_ids: HashMap<(u32, String, String), u32>,
     albums: Vec<AlbumMeta>,
     // Parallel to `albums`, recorded on first sight: the album's filesystem
-    // folder and one representative track path — cover-art discovery's inputs.
+    // folder and its representative track (input index) — the cover choice's
+    // inputs.
     album_dirs: Vec<PathBuf>,
-    album_tracks: Vec<PathBuf>,
+    album_tracks: Vec<usize>,
 }
 
 impl Interner {
@@ -295,7 +351,7 @@ impl Interner {
     /// Intern an album under folder-isolation, keyed on its ALBUM ROOT folder,
     /// title and MusicBrainz release id; fills its metadata on first sight
     /// (first track wins), along with `dir` (the album root on disk) and
-    /// `track_path` (a representative track, for embedded cover-art discovery).
+    /// `track` (the representative track's input index, for the cover choice).
     /// `disc_count` starts at 1 and grows via [`Interner::note_disc`].
     #[allow(clippy::too_many_arguments)] // album identity + both dates + cover-discovery inputs
     fn album(
@@ -307,7 +363,7 @@ impl Interner {
         original_date: soul_audio_catalog::PackedDate,
         release_date: soul_audio_catalog::PackedDate,
         dir: &Path,
-        track_path: &Path,
+        track: usize,
     ) -> u32 {
         let key = (folder, title.to_owned(), mb_album_id.to_owned());
         if let Some(&id) = self.album_ids.get(&key) {
@@ -322,18 +378,20 @@ impl Interner {
             folder,
             disc_count: 1,
             mb_album_id: mb_album_id.to_owned(),
+            ..Default::default()
         });
         self.album_dirs.push(dir.to_owned());
-        self.album_tracks.push(track_path.to_owned());
+        self.album_tracks.push(track);
         self.album_ids.insert(key, id);
         id
     }
 
     /// Fold one track's disc facts into its album:
-    /// `disc_count = max(max disc_total tag, max disc_no seen, 1)`.
+    /// `disc_count = max(max disc_total tag, max disc_no seen, 1)`, clamped to
+    /// 255 (the index's per-album disc limit).
     fn note_disc(&mut self, album: u32, disc_no: u16, disc_total: u16) {
         let a = &mut self.albums[album as usize];
-        a.disc_count = a.disc_count.max(disc_no).max(disc_total).max(1);
+        a.disc_count = a.disc_count.max(disc_no).max(disc_total).clamp(1, 255);
     }
 }
 
@@ -370,7 +428,8 @@ fn file_stem(path: &Path) -> String {
 }
 
 /// The leaf file name incl. extension (e.g. `01 - Aria.flac`) — the DAP opens
-/// `card_root / folder.path / file_name`.
+/// `card_root / folder_path(folder) / file_name(id)` (the `Catalog::folder_path` /
+/// `Catalog::file_name` accessors).
 fn leaf_name(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
@@ -468,21 +527,42 @@ pub struct RawTrack {
     /// MusicBrainz recording MBID from the tags (empty when untagged) — baked into
     /// the index (v4) as the enrichment join key.
     mbid: String,
-    /// The container's own per-channel frame count, when it declares one. Used
-    /// to end the last track of a cue sheet exactly at the file's end (the
-    /// duration in ms would round).
-    total_frames: Option<u64>,
-    /// For a **cue-sheet track**: `(start_frame, frames)` — this entry's slice
-    /// of the file it shares with its siblings. `None` for an ordinary
-    /// whole-file track. Set by [`cue::expand`], baked into the index (v9).
-    cue_range: Option<(u32, u32)>,
+    /// Retag-stable identity of the encoded audio (`keys::audio_key`): FLAC MD5
+    /// (bit 63 set) or XXH3-64 of the audio payload; `0` = no key.
+    audio_key: u64,
+    /// Stored bit depth, `0` when unknown (lossy codecs, untagged headers).
+    bits_per_sample: u8,
+    /// At least one embedded picture.
+    has_art: bool,
+    /// Embedded lyrics (synced or not).
+    has_lyrics: bool,
+    /// The embedded lyrics are time-synced (LRC / SYLT).
+    lyrics_synced: bool,
+}
+
+impl RawTrack {
+    /// The file (absolute, as walked).
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Hz, `0` = unknown.
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    /// The whole file's duration, `0` = unknown.
+    #[must_use]
+    pub fn duration_ms(&self) -> u32 {
+        self.duration_ms
+    }
 }
 
 /// Read + derive one file's [`RawTrack`] — the single file-opening step. Pure
 /// w.r.t. shared state (safe to call from many threads at once). An unreadable /
 /// untagged file degrades to the defaults (never panics), exactly as `scan` did.
 fn extract_raw(path: &Path) -> RawTrack {
-    let (tags, facts) = read_meta(path).unwrap_or_default();
+    let (tags, facts, audio_key) = read_meta(path).unwrap_or_default();
     let title = tags.title.clone().unwrap_or_else(|| file_stem(path));
     let artist_name = tags
         .artist
@@ -512,10 +592,6 @@ fn extract_raw(path: &Path) -> RawTrack {
         .to_owned();
     RawTrack {
         path: path.to_path_buf(),
-        total_frames: facts.total_frames,
-        // A plain file is its own whole track; `cue::expand` rewrites this for
-        // the entries a cue sheet replaces it with.
-        cue_range: None,
         title,
         artist_name,
         album_artist_name,
@@ -551,17 +627,34 @@ fn extract_raw(path: &Path) -> RawTrack {
         sample_rate: facts.sample_rate.unwrap_or(0),
         channels: facts.channels.unwrap_or(0) as u8,
         file_name: leaf_name(path),
+        bits_per_sample: facts.bits_per_sample.unwrap_or(0),
+        has_art: !tags.pictures.is_empty(),
+        has_lyrics: tags.has_lyrics,
+        lyrics_synced: tags.lyrics_synced,
         mbid: tags.musicbrainz_recording_id.unwrap_or_default(),
+        audio_key,
     }
 }
 
+/// Where a scan's albums live: each album root's album (`None` when the root
+/// holds more than one album), and each disc folder's album root.
+#[derive(Default)]
+pub(crate) struct AlbumDirs {
+    pub(crate) roots: HashMap<PathBuf, Option<u32>>,
+    pub(crate) disc_dirs: HashMap<PathBuf, PathBuf>,
+    /// Per album: its root folder and its representative track (input index).
+    pub(crate) albums: Vec<(PathBuf, usize)>,
+}
+
 /// Intern a walk-ordered slice of [`RawTrack`]s into a [`CatalogInput`] with
-/// folder-isolation, then discover each album's cover. Deterministic: ids follow
-/// the input order, so the baked index is stable given a stable walk order (the
+/// folder-isolation; also returns where the albums live (side-file
+/// attribution's and the cover choice's input). Deterministic: ids follow the
+/// input order, so the baked index is stable given a stable walk order (the
 /// invariant `scan` and `scan_incremental` share).
-fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
+fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     let mut interner = Interner::default();
     let mut tracks = Vec::with_capacity(raw.len());
+    let mut dirs = AlbumDirs::default();
     // Pre-pass (walk order): the first non-empty MB release id per (album root,
     // title). An untagged track adopts it, so a partially tagged release stays
     // one album while two distinct releases in one folder still split.
@@ -572,11 +665,18 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
             .entry((album_dir, r.album_name.as_str()))
             .or_insert(r.mb_album_id.as_str());
     }
-    for r in raw {
+    for (i, r) in raw.iter().enumerate() {
         // The track's real folder (its playback locator) …
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
         // … vs. its album root (a disc folder folds into its parent).
         let (album_dir, disc_dir) = album_root(&r.path, root);
+        if disc_dir.is_some()
+            && let Some(parent) = r.path.parent()
+        {
+            dirs.disc_dirs
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| album_dir.to_path_buf());
+        }
         let album_folder = interner.folder(album_dir, root);
         let mb_album_id = if r.mb_album_id.is_empty() {
             first_mb
@@ -599,14 +699,16 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
             r.original_date,
             r.release_date,
             album_dir,
-            &r.path,
+            i,
         );
         // Disc: tag → disc-folder number (0, e.g. `CD0`, counts as absent) → 1.
         // Subtitle: tag → folder text → "".
         let disc_no = r
             .disc_no
             .or(disc_dir.map(|d| d.number).filter(|&n| n > 0))
-            .unwrap_or(1);
+            .unwrap_or(1)
+            // The index stores one byte per disc number; a > 255 tag is noise.
+            .min(255);
         let disc_subtitle = if r.disc_subtitle.is_empty() {
             disc_dir.and_then(|d| d.subtitle).unwrap_or("").to_owned()
         } else {
@@ -614,64 +716,148 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> CatalogInput {
         };
         interner.note_disc(album, disc_no, r.disc_total);
         let genre = interner.genre(&r.genre_name);
+        let flags = (if r.has_art { FLAG_HAS_EMBEDDED_ART } else { 0 })
+            | (if r.has_lyrics {
+                FLAG_HAS_EMBEDDED_LYRICS
+            } else {
+                0
+            })
+            | (if r.lyrics_synced {
+                FLAG_EMBEDDED_LYRICS_SYNCED
+            } else {
+                0
+            });
         tracks.push(TrackInput {
             title: r.title.clone(),
             artist,
             album,
-            album_artist,
             genre,
             folder,
             track_no: r.track_no,
             disc_no,
             duration_ms: r.duration_ms,
             sample_rate: r.sample_rate,
+            bits_per_sample: r.bits_per_sample,
             channels: r.channels,
             file_name: r.file_name.clone(),
             mbid: r.mbid.clone(),
-            cue_range: r.cue_range,
             disc_subtitle,
+            flags,
             // Loudness is a deferred Tier-2 analysis pass (full decode), not the metadata scan.
-            loudness: None,
+            ..Default::default()
         });
     }
-    let covers: Vec<Option<Vec<u8>>> = interner
-        .album_dirs
-        .iter()
-        .zip(interner.album_tracks.iter())
-        .map(|(dir, track)| cover::find_album_cover(dir, track, root))
-        .collect();
-    CatalogInput {
+    for (a, dir) in interner.album_dirs.iter().enumerate() {
+        dirs.roots
+            .entry(dir.clone())
+            .and_modify(|e| *e = None)
+            .or_insert(Some(a as u32));
+    }
+    let input = CatalogInput {
         tracks,
         artists: interner.artists,
         artist_sorts: interner.artist_sorts,
         genres: interner.genres,
         albums: interner.albums,
         folders: interner.folders,
-        playlists: Vec::new(),
-        covers,
-    }
+        ..Default::default()
+    };
+    dirs.albums = interner
+        .album_dirs
+        .into_iter()
+        .zip(interner.album_tracks)
+        .collect();
+    (input, dirs)
 }
 
 /// Scan `root` into a [`CatalogInput`] (the baker's input), reading tags and
-/// interning artists/albums/folders with folder-isolation. An unreadable `root`
+/// interning artists/albums/folders with folder-isolation, and the chosen
+/// covers' bytes ([`load_covers`]). An unreadable `root`
 /// errors; unreadable subtrees/tags degrade (never fail the whole scan). This is
-/// the full (non-incremental) path: every file is re-read. For repeat scans
-/// prefer [`scan_incremental`].
+/// a one-shot scan from an [ephemeral](ScanCache::ephemeral) cache: every file
+/// is read, uids are minted in walk order from 1 (so the bake is
+/// deterministic) and `source_uid` is 0. For repeat scans prefer
+/// [`scan_incremental`].
 pub fn scan(root: &Path) -> std::io::Result<CatalogInput> {
-    let mut paths = Vec::new();
-    let mut cues = Vec::new();
-    let mut visited = HashSet::new();
-    // `bake` has nowhere to put a report; the incremental scan carries one.
-    let mut skips = Skips::default();
-    walk(root, &mut paths, &mut cues, &mut visited, &mut skips, 0)?;
-    let raw: Vec<RawTrack> = paths.iter().map(|p| extract_raw(p)).collect();
-    let raw = cue::expand(&cues, raw);
-    Ok(build_catalog(&raw, root))
+    let outcome = scan_incremental(root, &ScanCache::ephemeral(), 1, &mut |_| {})?;
+    let mut input = outcome.input;
+    input.covers = load_covers(&outcome.covers);
+    Ok(input)
+}
+
+/// Read each album's cover ([`ScanOutcome::covers`]): the bytes of its first
+/// candidate that can be read (an unreadable embedded picture or a vanished
+/// file falls through to the next), `None` when none can (cover art is
+/// best-effort).
+#[must_use]
+pub fn load_covers(candidates: &[Vec<CoverChoice>]) -> Vec<Option<Vec<u8>>> {
+    candidates.iter().map(|c| cover::load_first(c)).collect()
 }
 
 /// Scan `root` and bake the `.soulidx` `index.sidx` bytes.
 pub fn bake(root: &Path) -> std::io::Result<Vec<u8>> {
-    Ok(soul_audio_index::build::write_index(&scan(root)?))
+    Ok(soul_audio_index::build::write_index(&scan(root)?)?)
+}
+
+/// Bake an already-built (and possibly caller-mutated, e.g. loudness-stamped)
+/// `CatalogInput` to `.soulidx` bytes. The `CatalogInput`-first counterpart of
+/// [`bake`], for callers that scanned incrementally and hold the input already.
+pub fn bake_input(input: &CatalogInput) -> std::io::Result<Vec<u8>> {
+    Ok(soul_audio_index::build::write_index(input)?)
+}
+
+/// Bake an EMPTY `.soulidx` (zero tracks) to index bytes — the `CatalogInput::default()`
+/// case of [`bake_input`]. For callers that need a valid empty index without scanning.
+pub fn empty_index() -> std::io::Result<Vec<u8>> {
+    bake_input(&soul_audio_index::build::CatalogInput::default())
+}
+
+#[cfg(test)]
+mod bake_input_tests {
+    use super::*;
+    use soul_audio_catalog::Catalog;
+
+    /// A fresh temp dir holding two real tagged fixtures (copied, not
+    /// written from scratch — mirrors `uid_tests::lib`).
+    fn fixture_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("import-bake-input-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        for (i, f) in ["tagged.flac", "arted.flac"].iter().enumerate() {
+            std::fs::copy(data.join(f), dir.join(format!("{i:02}.flac"))).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn bake_input_matches_bake_byte_for_byte_and_reads_back() {
+        let root = fixture_root("parity");
+
+        let input = scan(&root).expect("scan");
+        let via_input = bake_input(&input).expect("bake_input");
+        let via_root = bake(&root).expect("bake");
+
+        assert_eq!(
+            via_input, via_root,
+            "bake_input(&scan(root)?) must equal bake(root) byte-for-byte: \
+             same CatalogInput through the same baker"
+        );
+
+        let rdr = soul_audio_index::IndexReader::new(soul_audio_core::SliceSource::new(&via_input));
+        assert_eq!(rdr.track_count(), 2, "both fixtures baked into the index");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_index_bakes_a_valid_zero_track_index() {
+        let bytes = empty_index().expect("empty_index");
+
+        let rdr = soul_audio_index::IndexReader::new(soul_audio_core::SliceSource::new(&bytes));
+        assert_eq!(rdr.track_count(), 0, "empty_index bakes zero tracks");
+    }
 }
 
 // ── Incremental, parallel scan ───────────────────────────────────────────────
@@ -700,33 +886,376 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
     }
 }
 
-/// The reusable scan cache: `path → (stamp, extracted RawTrack)`. An in-memory
-/// value (the desktop head persists/reloads it to keep startup warm); `Default`
-/// is empty, which makes the next [`scan_incremental`] a cold full scan.
-/// Bump when [`RawTrack`]/extraction changes so a persisted cache from an older
-/// build is discarded (re-extracted) instead of silently reused with stale fields.
-/// The desktop head stores this alongside the serialized cache and compares on load.
+/// Version of the persisted [`Metadata`] (`path → stamp + RawTrack`): the
+/// re-extractable half of a [`ScanCache`]. Bump when [`RawTrack`]/extraction
+/// changes so a persisted metadata cache from an older build is discarded
+/// (re-extracted) instead of silently reused with stale fields. The desktop
+/// head stores it alongside the serialized metadata and compares on load.
+///
+/// **Bumping it never touches identity.** The uids live in [`Identity`]
+/// (versioned by [`IDENTITY_VERSION`]), persisted separately: a head that
+/// finds a stale metadata version keeps the identity and loads
+/// `ScanCache::from_parts(identity, Metadata::default())`. The next scan then
+/// re-reads every file and keeps every uid, album uid and ghost.
+///
 /// v4 (multi-disc albums): `RawTrack` gained `disc_total`, `disc_subtitle`,
 /// `mb_album_id`; `disc_no` became `Option`.
-pub const SCAN_CACHE_VERSION: u32 = 4;
+/// v5 (.soulidx v9): `RawTrack` gained the audio key, bit depth and art/lyrics
+/// flags.
+/// v6 (.soulidx v9 identity): the cache split into [`Identity`] and
+/// [`Metadata`]; metadata entries are `{stamp, raw}`.
+pub const SCAN_CACHE_VERSION: u32 = 6;
 
-#[derive(Default, Clone, Debug)]
+/// Version of the persisted [`Identity`] (the header of
+/// [`Identity::encode`]'s bytes). Bump only for a change to the identity
+/// schema itself — and then migrate it in [`Identity::decode`], never discard
+/// it: user data (playlists, loudness, covers, play counts) hangs off these
+/// uids.
+///
+/// The **audio-key derivation** (`keys::audio_key`: FLAC MD5 / XXH3-64 of the
+/// payload regions) is part of this schema: recorded keys are compared with
+/// freshly computed ones. A changed derivation is survivable for files that
+/// did not move — a live path whose key no longer matches falls back to its
+/// own identity when the duration is unchanged (±1 ms) — but moves made
+/// across such a change match only by MBID / format change. So changing the
+/// derivation needs either that fallback to suffice or a migration that
+/// rewrites the recorded keys (and an `IDENTITY_VERSION` bump).
+///
+/// **Versioning rules** (the byte format of [`Identity::encode`]):
+/// - Any change to the v1 body (a field added, removed, retyped or
+///   reordered, in `Identity`, `TrackIdentity`, `SegmentIdentity` or
+///   `Ghost`) bumps this version. The encoder destructures every struct, so
+///   a new field does not compile until it is placed in a new version.
+/// - `decode_body_v1` stays frozen forever (`testdata/identity-v1.bin` must
+///   keep decoding to the same identity).
+/// - An older version is read by its own `decode_body_vN` and then migrated
+///   to the current schema in [`Identity::decode`]; never discarded.
+/// - A newer version than this build knows is
+///   [`IdentityDecodeError::NewerVersion`], never a silent discard.
+///
+/// v1: `source_uid`, `next_uid`, `max_issued`, `path -> TrackIdentity` (with
+/// cue-image `segments`), ghosts (with `cue_track`, `image_key`), the move
+/// log: the first core-owned binary format.
+pub const IDENTITY_VERSION: u32 = 1;
+
+/// The identity of one live track: its uid and album uid, plus what
+/// reconciliation needs to recognise its audio after a move (key, duration,
+/// MBID) — kept here so identity works without the metadata cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ScanCache {
-    entries: HashMap<PathBuf, (FileStamp, RawTrack)>,
+pub struct TrackIdentity {
+    pub uid: u32,
+    pub album_uid: u32,
+    /// Retag-stable audio key (`0` = none).
+    pub audio_key: u64,
+    pub duration_ms: u32,
+    /// MusicBrainz recording id (empty = untagged).
+    pub mbid: String,
+    /// Snapshot for the ghost this track becomes if it vanishes (kept here so
+    /// a ghost made right after a metadata discard still has it).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub title: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub artist: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub album: String,
+    /// Non-empty for an **image**: its virtual tracks (by start sample). An
+    /// image is not itself a track: `uid` is `0`; `audio_key`, `duration_ms`
+    /// and `mbid` are the image file's (it is matched as a file, then its
+    /// segments carry their uids).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub segments: Vec<SegmentIdentity>,
 }
 
-impl ScanCache {
-    /// Number of cached files.
+impl TrackIdentity {
+    /// Whether this path is an image (cut into virtual tracks).
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        !self.segments.is_empty()
+    }
+}
+
+/// The persisted identity state of one library root ([`IDENTITY_VERSION`]):
+/// its `source_uid`, the uid counter, every live path's [`TrackIdentity`] and
+/// the ghosts. Survives any [`SCAN_CACHE_VERSION`] bump (see there).
+///
+/// **Persisting it.** Use [`Identity::encode`] / [`Identity::decode`] (the
+/// core-owned, versioned, migrating format; the serde derives stay for
+/// heads that need them, but a non-self-describing serde format cannot
+/// follow schema changes). Write it atomically (temp file + rename) after every
+/// scan and *before* publishing that scan's bake or handing its uids to
+/// anyone: if a bake carrying freshly minted uids is published and the
+/// identity write is then lost, the next scan starts from the older counter
+/// and mints those uids again for other tracks (uid reuse). A lost or
+/// corrupt identity must be treated as gone, never patched from the metadata.
+///
+/// **Losing it.** Loading metadata without an identity
+/// (`ScanCache::from_parts(Identity::default(), metadata)`) is a fresh
+/// library: the next scan mints a **new `source_uid`** and new uids from 1.
+/// That is a new namespace, not a renumbering of the old one: consumers key
+/// user data by `(source_uid, uid)`, detect the reset by a changed
+/// `source_uid` in the bake (`Catalog::source_uid`), and re-attach their data
+/// by other means (path, audio key, MBID) or drop it; they must never read
+/// the new uids as the old ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Identity {
+    /// Random per library root, minted on the first non-ephemeral scan.
+    #[cfg_attr(feature = "serde", serde(default))]
+    source_uid: u64,
+    /// The next uid to mint (tracks and albums share it; never reused). A
+    /// scan never lowers it below `1 + ` the highest uid it holds, so a stale
+    /// or partially corrupt counter cannot hand out a used uid again.
+    #[cfg_attr(feature = "serde", serde(default))]
+    next_uid: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    tracks: HashMap<PathBuf, TrackIdentity>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    ghosts: Vec<Ghost>,
+    /// The last [`soul_audio_index::build::JOURNAL_CAP`] applied or inferred
+    /// moves (normalized root-relative locator keys), newest last; baked as
+    /// the index's move journal.
+    #[cfg_attr(feature = "serde", serde(default))]
+    moves_log: std::collections::VecDeque<(String, String)>,
+    /// The highest uid ever issued (live, ghosted, purged, displaced or
+    /// retired). `next_uid` is floored by it on every scan, so a uid that
+    /// left the identity (purge, relink) can never be minted again even if
+    /// the counter is stale or lost.
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_issued: u32,
+}
+
+impl Identity {
+    /// The library's random `source_uid` (0 for an ephemeral or fresh cache).
+    #[must_use]
+    pub fn source_uid(&self) -> u64 {
+        self.source_uid
+    }
+    /// The identity of the live file at `path` (absolute, as walked): a
+    /// whole-file track, or an image with its virtual tracks
+    /// ([`TrackIdentity::segments`]).
+    #[must_use]
+    pub fn track(&self, path: &Path) -> Option<&TrackIdentity> {
+        self.tracks.get(path)
+    }
+    /// The uid of the live whole-file track at `path` (`None` for an image:
+    /// see [`Self::track`]).
+    #[must_use]
+    pub fn uid_of(&self, path: &Path) -> Option<u32> {
+        self.track(path).map(|t| t.uid).filter(|&u| u != 0)
+    }
+    /// The tracks that vanished and were never matched since.
+    #[must_use]
+    pub fn ghosts(&self) -> &[Ghost] {
+        &self.ghosts
+    }
+    /// The highest uid (track or album) anywhere in the identity.
+    fn max_uid(&self) -> u32 {
+        let live = self.tracks.values().map(|t| {
+            let segs = t.segments.iter().map(|s| s.uid).max().unwrap_or(0);
+            t.uid.max(t.album_uid).max(segs)
+        });
+        let ghosts = self.ghosts.iter().map(|g| g.uid.max(g.album_uid));
+        live.chain(ghosts).max().unwrap_or(0)
+    }
+    /// A fresh uid. `u32::MAX` is never handed out: once the counter reaches
+    /// it the scan fails rather than reuse a uid.
+    fn mint(&mut self) -> std::io::Result<u32> {
+        let u = self.next_uid.max(self.max_issued.saturating_add(1)).max(1);
+        if u == u32::MAX {
+            return Err(std::io::Error::other(
+                "scan cache: uid space exhausted (delete the cache to re-mint)",
+            ));
+        }
+        self.next_uid = u + 1;
+        self.max_issued = self.max_issued.max(u);
+        Ok(u)
+    }
+}
+
+/// One cached file's re-extractable metadata: its stamp and [`RawTrack`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct MetaEntry {
+    stamp: FileStamp,
+    raw: RawTrack,
+    /// The file's segment table (empty: a whole-file track).
+    #[cfg_attr(feature = "serde", serde(default))]
+    segments: Vec<CachedSegment>,
+}
+
+/// The persisted metadata half of a [`ScanCache`] ([`SCAN_CACHE_VERSION`]):
+/// `path → (stamp, RawTrack)`, so an unchanged file is never re-read.
+/// Disposable: dropping it costs one full re-read, never an identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Metadata {
+    entries: HashMap<PathBuf, MetaEntry>,
+    /// Side files: `path -> (stamp, header facts)`, so an unchanged side
+    /// file's header is never read again.
+    #[cfg_attr(feature = "serde", serde(default))]
+    sides: HashMap<PathBuf, (FileStamp, SideMeta)>,
+    /// The [`Segmenter::id`] the cached segment tables were made with.
+    #[cfg_attr(feature = "serde", serde(default))]
+    segmenter: String,
+}
+
+impl Metadata {
+    /// Number of files with cached metadata.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-    /// Whether the cache is empty (a cold scan).
+    /// Whether no metadata is cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// A track that vanished and was not matched; kept (never auto-purged) until
+/// it reappears and is relinked, or the user purges it explicitly.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Ghost {
+    pub uid: u32,
+    pub album_uid: u32,
+    pub audio_key: u64,
+    pub duration_ms: u32,
+    pub mbid: String,
+    /// Its last absolute path.
+    pub path: PathBuf,
+    /// When (Unix seconds) the scan that first found it missing ran — i.e.
+    /// the time it was last known to be gone for sure, not when it was last
+    /// played or seen present. Baked as the ghost row's `last_seen_s`.
+    pub missing_since_s: u32,
+    pub reason: GhostReason,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// `Some(n)` for a virtual track: cue TRACK `n` of the image at `path`
+    /// (its `audio_key` is the virtual key). Matched again only as a virtual
+    /// track.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cue_track: Option<u8>,
+    /// For a virtual track: its image's audio key (with `cue_track`, the
+    /// fallback match when the segment's start moved). `0` otherwise.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub image_key: u64,
+}
+
+/// A vanished track matched to a new path (`uid` kept). For an image that
+/// moved, one per virtual track (each with the image's paths).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub uid: u32,
+    pub old: PathBuf,
+    pub new: PathBuf,
+    pub rule: MatchRule,
+}
+
+/// The reusable scan state: the [`Identity`] (uids, never disposable) and the
+/// [`Metadata`] (re-extractable). An in-memory value, deliberately **not**
+/// serializable itself: the desktop head persists the two halves separately
+/// ([`into_parts`](Self::into_parts) / [`from_parts`](Self::from_parts)), each
+/// with its own version, so a metadata schema bump can never take the uids
+/// with it. `Default` is empty, which makes the next [`scan_incremental`] a
+/// cold full scan that mints a fresh `source_uid`.
+#[derive(Default, Clone, Debug)]
+pub struct ScanCache {
+    identity: Identity,
+    metadata: Metadata,
+    /// One-shot scans (`scan`/`bake`/`export`): no `source_uid` is minted.
+    ephemeral: bool,
+}
+
+impl ScanCache {
+    /// An empty cache with a fixed `source_uid` (tests, a head that keeps its own).
+    #[must_use]
+    pub fn with_source_uid(source_uid: u64) -> Self {
+        let mut c = Self::default();
+        c.identity.source_uid = source_uid;
+        c
+    }
+    /// An empty cache for a one-shot scan: the bake carries `source_uid = 0`.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self {
+            ephemeral: true,
+            ..Self::default()
+        }
+    }
+    /// Reassemble a cache from separately persisted halves. Pass
+    /// `Metadata::default()` when the metadata was discarded (a
+    /// [`SCAN_CACHE_VERSION`] bump): uids are kept, files are re-read.
+    #[must_use]
+    pub fn from_parts(identity: Identity, metadata: Metadata) -> Self {
+        Self {
+            identity,
+            metadata,
+            ephemeral: false,
+        }
+    }
+    /// Split into the halves to persist (identity with [`IDENTITY_VERSION`],
+    /// metadata with [`SCAN_CACHE_VERSION`]).
+    #[must_use]
+    pub fn into_parts(self) -> (Identity, Metadata) {
+        (self.identity, self.metadata)
+    }
+    /// The identity half.
+    #[must_use]
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    /// The metadata half.
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+    /// The library's random `source_uid` (0 for an ephemeral or fresh cache).
+    #[must_use]
+    pub fn source_uid(&self) -> u64 {
+        self.identity.source_uid
+    }
+    /// The uid of the track at `path` (absolute, as walked).
+    #[must_use]
+    pub fn uid_of(&self, path: &Path) -> Option<u32> {
+        self.identity.uid_of(path)
+    }
+    /// The tracks that vanished and were never matched since.
+    #[must_use]
+    pub fn ghosts(&self) -> &[Ghost] {
+        &self.identity.ghosts
+    }
+    /// Number of live tracks.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.identity.tracks.len()
+    }
+    /// Whether the cache is empty (a cold scan).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.identity.tracks.is_empty()
+    }
+}
+
+/// A random, non-zero `source_uid` for a library root.
+fn mint_source_uid(root: &Path) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    root.hash(&mut h);
+    std::process::id().hash(&mut h);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+        .hash(&mut h);
+    h.finish().max(1)
+}
+
+fn now_s() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
 }
 
 /// Which stage of a [`scan_incremental`] a [`ScanProgress`] came from.
@@ -747,18 +1276,54 @@ pub struct ScanProgress {
     pub total: usize,
 }
 
+/// What a scan touched on disk: directory listings, file opens and side-file
+/// header reads (an unchanged file is never opened twice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    /// `read_dir` calls: every folder is listed on every scan.
+    pub dirs_listed: usize,
+    /// Every file the scan opened: tag reads and side-file header reads
+    /// (both gated by the file's stamp, so a warm rescan opens none). The
+    /// cover choice opens none (it comes from the walk); cover bytes are read
+    /// only by [`load_covers`], outside the scan.
+    pub files_opened: usize,
+    /// Side files whose header was read (new or changed stamp).
+    pub side_headers_read: usize,
+}
+
 /// The result of an incremental scan.
 pub struct ScanOutcome {
-    /// Ready to bake via [`soul_audio_index::build::write_index`].
+    /// Ready to bake via [`soul_audio_index::build::write_index`]. Its
+    /// `covers` is empty: the scan reads no cover bytes (see [`Self::covers`]).
     pub input: CatalogInput,
     /// The updated cache — persist/keep it to make the next scan incremental.
     pub cache: ScanCache,
     /// Files new since the prior cache.
     pub added: Vec<PathBuf>,
-    /// Files whose [`FileStamp`] changed since the prior cache.
+    /// Files whose [`FileStamp`] changed since the prior cache, plus known
+    /// files the move journal names (re-read even with an unchanged stamp).
     pub changed: Vec<PathBuf>,
-    /// Files present in the prior cache but gone from disk (deletions).
+    /// Files present in the prior cache but gone from disk (deletions and
+    /// moved-away paths alike), sorted.
     pub removed: Vec<PathBuf>,
+    /// Vanished tracks matched to a new path (uid kept), sorted by new path.
+    pub moves: Vec<Move>,
+    /// Uids of the tracks this scan turned into ghosts.
+    pub ghosts: Vec<u32>,
+    /// Older ghosts matched to a path again (by any rule, the journal
+    /// included): `(uid, new path)`, sorted. These are not in `moves`; they
+    /// are in the baked move journal.
+    pub relinked: Vec<(u32, PathBuf)>,
+    /// Move-journal entries that could not be applied, never fatal: an old
+    /// path the identity did not know at that point (or already moved), a new
+    /// path that is absent or already claimed, and a chain that ends where it
+    /// began (`(p, p)`: entries are read sequentially, see [`journal`]).
+    /// Complete lines that are not valid entries are listed as written
+    /// (`(text, "")` when they have no tab).
+    pub journal_ignored: Vec<(PathBuf, PathBuf)>,
+    /// The journal lines this scan read. After persisting `cache.identity()`,
+    /// pass it to [`journal::truncate`] — never before (see [`journal`]).
+    pub journal_mark: journal::Mark,
     /// Audio files the scan walked past without importing, grouped by extension
     /// with the reason. Empty for a library this build can fully decode.
     ///
@@ -766,6 +1331,12 @@ pub struct ScanOutcome {
     /// from a broken scan: a user whose AAC rips simply do not appear has no way
     /// to learn that the decoder is disabled in this build.
     pub skipped: Vec<SkippedGroup>,
+    /// What the scan touched on disk.
+    pub stats: ScanStats,
+    /// Each album's cover candidates, best first, aligned to `input.albums`
+    /// (empty = no cover). Bytes are not read: pass this to [`load_covers`],
+    /// which takes the first candidate that can be read.
+    pub covers: Vec<Vec<CoverChoice>>,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -900,8 +1471,31 @@ pub fn scan_incremental(
     threads: usize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
+    scan_incremental_with(root, prior, threads, progress, Segmenter::NONE)
+}
+
+/// [`scan_incremental`] with a [`Segmenter`] that cuts image files into
+/// virtual tracks (cue images). Each virtual track is an ordinary track row
+/// (title, performer, cue TRACK as track number, the segment's duration)
+/// naming the image file plus its sample range; its uid survives rescans,
+/// moves of image + cue, and cue edits (carried by start sample, then by cue
+/// TRACK). A cue sheet named by the table becomes a cue-image side row.
+pub fn scan_incremental_with(
+    root: &Path,
+    prior: &ScanCache,
+    threads: usize,
+    progress: &mut dyn FnMut(ScanProgress),
+    segmenter: Segmenter<'_>,
+) -> std::io::Result<ScanOutcome> {
     let threads = threads.max(1);
-    scan_incremental_inner(root, prior, threads, &AtomicUsize::new(threads), progress)
+    scan_incremental_inner(
+        root,
+        prior,
+        threads,
+        &AtomicUsize::new(threads),
+        progress,
+        segmenter,
+    )
 }
 
 /// Like [`scan_incremental`], but the extraction parallelism follows a **live**
@@ -916,7 +1510,20 @@ pub fn scan_incremental_throttled(
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    scan_incremental_inner(root, prior, max_threads, target, progress)
+    scan_incremental_inner(root, prior, max_threads, target, progress, Segmenter::NONE)
+}
+
+/// Whether the file now at a path still holds the recording its identity
+/// recorded: same audio key when both have one (a retag keeps it), else the
+/// same duration (±1 ms) when both are known, else "can't tell" → yes.
+fn same_audio(t: &TrackIdentity, r: &RawTrack) -> bool {
+    if t.audio_key != 0 && r.audio_key != 0 {
+        t.audio_key == r.audio_key
+    } else if t.duration_ms != 0 && r.duration_ms != 0 {
+        t.duration_ms.abs_diff(r.duration_ms) <= 1
+    } else {
+        true
+    }
 }
 
 fn scan_incremental_inner(
@@ -925,98 +1532,1180 @@ fn scan_incremental_inner(
     max_threads: usize,
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
+    segmenter: Segmenter<'_>,
 ) -> std::io::Result<ScanOutcome> {
-    // 1. Discovery: walk (sorted, deterministic) + stat each file.
-    let mut paths = Vec::new();
-    let mut cues = Vec::new();
-    let mut visited = HashSet::new();
-    let mut skips = Skips::default();
-    walk(root, &mut paths, &mut cues, &mut visited, &mut skips, 0)?;
-    let total = paths.len();
-    let mut current: Vec<(PathBuf, FileStamp)> = Vec::with_capacity(total);
-    for (i, p) in paths.iter().enumerate() {
-        let stamp = std::fs::metadata(p)
-            .map(|m| stamp_of(&m))
-            .unwrap_or(FileStamp {
-                mtime_ns: 0,
-                size: 0,
-            });
-        current.push((p.clone(), stamp));
-        progress(ScanProgress {
-            phase: ScanPhase::Discovering,
-            done: i + 1,
-            total,
-        });
-    }
+    // 1. Discovery: walk (sorted, deterministic); stamps come from the
+    //    listing. A file whose metadata cannot be read is treated as not
+    //    present (it may become a ghost with reason `Unreadable`).
+    let mut cx = WalkCtx::default();
+    walk::walk(root, &mut cx, 0, progress)?;
+    let WalkCtx {
+        out: mut walked,
+        skips,
+        dirs_listed,
+        ..
+    } = cx;
+    let mut stats = ScanStats {
+        dirs_listed,
+        ..ScanStats::default()
+    };
+    let current = std::mem::take(&mut walked.audio);
+    let unreadable = std::mem::take(&mut walked.unreadable);
 
-    // 2. Diff vs the prior cache → new / changed (re-extract) vs unchanged (reuse).
+    // 2. Diff vs the prior cache → new / changed (re-extract) vs unchanged
+    //    (reuse). A known path without metadata (the metadata was discarded,
+    //    e.g. a `SCAN_CACHE_VERSION` bump) is re-read as "changed".
+    let (pid, pmeta) = (&prior.identity, &prior.metadata.entries);
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut to_extract: Vec<PathBuf> = Vec::new();
+    // Paths the move journal names are re-read even when their stamp is
+    // unchanged: a same-size swap by rename keeps both mtimes.
+    let (journal, journal_bad, journal_mark) = journal::read(root);
+    let named: HashSet<&Path> = journal
+        .iter()
+        .flat_map(|(o, n)| [o.as_path(), n.as_path()])
+        .collect();
     for (p, stamp) in &current {
-        match prior.entries.get(p) {
-            Some((s, _)) if s == stamp => {} // unchanged → reuse the cached RawTrack
-            Some(_) => {
-                changed.push(p.clone());
-                to_extract.push(p.clone());
-            }
-            None => {
-                added.push(p.clone());
-                to_extract.push(p.clone());
-            }
+        let forced = named.contains(p.as_path());
+        match pmeta.get(p) {
+            Some(e) if e.stamp == *stamp && !forced => {} // unchanged → reuse the cached RawTrack
+            Some(_) => changed.push(p.clone()),
+            None if pid.tracks.contains_key(p) => changed.push(p.clone()),
+            None => added.push(p.clone()),
+        }
+        if forced || pmeta.get(p).is_none_or(|e| e.stamp != *stamp) {
+            to_extract.push(p.clone());
         }
     }
     let seen: HashSet<&PathBuf> = current.iter().map(|(p, _)| p).collect();
-    let removed: Vec<PathBuf> = prior
-        .entries
+    let mut removed: Vec<PathBuf> = pid
+        .tracks
         .keys()
         .filter(|k| !seen.contains(k))
         .cloned()
         .collect();
+    // Sorted: reconciliation tie-breaks follow input order, and HashMap order
+    // must not leak into uids.
+    removed.sort();
 
-    // 3. Extract the new/changed files in parallel.
-    let fresh = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
+    // 3. Extract the new/changed files in parallel, then line every file's
+    //    RawTrack up in walk order.
+    let extracted = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
         progress(ScanProgress {
             phase: ScanPhase::Extracting,
             done,
             total,
         });
     });
-    let mut fresh_by_path: HashMap<&Path, RawTrack> =
-        to_extract.iter().map(PathBuf::as_path).zip(fresh).collect();
-
-    // 4. Assemble the full RawTrack list in walk order (reuse cache or fresh),
-    //    rebuild the next cache, and intern into the CatalogInput.
+    stats.files_opened += to_extract.len();
+    let mut fresh: HashMap<&Path, RawTrack> = to_extract
+        .iter()
+        .map(PathBuf::as_path)
+        .zip(extracted)
+        .collect();
+    // `from_cache[i]`: file i was not read in this scan (its RawTrack is the
+    // cached one).
+    let mut from_cache = vec![false; current.len()];
     let mut raw: Vec<RawTrack> = Vec::with_capacity(current.len());
-    let mut cache = ScanCache::default();
-    for (p, stamp) in &current {
-        let rt = fresh_by_path
-            .remove(p.as_path())
-            .or_else(|| prior.entries.get(p).map(|(_, rt)| rt.clone()))
-            .unwrap_or_else(|| extract_raw(p));
-        cache.entries.insert(p.clone(), (*stamp, rt.clone()));
-        raw.push(rt);
+    for (i, (p, _)) in current.iter().enumerate() {
+        let r = match fresh.remove(p.as_path()) {
+            Some(r) => r,
+            None => match pmeta.get(p) {
+                Some(e) => {
+                    from_cache[i] = true;
+                    e.raw.clone()
+                }
+                None => {
+                    stats.files_opened += 1;
+                    extract_raw(p)
+                }
+            },
+        };
+        raw.push(r);
     }
-    // Expand cue sheets AFTER the cache: the cache is keyed by audio-file path
-    // (one entry per file, as before), and a sheet is kilobytes to re-read, so
-    // an edited cue re-splits the album on the next scan without invalidating
-    // the expensive per-file tag extraction.
-    let raw = cue::expand(&cues, raw);
-    let input = build_catalog(&raw, root);
+
+    // 3b. Segment tables (cue images): cached unless something they depend
+    //     on changed (see `Segmenter`).
+    let segs = segment_tables(&current, &raw, &from_cache, &walked, root, prior, segmenter);
+    let is_image = |i: usize| segs[i].is_some();
+
+    // 4. Identity: the uid counter, then vanished × arrived reconciliation.
+    let mut id = Identity {
+        source_uid: pid.source_uid,
+        next_uid: pid
+            .next_uid
+            .max(pid.max_uid().max(pid.max_issued).saturating_add(1)),
+        moves_log: pid.moves_log.clone(),
+        max_issued: pid.max_issued.max(pid.max_uid()),
+        ..Identity::default()
+    };
+    if id.source_uid == 0 && !prior.ephemeral {
+        id.source_uid = mint_source_uid(root);
+    }
+    // A path that now holds *other audio* (a renumber shift, a name swap, a
+    // replaced file) is both: its old identity is gone, its file has arrived.
+    // A retag keeps the audio key, so it never lands here. So is a file that
+    // became an image (a cue appeared) or stopped being one: images and
+    // whole-file tracks are matched only with their own kind.
+    let mut arriving = vec![false; current.len()];
+    let mut replaced: Vec<&PathBuf> = Vec::new();
+    for (i, (p, _)) in current.iter().enumerate() {
+        match pid.tracks.get(p) {
+            None => arriving[i] = true,
+            Some(t) if t.is_image() != is_image(i) || !same_audio(t, &raw[i]) => {
+                arriving[i] = true;
+                replaced.push(p);
+            }
+            Some(_) => {}
+        }
+    }
+    let mut gone_entries: Vec<(&PathBuf, &TrackIdentity)> = removed
+        .iter()
+        .chain(replaced.iter().copied())
+        .map(|p| (p, &pid.tracks[p]))
+        .collect();
+    gone_entries.sort_by(|a, b| a.0.cmp(b.0));
+    // Ghosts of whole-file tracks take part here; ghosts of virtual tracks
+    // only in the segment pass below.
+    let (file_ghosts, virtual_ghosts): (Vec<usize>, Vec<usize>) =
+        (0..pid.ghosts.len()).partition(|&k| pid.ghosts[k].cue_track.is_none());
+    let mut gone: Vec<identity::Gone<'_>> = gone_entries
+        .iter()
+        .map(|(p, t)| identity::Gone {
+            path: p,
+            audio_key: t.audio_key,
+            duration_ms: t.duration_ms,
+            mbid: &t.mbid,
+            ghost: false,
+            missing_since_s: 0,
+            image: t.is_image(),
+            segment: None,
+        })
+        .collect();
+    gone.extend(file_ghosts.iter().map(|&k| {
+        let g = &pid.ghosts[k];
+        identity::Gone {
+            path: &g.path,
+            audio_key: g.audio_key,
+            duration_ms: g.duration_ms,
+            mbid: &g.mbid,
+            ghost: true,
+            missing_since_s: g.missing_since_s,
+            image: false,
+            segment: None,
+        }
+    }));
+    let arrived_at: Vec<usize> = (0..current.len()).filter(|&i| arriving[i]).collect();
+    let arrived: Vec<identity::Arrived<'_>> = arrived_at
+        .iter()
+        .map(|&i| identity::Arrived {
+            path: &current[i].0,
+            audio_key: raw[i].audio_key,
+            duration_ms: raw[i].duration_ms,
+            mbid: &raw[i].mbid,
+            image: is_image(i),
+            segment: None,
+        })
+        .collect();
+    let (matched, _, mut journal_ignored) = identity::reconcile_report(&gone, &arrived, &journal);
+    journal_ignored.extend(journal_bad);
+
+    let mut inherited: Vec<Option<(u32, u32)>> = vec![None; current.len()];
+    // The gone entry an arrived path took over (its segments carry on), and
+    // the rule when that was a move.
+    let mut inherited_from: Vec<Option<(usize, Option<MatchRule>)>> = vec![None; current.len()];
+    let (mut moves, mut relinked) = (Vec::new(), Vec::new());
+    // File-level moves for the baked journal (one per image, not per track).
+    let mut logged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut ghost_taken = vec![false; pid.ghosts.len()];
+    let mut gone_taken = vec![false; gone_entries.len()];
+    for m in &matched {
+        let at = arrived_at[m.arrived];
+        let new = current[at].0.clone();
+        if m.gone < gone_entries.len() {
+            let (old, t) = gone_entries[m.gone];
+            gone_taken[m.gone] = true;
+            inherited_from[at] = Some((m.gone, Some(m.rule)));
+            logged.push((old.clone(), new.clone()));
+            if !is_image(at) {
+                inherited[at] = Some((t.uid, t.album_uid));
+                moves.push(Move {
+                    uid: t.uid,
+                    old: old.clone(),
+                    new,
+                    rule: m.rule,
+                });
+            }
+        } else {
+            let k = file_ghosts[m.gone - gone_entries.len()];
+            let gh = &pid.ghosts[k];
+            ghost_taken[k] = true;
+            inherited[at] = Some((gh.uid, gh.album_uid));
+            logged.push((gh.path.clone(), new.clone()));
+            relinked.push((gh.uid, new));
+        }
+    }
+    // Fallback: a live path whose audio key changed in place (mp3gain, a
+    // VBR-header fix, a remux, a re-encode with a zero MD5, a new key
+    // derivation) keeps its own identity when the duration is unchanged.
+    // Runs after every rule, so a renumber/swap (keys match elsewhere) wins.
+    // Ghosts never take part: only the live path's own old identity, of the
+    // same kind.
+    let mut a_taken = vec![false; arrived_at.len()];
+    for m in &matched {
+        a_taken[m.arrived] = true;
+    }
+    let gone_at: HashMap<&Path, usize> = gone_entries
+        .iter()
+        .enumerate()
+        .map(|(k, (p, _))| (p.as_path(), k))
+        .collect();
+    for (ai, &at) in arrived_at.iter().enumerate() {
+        if a_taken[ai] {
+            continue;
+        }
+        let Some(&k) = gone_at.get(current[at].0.as_path()) else {
+            continue;
+        };
+        let t = gone_entries[k].1;
+        let d = raw[at].duration_ms;
+        if !gone_taken[k]
+            && t.is_image() == is_image(at)
+            && t.duration_ms != 0
+            && d != 0
+            && t.duration_ms.abs_diff(d) <= 1
+        {
+            gone_taken[k] = true;
+            inherited[at] = Some((t.uid, t.album_uid));
+            inherited_from[at] = Some((k, None));
+        }
+    }
+    drop(arrived);
+
+    // 4b. Segments. A live image carries its old image's segment uids (same
+    //     path, or the image it was matched to) by start sample, then by cue
+    //     TRACK; the rest meet the vanished segments and the ghosts of
+    //     virtual tracks by audio key (a virtual key derives from the image
+    //     key and the start sample).
+    let mut seg_uids: Vec<Vec<(u32, u32)>> = vec![Vec::new(); current.len()];
+    let mut seg_gone: Vec<SegGone<'_>> = Vec::new();
+    let mut seg_arrived: Vec<(usize, usize)> = Vec::new();
+    for (i, (p, _)) in current.iter().enumerate() {
+        let Some(table) = &segs[i] else { continue };
+        let old: Option<(&Path, &TrackIdentity)> = if arriving[i] {
+            inherited_from[i].map(|(k, _)| (gone_entries[k].0.as_path(), gone_entries[k].1))
+        } else {
+            Some((p.as_path(), &pid.tracks[p]))
+        };
+        let old_segs = old.map_or(&[][..], |(_, t)| &t.segments[..]);
+        let carried = carry_segments(table, old_segs);
+        let mut used = vec![false; old_segs.len()];
+        for (s, c) in carried.iter().enumerate() {
+            match *c {
+                Some(k) => {
+                    used[k] = true;
+                    let t = old.expect("carried from an old image").1;
+                    seg_uids[i].push((old_segs[k].uid, t.album_uid));
+                    if let Some((g, Some(rule))) = inherited_from[i] {
+                        moves.push(Move {
+                            uid: old_segs[k].uid,
+                            old: gone_entries[g].0.clone(),
+                            new: p.clone(),
+                            rule,
+                        });
+                    }
+                }
+                None => {
+                    seg_uids[i].push((0, 0));
+                    seg_arrived.push((i, s));
+                }
+            }
+        }
+        if let Some((path, t)) = old {
+            seg_gone.extend(
+                old_segs
+                    .iter()
+                    .zip(&used)
+                    .filter(|(_, u)| !**u)
+                    .map(|(seg, _)| SegGone {
+                        path,
+                        image: t,
+                        seg,
+                    }),
+            );
+        }
+    }
+    // The segments of an image that vanished unmatched.
+    for (k, (p, t)) in gone_entries.iter().enumerate() {
+        if !gone_taken[k] && t.is_image() {
+            seg_gone.extend(t.segments.iter().map(|seg| SegGone {
+                path: p.as_path(),
+                image: t,
+                seg,
+            }));
+        }
+    }
+    let mut seg_gone_taken = vec![false; seg_gone.len()];
+    {
+        let gone2: Vec<identity::Gone<'_>> = seg_gone
+            .iter()
+            .map(|g| identity::Gone {
+                path: g.path,
+                audio_key: g.key(),
+                duration_ms: g.seg.duration_ms,
+                mbid: "",
+                ghost: false,
+                missing_since_s: 0,
+                image: false,
+                segment: Some((g.image.audio_key, g.seg.cue_track)),
+            })
+            .chain(virtual_ghosts.iter().map(|&k| {
+                let g = &pid.ghosts[k];
+                identity::Gone {
+                    path: &g.path,
+                    audio_key: g.audio_key,
+                    duration_ms: g.duration_ms,
+                    mbid: "",
+                    ghost: true,
+                    missing_since_s: g.missing_since_s,
+                    image: false,
+                    segment: g.cue_track.map(|n| (g.image_key, n)),
+                }
+            }))
+            .collect();
+        let arrived2: Vec<identity::Arrived<'_>> = seg_arrived
+            .iter()
+            .map(|&(i, s)| {
+                let spec = &segs[i].as_ref().expect("an image")[s].spec;
+                identity::Arrived {
+                    path: &current[i].0,
+                    audio_key: keys::segment_key(raw[i].audio_key, spec.start_sample),
+                    duration_ms: segment_duration_ms(spec, &raw[i]),
+                    mbid: "",
+                    image: false,
+                    segment: Some((raw[i].audio_key, spec.cue_track)),
+                }
+            })
+            .collect();
+        for m in identity::reconcile_segments(&gone2, &arrived2) {
+            let (i, s) = seg_arrived[m.arrived];
+            let new = current[i].0.clone();
+            if m.gone < seg_gone.len() {
+                let g = &seg_gone[m.gone];
+                seg_gone_taken[m.gone] = true;
+                seg_uids[i][s] = (g.seg.uid, g.image.album_uid);
+                if g.path != new.as_path() {
+                    logged.push((g.path.to_path_buf(), new.clone()));
+                }
+                moves.push(Move {
+                    uid: g.seg.uid,
+                    old: g.path.to_path_buf(),
+                    new,
+                    rule: m.rule,
+                });
+            } else {
+                let k = virtual_ghosts[m.gone - seg_gone.len()];
+                let gh = &pid.ghosts[k];
+                ghost_taken[k] = true;
+                seg_uids[i][s] = (gh.uid, gh.album_uid);
+                logged.push((gh.path.clone(), new.clone()));
+                relinked.push((gh.uid, new));
+            }
+        }
+    }
+
+    let now = now_s();
+    let mut ghosts: Vec<Ghost> = pid
+        .ghosts
+        .iter()
+        .zip(&ghost_taken)
+        .filter(|(_, t)| !**t)
+        .map(|(g, _)| g.clone())
+        .collect();
+    let old_ghosts = ghosts.len();
+    for (k, (p, t)) in gone_entries.iter().enumerate() {
+        if gone_taken[k] || t.is_image() {
+            continue; // an image's virtual tracks become ghosts below
+        }
+        // The snapshot comes from the old metadata when it is still cached.
+        // The snapshot is kept in the identity; an identity written before
+        // it was (empty strings) falls back to the old metadata.
+        let snap = pmeta.get(*p).map(|e| &e.raw);
+        let text = |own: &String, f: fn(&RawTrack) -> &String| {
+            if own.is_empty() {
+                snap.map(f).cloned().unwrap_or_default()
+            } else {
+                own.clone()
+            }
+        };
+        ghosts.push(Ghost {
+            // An entry without a uid (a cache from before uids) still gets one,
+            // so the ghost can be listed, relinked and purged.
+            uid: if t.uid == 0 { id.mint()? } else { t.uid },
+            album_uid: t.album_uid,
+            audio_key: t.audio_key,
+            duration_ms: t.duration_ms,
+            mbid: t.mbid.clone(),
+            path: (*p).clone(),
+            missing_since_s: now,
+            reason: if unreadable.contains(*p) {
+                GhostReason::Unreadable
+            } else {
+                GhostReason::Missing
+            },
+            title: text(&t.title, |r| &r.title),
+            artist: text(&t.artist, |r| &r.artist_name),
+            album: text(&t.album, |r| &r.album_name),
+            cue_track: None,
+            image_key: 0,
+        });
+    }
+    for (g, _) in seg_gone.iter().zip(&seg_gone_taken).filter(|(_, t)| !**t) {
+        ghosts.push(Ghost {
+            uid: if g.seg.uid == 0 {
+                id.mint()?
+            } else {
+                g.seg.uid
+            },
+            album_uid: g.image.album_uid,
+            audio_key: g.key(),
+            duration_ms: g.seg.duration_ms,
+            mbid: String::new(),
+            path: g.path.to_path_buf(),
+            missing_since_s: now,
+            reason: if unreadable.contains(g.path) {
+                GhostReason::Unreadable
+            } else {
+                GhostReason::Missing
+            },
+            title: g.seg.title.clone(),
+            artist: g.seg.artist.clone(),
+            album: g.image.album.clone(),
+            cue_track: Some(g.seg.cue_track),
+            image_key: g.image.audio_key,
+        });
+    }
+
+    // 5. Assemble in walk order with uids (minted in walk order for new
+    //    tracks); an image contributes one virtual track per segment, and is
+    //    not itself a track. A uid already taken in this scan (only a
+    //    corrupt cache can repeat one) is replaced by a fresh one rather
+    //    than baked twice.
+    let mut metadata = Metadata {
+        segmenter: segmenter.id.to_owned(),
+        ..Metadata::default()
+    };
+    let mut tracks_raw: Vec<RawTrack> = Vec::with_capacity(current.len());
+    // Per baked track: uid, prior album uid, segment (virtual tracks).
+    let mut uids = Vec::with_capacity(current.len());
+    let mut prior_album = Vec::with_capacity(current.len());
+    let mut segment_of: Vec<Option<&SegmentSpec>> = Vec::with_capacity(current.len());
+    // Per file: its first baked track.
+    let mut first_of = Vec::with_capacity(current.len());
+    let mut live: HashSet<u32> = HashSet::with_capacity(current.len());
+    for (i, (p, stamp)) in current.iter().enumerate() {
+        let r = &raw[i];
+        first_of.push(tracks_raw.len());
+        let mut fresh_uid = |u: u32, id: &mut Identity| -> std::io::Result<u32> {
+            if u == 0 || !live.insert(u) {
+                let m = id.mint()?;
+                live.insert(m);
+                Ok(m)
+            } else {
+                Ok(u)
+            }
+        };
+        let mut entry = TrackIdentity {
+            uid: 0,
+            album_uid: 0,
+            audio_key: r.audio_key,
+            duration_ms: r.duration_ms,
+            mbid: r.mbid.clone(),
+            title: r.title.clone(),
+            artist: r.artist_name.clone(),
+            album: r.album_name.clone(),
+            segments: Vec::new(),
+        };
+        match &segs[i] {
+            None => {
+                let (u, au) = if arriving[i] {
+                    inherited[i].unwrap_or((0, 0))
+                } else {
+                    let t = &pid.tracks[p];
+                    (t.uid, t.album_uid)
+                };
+                entry.uid = fresh_uid(u, &mut id)?;
+                uids.push(entry.uid);
+                prior_album.push(au);
+                segment_of.push(None);
+                tracks_raw.push(r.clone());
+            }
+            Some(table) => {
+                for (s, c) in table.iter().enumerate() {
+                    let (u, au) = seg_uids[i][s];
+                    let u = fresh_uid(u, &mut id)?;
+                    let v = virtual_track(r, &c.spec);
+                    entry.segments.push(SegmentIdentity {
+                        uid: u,
+                        start_sample: c.spec.start_sample,
+                        cue_track: c.spec.cue_track,
+                        duration_ms: v.duration_ms,
+                        title: v.title.clone(),
+                        artist: v.artist_name.clone(),
+                    });
+                    uids.push(u);
+                    prior_album.push(au);
+                    segment_of.push(Some(&c.spec));
+                    tracks_raw.push(v);
+                }
+            }
+        }
+        id.tracks.insert(p.clone(), entry);
+        metadata.entries.insert(
+            p.clone(),
+            MetaEntry {
+                stamp: *stamp,
+                raw: r.clone(),
+                segments: segs[i].clone().unwrap_or_default(),
+            },
+        );
+    }
+    // Ghosts: one per uid, never one that is live again.
+    let mut ghost_uids = HashSet::new();
+    let mut ghosted = Vec::new();
+    for (i, g) in ghosts.into_iter().enumerate() {
+        if !live.contains(&g.uid) && ghost_uids.insert(g.uid) {
+            if i >= old_ghosts {
+                ghosted.push(g.uid);
+            }
+            id.ghosts.push(g);
+        }
+    }
+
+    let (mut input, album_dirs) = build_catalog(&tracks_raw, root);
+    for (k, t) in input.tracks.iter_mut().enumerate() {
+        t.uid = uids[k];
+        t.audio_key = tracks_raw[k].audio_key;
+        t.segment = segment_of[k].map(|s| SegmentInput {
+            start_sample: s.start_sample,
+            end_sample: s.end_sample,
+            cue_track: s.cue_track,
+            cue_side: None,
+            flags: s.flags,
+        });
+    }
+    let sides = side_rows(
+        root,
+        &walked,
+        &album_dirs,
+        &tracks_raw,
+        &input.tracks,
+        &prior.metadata.sides,
+        &mut stats,
+    );
+    input.side_files = sides.rows;
+    metadata.sides = sides.cache;
+    let cues: Vec<Option<&Path>> = segment_of
+        .iter()
+        .map(|s| s.and_then(|s| s.cue.as_deref()))
+        .collect();
+    link_cues(&mut input, &sides.paths, &cues);
+    let covers = choose_covers(root, &walked, &album_dirs, &tracks_raw);
+    let album_uids = assign_album_uids(&input, &prior_album, &mut id)?;
+    for (a, m) in input.albums.iter_mut().enumerate() {
+        m.uid = album_uids[a];
+    }
+    for (i, (p, _)) in current.iter().enumerate() {
+        if let Some(t) = id.tracks.get_mut(p) {
+            t.album_uid = album_uids[input.tracks[first_of[i]].album as usize];
+        }
+    }
+    input.source_uid = id.source_uid;
+    input.ghosts = ghost_inputs(&id.ghosts, &input, root);
+    moves.sort_by(|a, b| a.new.cmp(&b.new).then(a.uid.cmp(&b.uid)));
+    relinked.sort();
+    // The baked journal records every file move, ghost relinks included
+    // (an image once, however many virtual tracks it carries).
+    logged.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    logged.dedup();
+    for (o, n) in &logged {
+        id.moves_log
+            .push_back((locator_key(root, o), locator_key(root, n)));
+    }
+    while id.moves_log.len() > soul_audio_index::build::JOURNAL_CAP {
+        id.moves_log.pop_front();
+    }
+    input.journal = id.moves_log.iter().cloned().collect();
 
     Ok(ScanOutcome {
         input,
-        cache,
+        cache: ScanCache {
+            identity: id,
+            metadata,
+            ephemeral: prior.ephemeral,
+        },
         added,
         changed,
         removed,
         skipped: skips.into_groups(),
+        moves,
+        ghosts: ghosted,
+        relinked,
+        journal_ignored,
+        journal_mark,
+        stats,
+        covers,
     })
+}
+
+/// Each album's cover candidates, chosen from the walk alone (no file is
+/// opened).
+fn choose_covers(
+    root: &Path,
+    walked: &Walked,
+    dirs: &AlbumDirs,
+    raw: &[RawTrack],
+) -> Vec<Vec<CoverChoice>> {
+    let mut files = cover::DirFiles::default();
+    for (p, stamp) in &walked.side {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+            files.push(dir, name, stamp.size);
+        }
+    }
+    dirs.albums
+        .iter()
+        .map(|(dir, rep)| {
+            let r = &raw[*rep];
+            cover::choose_cover(dir, &r.path, r.has_art, root, &files)
+        })
+        .collect()
+}
+
+/// The side rows of a scan and the side-file cache to keep.
+struct SideRows {
+    rows: Vec<SideFileInput>,
+    /// Each row's file.
+    paths: Vec<PathBuf>,
+    cache: HashMap<PathBuf, (FileStamp, SideMeta)>,
+}
+
+/// Attribute, classify and describe every walked side file. Header facts
+/// are reused from `prior` while the file's stamp is unchanged (a file that
+/// could not be opened is not cached, so it is retried). Lyrics (`.lrc`/
+/// `.elrc`, and a `.txt` with a track's stem) pair with the track of the same
+/// folder and stem, else with the album's only track of that stem (a
+/// `Lyrics/` subfolder); two such tracks (disc folders) leave it unpaired.
+/// Virtual tracks (segments of an image) pair with nothing.
+fn side_rows(
+    root: &Path,
+    walked: &Walked,
+    dirs: &AlbumDirs,
+    raw: &[RawTrack],
+    tracks: &[TrackInput],
+    prior: &HashMap<PathBuf, (FileStamp, SideMeta)>,
+    stats: &mut ScanStats,
+) -> SideRows {
+    let stems: HashMap<(&Path, String), u32> = raw
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| tracks[*i].segment.is_none())
+        .filter_map(|(i, r)| {
+            Some((
+                (r.path.parent()?, file_stem(&r.path).to_lowercase()),
+                i as u32,
+            ))
+        })
+        .collect();
+    // (album, stem) -> its track, `None` when several tracks share the stem.
+    let mut album_stems: HashMap<(u32, String), Option<u32>> = HashMap::new();
+    for (i, r) in raw.iter().enumerate() {
+        if tracks[i].segment.is_some() {
+            continue;
+        }
+        album_stems
+            .entry((tracks[i].album, file_stem(&r.path).to_lowercase()))
+            .and_modify(|e| *e = None)
+            .or_insert(Some(i as u32));
+    }
+    let mut out = SideRows {
+        rows: Vec::new(),
+        paths: Vec::new(),
+        cache: HashMap::new(),
+    };
+    for (p, stamp) in &walked.side {
+        let Some((album, album_root)) =
+            sidefiles::attribute(p, root, &dirs.roots, &dirs.disc_dirs, &walked.audio_dirs)
+        else {
+            continue;
+        };
+        let rel = normalize_rel(p.strip_prefix(&album_root).unwrap_or(p));
+        let class = soul_audio_tags::side::classify(&rel);
+        let stem = file_stem(p).to_lowercase();
+        let paired = p
+            .parent()
+            .and_then(|d| stems.get(&(d, stem.clone())))
+            .copied()
+            .or_else(|| album_stems.get(&(album, stem)).copied().flatten());
+        let kind = match class.kind {
+            SideKind::Info if class.info == Some(InfoKind::Txt) && paired.is_some() => {
+                SideKind::Lyrics
+            }
+            k => k,
+        };
+        let meta = match prior.get(p) {
+            Some((s, m)) if s == stamp => Some(*m),
+            _ if sidefiles::has_header(kind) => {
+                stats.side_headers_read += 1;
+                stats.files_opened += 1;
+                sidefiles::read_meta(p, kind, class.info)
+            }
+            _ => Some(SideMeta::default()),
+        };
+        let meta = match meta {
+            Some(m) => {
+                out.cache.insert(p.clone(), (*stamp, m));
+                m
+            }
+            None => SideMeta {
+                info: class.info,
+                ..SideMeta::default()
+            },
+        };
+        out.rows.push(SideFileInput {
+            album,
+            name: rel,
+            kind,
+            role: class.role,
+            disc: class.disc,
+            size: stamp.size,
+            mtime_s: u32::try_from(stamp.mtime_ns / 1_000_000_000).unwrap_or(u32::MAX),
+            content_key: 0,
+            detail: sidefiles::detail(kind, &meta, paired.filter(|_| kind == SideKind::Lyrics)),
+        });
+        out.paths.push(p.clone());
+    }
+    out
+}
+
+/// A root-relative path as a normalized locator key (`/`-separated, ASCII
+/// case-folded like the baked folder locator).
+fn locator_key(root: &Path, p: &Path) -> String {
+    let rel = normalize_rel(p.strip_prefix(root).unwrap_or(p));
+    // Per-byte ASCII folding never touches UTF-8 continuation bytes, so the
+    // result stays valid UTF-8.
+    String::from_utf8(
+        rel.bytes()
+            .map(soul_audio_index::norm_locator_byte)
+            .collect(),
+    )
+    .unwrap_or(rel)
+}
+
+/// Forget ghosts for good (an explicit user action); returns how many were
+/// dropped. Purged uids are never reissued ([`Identity`] remembers the highest
+/// uid it ever issued).
+pub fn purge_ghosts(cache: &mut ScanCache, uids: &[u32]) -> usize {
+    let id = &mut cache.identity;
+    id.max_issued = id.max_issued.max(id.max_uid());
+    let before = id.ghosts.len();
+    id.ghosts.retain(|g| !uids.contains(&g.uid));
+    before - id.ghosts.len()
+}
+
+/// Why a [`relink`] was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RelinkError {
+    /// No ghost has this uid.
+    UnknownGhost(u32),
+    /// The cache holds no live whole-file track at this path (none, or an
+    /// image: its virtual tracks are not relinked by path).
+    UnknownPath(PathBuf),
+    /// A live track elsewhere already carries the ghost's uid (relinking would
+    /// duplicate it): that track's path.
+    UidInUse(PathBuf),
+}
+
+/// Give the live track at `path` the identity of ghost `ghost_uid` (the user
+/// says they are the same recording). The ghost is consumed. The uid the path
+/// held before is not destroyed: it becomes a ghost at that path with the
+/// track's snapshot (so it can be relinked elsewhere or purged), and is
+/// returned. Uids stay unique: a ghost whose uid another live track already
+/// carries is refused.
+///
+/// # Errors
+/// See [`RelinkError`]; the cache is unchanged on error.
+pub fn relink(
+    cache: &mut ScanCache,
+    ghost_uid: u32,
+    path: &Path,
+) -> Result<Option<u32>, RelinkError> {
+    let id = &mut cache.identity;
+    let gi = id
+        .ghosts
+        .iter()
+        .position(|g| g.uid == ghost_uid)
+        .ok_or(RelinkError::UnknownGhost(ghost_uid))?;
+    if id.tracks.get(path).is_none_or(TrackIdentity::is_image) {
+        return Err(RelinkError::UnknownPath(path.to_path_buf()));
+    }
+    if let Some((p, _)) = id
+        .tracks
+        .iter()
+        .find(|(p, t)| t.uid == ghost_uid && p.as_path() != path)
+    {
+        return Err(RelinkError::UidInUse(p.clone()));
+    }
+    id.max_issued = id.max_issued.max(id.max_uid());
+    let g = id.ghosts.remove(gi);
+    let t = id.tracks.get_mut(path).expect("checked above");
+    let old = t.clone();
+    t.uid = g.uid;
+    t.album_uid = g.album_uid;
+    let displaced = (old.uid != 0 && old.uid != g.uid).then_some(old.uid);
+    // The displaced ghost carries no match keys and no duration: its audio now
+    // belongs to the relinked uid, so it must never win a reconciliation
+    // against it. It stays listed (path, snapshot) for a manual relink/purge.
+    if let Some(uid) = displaced {
+        id.ghosts.push(Ghost {
+            uid,
+            album_uid: old.album_uid,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: path.to_path_buf(),
+            missing_since_s: now_s(),
+            reason: GhostReason::Missing,
+            title: old.title,
+            artist: old.artist,
+            album: old.album,
+            cue_track: None,
+            image_key: 0,
+        });
+    }
+    Ok(displaced)
+}
+
+/// Album uids by majority: every prior album uid goes to the new album holding
+/// most of its tracks (ties → lower album index, then lower uid); each new
+/// album takes at most one; the rest are minted in album order.
+fn assign_album_uids(
+    input: &CatalogInput,
+    prior_album: &[u32],
+    id: &mut Identity,
+) -> std::io::Result<Vec<u32>> {
+    let mut votes: HashMap<(u32, u32), u32> = HashMap::new();
+    for (i, t) in input.tracks.iter().enumerate() {
+        if prior_album[i] != 0 {
+            *votes.entry((t.album, prior_album[i])).or_default() += 1;
+        }
+    }
+    let mut v: Vec<((u32, u32), u32)> = votes.into_iter().collect();
+    v.sort_by(|((a1, p1), c1), ((a2, p2), c2)| c2.cmp(c1).then(a1.cmp(a2)).then(p1.cmp(p2)));
+    let mut out = vec![0u32; input.albums.len()];
+    let mut used = HashSet::new();
+    for ((a, p), _) in v {
+        if out[a as usize] == 0 && used.insert(p) {
+            out[a as usize] = p;
+        }
+    }
+    for u in &mut out {
+        if *u == 0 {
+            *u = id.mint()?;
+        }
+    }
+    Ok(out)
+}
+
+/// Ghost rows for the bake: folder id + leaf when the folder is still in the
+/// table, else `NO_FOLDER` + the full root-relative path.
+fn ghost_inputs(ghosts: &[Ghost], input: &CatalogInput, root: &Path) -> Vec<GhostInput> {
+    let folders: HashMap<&str, u32> = input
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i as u32))
+        .collect();
+    ghosts
+        .iter()
+        .map(|g| {
+            let rel = normalize_rel(g.path.strip_prefix(root).unwrap_or(&g.path));
+            let (dir, leaf) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+            let (folder, name) = match folders.get(dir) {
+                Some(&f) => (f, leaf.to_owned()),
+                None => (NO_FOLDER, rel.clone()),
+            };
+            GhostInput {
+                uid: g.uid,
+                audio_key: g.audio_key,
+                folder,
+                name,
+                last_seen_s: g.missing_since_s,
+                reason: g.reason,
+                title: g.title.clone(),
+                artist: g.artist.clone(),
+                album: g.album.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod uid_tests {
+    use super::*;
+
+    fn lib(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("import-uid-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        for (i, f) in files.iter().enumerate() {
+            std::fs::copy(data.join(f), dir.join(format!("{i:02}.flac"))).unwrap();
+        }
+        dir
+    }
+
+    fn scan(root: &Path, prior: &ScanCache) -> std::io::Result<ScanOutcome> {
+        scan_incremental(root, prior, 1, &mut |_| {})
+    }
+
+    fn all_uids(o: &ScanOutcome) -> Vec<u32> {
+        let mut v: Vec<u32> = o.input.tracks.iter().map(|t| t.uid).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn relink_refuses_a_uid_another_live_track_carries() {
+        let root = lib("inuse", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (p0, p1) = (root.join("00.flac"), root.join("01.flac"));
+        // A crafted identity: a ghost whose uid p1 still carries.
+        let mut c = s0.cache.clone();
+        let u1 = c.uid_of(&p1).unwrap();
+        c.identity.ghosts.push(Ghost {
+            uid: u1,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            missing_since_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            cue_track: None,
+            image_key: 0,
+        });
+        let before = c.identity.clone();
+        assert_eq!(relink(&mut c, u1, &p0), Err(RelinkError::UidInUse(p1)));
+        assert_eq!(c.identity, before, "a refused relink changes nothing");
+    }
+
+    #[test]
+    fn a_lost_counter_never_reissues_a_purged_or_displaced_uid() {
+        let root = lib("issued", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        let top = c.identity.max_uid();
+        // A ghost holding a uid above everything else, purged, then the
+        // counter is lost entirely.
+        c.identity.ghosts.push(Ghost {
+            uid: top + 5000,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            missing_since_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            cue_track: None,
+            image_key: 0,
+        });
+        assert_eq!(purge_ghosts(&mut c, &[top + 5000]), 1);
+        c.identity.next_uid = 0;
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/complex.flac"),
+            root.join("09.flac"),
+        )
+        .unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert!(s1.cache.uid_of(&root.join("09.flac")).unwrap() > top + 5000);
+    }
+
+    #[test]
+    fn a_stale_counter_never_hands_out_a_used_uid() {
+        let root = lib("stale", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        // A purged ghost once held 500; the counter (not the ghost) remembers it.
+        c.identity.next_uid = 501;
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/complex.flac"),
+            root.join("09.flac"),
+        )
+        .unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert_eq!(s1.cache.uid_of(&root.join("09.flac")), Some(501));
+        // A corrupt counter (reset to 0) is lifted above every uid it still sees.
+        let mut c = s1.cache.clone();
+        c.identity.next_uid = 0;
+        std::fs::remove_file(root.join("00.flac")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/fullscale.flac"),
+            root.join("10.flac"),
+        )
+        .unwrap();
+        let s2 = scan(&root, &c).unwrap();
+        let top = s1.cache.identity.max_uid();
+        assert!(s2.cache.uid_of(&root.join("10.flac")).unwrap() > top);
+        assert!(s2.cache.identity.next_uid > s2.cache.identity.max_uid());
+    }
+
+    #[test]
+    fn duplicate_uids_in_a_corrupt_cache_are_split_not_baked_twice() {
+        let root = lib("dup", &["tagged.flac", "arted.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        for e in c.identity.tracks.values_mut() {
+            e.uid = 2;
+        }
+        // A ghost claiming a live uid, and two ghosts sharing one.
+        let ghost = |uid| Ghost {
+            uid,
+            album_uid: 0,
+            audio_key: 0,
+            duration_ms: 0,
+            mbid: String::new(),
+            path: root.join("gone.flac"),
+            missing_since_s: 0,
+            reason: GhostReason::Missing,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            cue_track: None,
+            image_key: 0,
+        };
+        c.identity.ghosts = vec![ghost(2), ghost(77), ghost(77)];
+        let s1 = scan(&root, &c).unwrap();
+        let u = all_uids(&s1);
+        assert_eq!(u.len(), 3);
+        assert!(u.windows(2).all(|w| w[0] != w[1]), "{u:?}");
+        assert!(u.contains(&2), "the first track in walk order keeps it");
+        assert_eq!(
+            s1.cache.ghosts().iter().map(|g| g.uid).collect::<Vec<_>>(),
+            [77]
+        );
+        soul_audio_index::build::write_index(&s1.input).expect("bakes: no duplicate uid");
+    }
+
+    #[test]
+    fn entries_without_uids_get_minted_ones() {
+        // A cache written before uids existed (serde default 0).
+        let root = lib("legacy", &["tagged.flac", "arted.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let mut c = s0.cache.clone();
+        for e in c.identity.tracks.values_mut() {
+            (e.uid, e.album_uid) = (0, 0);
+        }
+        c.identity.next_uid = 0;
+        std::fs::remove_file(root.join("01.flac")).unwrap();
+        let s1 = scan(&root, &c).unwrap();
+        assert_ne!(s1.cache.uid_of(&root.join("00.flac")), None);
+        assert_eq!(s1.ghosts.len(), 1);
+        assert_ne!(s1.ghosts[0], 0, "a ghost always has a uid");
+        assert_ne!(s1.ghosts[0], s1.input.tracks[0].uid);
+    }
+
+    #[test]
+    fn identity_survives_a_metadata_schema_bump() {
+        // The head keeps the identity (IDENTITY_VERSION unchanged) but drops
+        // the metadata (SCAN_CACHE_VERSION bumped): every file is re-read, and
+        // every uid, album uid, ghost and the counter survive.
+        let root = lib("bump", &["tagged.flac", "arted.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        std::fs::remove_file(root.join("02.flac")).unwrap();
+        let s1 = scan(&root, &s0.cache).unwrap();
+        let (identity, _stale_metadata) = s1.cache.clone().into_parts();
+        let s2 = scan(&root, &ScanCache::from_parts(identity, Metadata::default())).unwrap();
+        assert_eq!(all_uids(&s2), all_uids(&s1));
+        assert_eq!(
+            s2.input.albums.iter().map(|a| a.uid).collect::<Vec<_>>(),
+            s1.input.albums.iter().map(|a| a.uid).collect::<Vec<_>>()
+        );
+        assert_eq!(s2.cache.ghosts(), s1.cache.ghosts());
+        assert_eq!(s2.cache.source_uid(), s1.cache.source_uid());
+        assert_eq!(
+            (s2.changed.len(), s2.added.len()),
+            (2, 0),
+            "re-read, not new"
+        );
+        assert!(s2.moves.is_empty() && s2.ghosts.is_empty() && s2.relinked.is_empty());
+        assert_eq!(s2.cache.identity(), s1.cache.identity());
+    }
+
+    #[test]
+    fn a_changed_key_derivation_plus_a_metadata_bump_keeps_every_uid() {
+        // Every recorded audio key differs from what this build computes (a
+        // new key derivation) and the metadata is gone: each live path falls
+        // back to its own identity by duration, nothing is re-minted.
+        let root = lib("rekey", &["tagged.flac", "arted.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (mut identity, _) = s0.cache.clone().into_parts();
+        for t in identity.tracks.values_mut() {
+            t.audio_key ^= 0x5555;
+        }
+        let next = identity.next_uid;
+        let s1 = scan(&root, &ScanCache::from_parts(identity, Metadata::default())).unwrap();
+        for f in ["00.flac", "01.flac", "02.flac"] {
+            assert_eq!(
+                s1.cache.uid_of(&root.join(f)),
+                s0.cache.uid_of(&root.join(f)),
+                "{f}"
+            );
+        }
+        assert!(s1.ghosts.is_empty() && s1.moves.is_empty());
+        assert_eq!(s1.cache.identity.next_uid, next, "nothing minted");
+        // The keys are rewritten to the new derivation.
+        assert_eq!(s1.cache.identity(), s0.cache.identity());
+    }
+
+    #[test]
+    fn a_ghost_made_right_after_a_metadata_discard_keeps_its_snapshot() {
+        let root = lib("snapshot", &["tagged.flac", "complex.flac"]);
+        let s0 = scan(&root, &ScanCache::default()).unwrap();
+        let (identity, _) = s0.cache.clone().into_parts();
+        std::fs::remove_file(root.join("01.flac")).unwrap();
+        let s1 = scan(&root, &ScanCache::from_parts(identity, Metadata::default())).unwrap();
+        let g = &s1.cache.ghosts()[0];
+        let r = &s0.cache.metadata.entries[&root.join("01.flac")].raw;
+        assert_eq!(
+            (&g.title, &g.artist, &g.album),
+            (&r.title, &r.artist_name, &r.album_name)
+        );
+        assert!(!g.title.is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_counter_fails_the_scan_instead_of_reusing() {
+        let root = lib("exhausted", &["tagged.flac"]);
+        let mut c = ScanCache::default();
+        c.identity.next_uid = u32::MAX;
+        let err = scan(&root, &c).err().expect("no uid left");
+        assert!(err.to_string().contains("uid space exhausted"), "{err}");
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
-    use super::{FileStamp, RawTrack, ScanCache};
+    use super::{
+        CoverChoice, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache,
+        SideMeta, TrackIdentity,
+    };
 
     /// The persistable cache types derive serde under the `serde` feature (the
     /// desktop head serializes the cache to keep startup warm). A compile-time
@@ -1027,7 +2716,142 @@ mod serde_tests {
         fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
         assert_serde::<FileStamp>();
         assert_serde::<RawTrack>();
-        assert_serde::<ScanCache>();
+        assert_serde::<Identity>();
+        assert_serde::<TrackIdentity>();
+        assert_serde::<Metadata>();
+        assert_serde::<Ghost>();
+        assert_serde::<MatchRule>();
+        assert_serde::<SideMeta>();
+        assert_serde::<CoverChoice>();
+    }
+
+    /// Side-file header facts persist with the metadata (a warm scan from
+    /// the round-tripped metadata reads no side header), and metadata written
+    /// before side files existed still loads.
+    #[test]
+    fn side_meta_round_trips_with_the_metadata() {
+        let dir = std::env::temp_dir().join(format!("import-serde-side-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        std::fs::copy(data.join("tagged.flac"), dir.join("A/a.flac")).unwrap();
+        std::fs::write(dir.join("A/rip.log"), b"Exact Audio Copy V1.0").unwrap();
+        std::fs::create_dir_all(dir.join("A/Scans")).unwrap();
+        std::fs::write(dir.join("A/Scans/Front.jpg"), b"jpeg").unwrap();
+        let s0 = super::scan_incremental(&dir, &ScanCache::default(), 1, &mut |_| {}).unwrap();
+        assert_eq!(s0.stats.side_headers_read, 2);
+        let (id, meta) = s0.cache.into_parts();
+        let json = serde_json::to_string(&meta).unwrap();
+        let back: Metadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, meta);
+        let s1 = super::scan_incremental(&dir, &ScanCache::from_parts(id, back), 1, &mut |_| {})
+            .unwrap();
+        assert_eq!(s1.stats.side_headers_read, 0);
+        assert_eq!(s1.input.side_files.len(), 2);
+        assert_eq!(s1.covers, s0.covers);
+        let old: Metadata = serde_json::from_str(r#"{"entries":{}}"#).unwrap();
+        assert!(old.is_empty());
+    }
+
+    /// The identity is persisted on its own: it round-trips through a real
+    /// wire format and, paired with empty metadata, re-mints nothing.
+    #[test]
+    fn identity_round_trips_alone() {
+        let dir = std::env::temp_dir().join(format!("import-serde-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        std::fs::copy(data.join("tagged.flac"), dir.join("a.flac")).unwrap();
+        std::fs::copy(data.join("complex.flac"), dir.join("b.flac")).unwrap();
+        let s0 = super::scan_incremental(&dir, &ScanCache::default(), 1, &mut |_| {}).unwrap();
+        std::fs::remove_file(dir.join("b.flac")).unwrap();
+        let s1 = super::scan_incremental(&dir, &s0.cache, 1, &mut |_| {}).unwrap();
+        let json = serde_json::to_string(s1.cache.identity()).unwrap();
+        let back: Identity = serde_json::from_str(&json).unwrap();
+        assert_eq!(&back, s1.cache.identity());
+        let cache = ScanCache::from_parts(back, Metadata::default());
+        let s2 = super::scan_incremental(&dir, &cache, 1, &mut |_| {}).unwrap();
+        assert_eq!(
+            s2.cache.uid_of(&dir.join("a.flac")),
+            s1.cache.uid_of(&dir.join("a.flac"))
+        );
+        assert_eq!(s2.cache.ghosts(), s1.cache.ghosts());
+    }
+
+    /// An image's segment table (metadata) and segment uids (identity)
+    /// persist; a warm scan from the round-tripped halves runs no segmenter
+    /// and keeps every virtual uid. An identity written before cue images
+    /// (no `segments`, no `cue_track`) loads unchanged: no version bump.
+    #[test]
+    fn image_identity_round_trips_and_older_identities_still_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("import-serde-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        std::fs::copy(data.join("tagged.flac"), dir.join("img.flac")).unwrap();
+        std::fs::copy(data.join("complex.flac"), dir.join("b.flac")).unwrap();
+        let calls = AtomicUsize::new(0);
+        let seg = |p: &std::path::Path, _: &RawTrack| {
+            if p.file_name()? != "img.flac" {
+                return None;
+            }
+            calls.fetch_add(1, Ordering::SeqCst);
+            let s = |start, end, n: u8| super::SegmentSpec {
+                start_sample: start,
+                end_sample: end,
+                cue_track: n,
+                title: format!("Part {n}"),
+                performer: None,
+                flags: 0,
+                cue: None,
+            };
+            Some(vec![s(0, 100, 1), s(100, 0, 2)])
+        };
+        let scan = |c: &ScanCache| {
+            let s = super::Segmenter {
+                id: "serde-test",
+                cut: &seg,
+            };
+            super::scan_incremental_with(&dir, c, 1, &mut |_| {}, s)
+        };
+        let s0 = scan(&ScanCache::default()).unwrap();
+        assert_eq!(
+            (s0.input.tracks.len(), calls.load(Ordering::SeqCst)),
+            (3, 1)
+        );
+        let (id, meta) = s0.cache.clone().into_parts();
+        let id_back: Identity = serde_json::from_str(&serde_json::to_string(&id).unwrap()).unwrap();
+        let meta_back: Metadata =
+            serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap();
+        assert_eq!((&id_back, &meta_back), (&id, &meta));
+        assert_eq!(
+            id_back.track(&dir.join("img.flac")).unwrap().segments.len(),
+            2
+        );
+        let s1 = scan(&ScanCache::from_parts(id_back, meta_back)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no segmenter run");
+        let uids =
+            |o: &super::ScanOutcome| o.input.tracks.iter().map(|t| t.uid).collect::<Vec<_>>();
+        assert_eq!(uids(&s1), uids(&s0));
+
+        // An identity written before cue images: strip the new fields.
+        std::fs::remove_file(dir.join("b.flac")).unwrap();
+        let plain = super::scan_incremental(&dir, &ScanCache::default(), 1, &mut |_| {}).unwrap();
+        std::fs::copy(data.join("complex.flac"), dir.join("c.flac")).unwrap();
+        std::fs::remove_file(dir.join("img.flac")).unwrap();
+        let plain = super::scan_incremental(&dir, &plain.cache, 1, &mut |_| {}).unwrap();
+        assert_eq!(plain.cache.ghosts().len(), 1);
+        let mut v = serde_json::to_value(plain.cache.identity()).unwrap();
+        for t in v["tracks"].as_object_mut().unwrap().values_mut() {
+            assert!(t.as_object_mut().unwrap().remove("segments").is_some());
+        }
+        for g in v["ghosts"].as_array_mut().unwrap() {
+            let g = g.as_object_mut().unwrap();
+            assert!(g.remove("cue_track").is_some() && g.remove("image_key").is_some());
+        }
+        let old: Identity = serde_json::from_value(v).unwrap();
+        assert_eq!(&old, plain.cache.identity());
     }
 }
 
@@ -1052,10 +2876,10 @@ pub fn export(root: &Path, out_dir: &Path) -> std::io::Result<()> {
         soul_audio_index::build::ART_W,
         soul_audio_index::build::ART_H,
     );
-    let bytes = soul_audio_index::build::write_index_with_art(&input, &album_art_id);
     let dir = out_dir.join(INDEX_DIR);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(INDEX_FILE), &bytes)?;
+    // Streamed + atomic: a failed bake leaves the previous index in place.
+    soul_audio_index::build::write_index_to(&input, &album_art_id, &dir.join(INDEX_FILE))?;
     std::fs::write(dir.join(ART_FILE), &art_blob)
 }
 
@@ -1193,6 +3017,71 @@ mod date_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn audio_key_survives_a_retag_and_prefers_the_flac_md5() {
+        use crate::keys::KIND_FLAC_MD5;
+        let dir = std::env::temp_dir().join(format!("soul_import_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, comments: &[&str], frames: &[u8]| {
+            let mut b = flac_with_comments(comments);
+            b.extend_from_slice(frames);
+            let p = dir.join(name);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let a = extract_raw(&write("a.flac", &["TITLE=One"], &[0xAB; 4096]));
+        let b = extract_raw(&write(
+            "b.flac",
+            &["TITLE=One, retagged", "ARTIST=Someone"],
+            &[0xAB; 4096],
+        ));
+        let c = extract_raw(&write("c.flac", &["TITLE=One"], &[0xCD; 4096]));
+        assert_ne!(a.audio_key, 0);
+        assert_eq!(a.audio_key & KIND_FLAC_MD5, 0, "zero MD5 → payload hash");
+        assert_eq!(a.audio_key, b.audio_key, "a retag keeps the key");
+        assert_ne!(a.audio_key, c.audio_key, "different audio, different key");
+        assert_eq!(a.bits_per_sample, 16);
+
+        let mut md5 = flac_with_comments(&["TITLE=One"]);
+        md5[26..42].copy_from_slice(&[9u8; 16]); // STREAMINFO MD5 at body offset 18
+        md5.extend_from_slice(&[0xAB; 4096]);
+        let p = dir.join("m.flac");
+        std::fs::write(&p, md5).unwrap();
+        let m = extract_raw(&p);
+        assert_eq!(m.audio_key, KIND_FLAC_MD5 | 0x0909_0909_0909_0909);
+        assert_ne!(crate::content_key(&p).unwrap(), 0);
+
+        // No audio bytes at all: no key (an empty payload must not collide).
+        let e = extract_raw(&write("e.flac", &["TITLE=One"], &[]));
+        assert_eq!(e.audio_key, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tagless_mp3_still_gets_an_audio_key() {
+        // No ID3v2: the tag reader sniffs `Unknown` and fails; the key must not.
+        let dir = std::env::temp_dir().join(format!("soul_import_mp3key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut frames = Vec::new();
+        for i in 0..64u8 {
+            frames.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00, i, i ^ 0x5A]);
+        }
+        let bare = dir.join("bare.mp3");
+        std::fs::write(&bare, &frames).unwrap();
+        let mut tagged = frames.clone();
+        tagged.extend_from_slice(b"TAG");
+        tagged.extend_from_slice(&[b'x'; 125]);
+        let v1 = dir.join("v1.mp3");
+        std::fs::write(&v1, &tagged).unwrap();
+        let a = extract_raw(&bare);
+        let b = extract_raw(&v1);
+        assert_ne!(a.audio_key, 0);
+        assert_eq!(a.audio_key, b.audio_key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1324,6 +3213,20 @@ mod pool_tests {
 mod supported_tests {
     use super::*;
 
+    #[test]
+    fn every_listed_extension_is_shared_audio() {
+        for ext in SUPPORTED.iter().chain(KNOWN_AUDIO_WE_DO_NOT_DECODE) {
+            assert!(
+                soul_audio_tags::side::is_audio_ext(ext),
+                "{ext} missing from AUDIO_EXTS"
+            );
+        }
+        assert_eq!(
+            SUPPORTED.len() + KNOWN_AUDIO_WE_DO_NOT_DECODE.len(),
+            soul_audio_tags::side::AUDIO_EXTS.len()
+        );
+    }
+
     /// A skipped file must be reported with a reason a user can act on, grouped
     /// by extension so a library of thousands yields a sentence, not a list.
     #[test]
@@ -1453,5 +3356,276 @@ mod supported_tests {
                 "{ext} must stay supported"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_parity_tests {
+    //! Differential: the cover chosen from the walk and loaded lazily equals
+    //! the pre-v9 scan-time discovery (`cover::legacy`) for every album.
+    use super::*;
+
+    /// One album: its dir, the legacy cover bytes and the new ones.
+    type Row = (PathBuf, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// Every album of `root`.
+    fn parity(root: &Path) -> Vec<Row> {
+        let out = scan_incremental(root, &ScanCache::ephemeral(), 4, &mut |_| {}).unwrap();
+        let new = load_covers(&out.covers);
+        // The albums' dirs and representative tracks, as the scan saw them.
+        let mut cx = WalkCtx::default();
+        walk::walk(root, &mut cx, 0, &mut |_| {}).unwrap();
+        let raw: Vec<RawTrack> = cx
+            .out
+            .audio
+            .iter()
+            .map(|(p, _)| out.cache.metadata.entries[p].raw.clone())
+            .collect();
+        let (input, dirs) = build_catalog(&raw, root);
+        assert_eq!(input.albums.len(), new.len());
+        assert_eq!(
+            scan(root).unwrap().covers,
+            new,
+            "scan() loads the same bytes"
+        );
+        dirs.albums
+            .iter()
+            .zip(new)
+            .map(|((dir, rep), n)| {
+                let old = cover::legacy::find_album_cover(dir, &raw[*rep].path, root);
+                (dir.clone(), old, n)
+            })
+            .collect()
+    }
+
+    fn testdata(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata")
+            .join(name)
+    }
+
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn track(root: &Path, rel: &str, fixture: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::copy(testdata(fixture), p).unwrap();
+    }
+
+    /// `n` bytes, distinct per `tag`, so equal bytes mean the same file.
+    fn img(tag: &str, n: usize) -> Vec<u8> {
+        let mut v = tag.as_bytes().to_vec();
+        v.resize(n.max(tag.len()), b'.');
+        v
+    }
+
+    fn fresh(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("sai_parity_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    fn assert_parity(root: &Path, expect_some: usize) {
+        let rows = parity(root);
+        for (dir, old, new) in &rows {
+            assert_eq!(old, new, "cover of {dir:?}");
+        }
+        assert_eq!(
+            rows.iter().filter(|r| r.1.is_some()).count(),
+            expect_some,
+            "albums with a cover"
+        );
+    }
+
+    #[test]
+    fn every_cover_rule_picks_the_legacy_bytes() {
+        let r = fresh("rules");
+        put(&r, "folder.jpg", &img("root-folder", 40)); // the parent of every top-level album
+        // Embedded art wins over a sidecar; only the representative track counts.
+        track(&r, "Emb/01.flac", "arted.flac");
+        put(&r, "Emb/cover.jpg", &img("emb-sidecar", 10));
+        track(&r, "Mixed/01.flac", "tagged.flac");
+        track(&r, "Mixed/02.flac", "arted.flac");
+        put(&r, "Mixed/cover.jpg", &img("mixed-sidecar", 10));
+        // Every stem and extension, largest wins; junk and other names ignored.
+        track(&r, "Names/01.flac", "tagged.flac");
+        for (i, n) in [
+            "cover.jpg",
+            "Folder.JPEG",
+            "front.png",
+            "album.webp",
+            "artwork.gif",
+            "COVER.bmp",
+        ]
+        .iter()
+        .enumerate()
+        {
+            put(&r, &format!("Names/{n}"), &img(n, 10 + i * 3));
+        }
+        put(&r, "Names/back.jpg", &img("back", 999));
+        put(&r, "Names/._cover.jpg", &img("apple", 9999));
+        put(&r, "Names/cover.tiff", &img("tiff", 9999));
+        for (i, stem) in ["cover", "folder", "front", "album", "artwork"]
+            .iter()
+            .enumerate()
+        {
+            track(&r, &format!("Stem {i}/01.flac"), "tagged.flac");
+            put(&r, &format!("Stem {i}/{stem}.jpg"), &img(stem, 5));
+        }
+        // Equal sizes: the first listed wins.
+        track(&r, "Tie/01.flac", "tagged.flac");
+        put(&r, "Tie/cover.jpg", &img("tie-a", 7));
+        put(&r, "Tie/folder.jpg", &img("tie-b", 7));
+        track(&r, "Tie Upper/01.flac", "tagged.flac");
+        put(&r, "Tie Upper/Scans/Front_1.jpg", &img("tie-u1", 7));
+        put(&r, "Tie Upper/Scans/FrontA.jpg", &img("tie-ua", 7));
+        track(&r, "Tie Case/01.flac", "tagged.flac");
+        put(&r, "Tie Case/Folder.jpg", &img("tie-c", 7));
+        put(&r, "Tie Case/cover.jpg", &img("tie-d", 7));
+        // Scans/Front*: largest front, case-insensitive folder, fronts only,
+        // a curated cover beats any scan.
+        track(&r, "Scans A/01.flac", "tagged.flac");
+        put(&r, "Scans A/Scans/Front-01.jpg", &img("f1", 100));
+        put(&r, "Scans A/Scans/Front-02.jpg", &img("f2", 800));
+        put(&r, "Scans A/Scans/Back.jpg", &img("bk", 9999));
+        track(&r, "Scans B/01.flac", "tagged.flac");
+        put(&r, "Scans B/scans/front.jpeg", &img("lower", 13));
+        track(&r, "Scans C/01.flac", "tagged.flac");
+        put(&r, "Scans C/Scans/Booklet-01.jpg", &img("booklet", 50));
+        track(&r, "Scans D/01.flac", "tagged.flac");
+        put(&r, "Scans D/cover.jpg", &img("curated", 8));
+        put(&r, "Scans D/Scans/Front.jpg", &img("scan", 9999));
+        // Disc folders: the disc folder beats the parent, the album root beats both.
+        track(&r, "Box/CD1/01.flac", "tagged.flac");
+        track(&r, "Box/CD2/01.flac", "tagged.flac");
+        put(&r, "Box/CD1/folder.jpg", &img("cd1", 4));
+        put(&r, "Box/CD2/folder.jpg", &img("cd2", 400));
+        track(&r, "Box2/CD1/01.flac", "tagged.flac");
+        put(&r, "Box2/CD1/folder.jpg", &img("box2-cd1", 4));
+        put(&r, "Box2/cover.png", &img("box2-root", 2));
+        track(&r, "Box3/Disc 1/01.flac", "tagged.flac");
+        put(&r, "Box3/Disc 1/Scans/Front.jpg", &img("box3-scan", 5));
+        // Parent folder: the artist folder's cover; none above an empty parent.
+        track(&r, "Artist/Album/01.flac", "tagged.flac");
+        put(&r, "Artist/cover.jpg", &img("artist", 30));
+        track(&r, "Deep/Nothing/01.flac", "tagged.flac");
+        put(&r, "Deep/Nothing/Thumbs.db", b"junk");
+        // 21 albums (`Mixed` holds two: its tracks carry different album
+        // tags): all but `Deep/Nothing` resolve one (`Scans C` via the root).
+        assert_parity(&r, 20);
+    }
+
+    /// `arted.flac` with its PICTURE block's `data_len` pointing past EOF:
+    /// the tags still list the picture, its bytes cannot be read.
+    fn unreadable_picture_flac() -> Vec<u8> {
+        let mut b = std::fs::read(testdata("arted.flac")).unwrap();
+        let be =
+            |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let mut at = 4;
+        loop {
+            let (kind, len) = (b[at] & 0x7F, be(&b, at) & 0x00FF_FFFF);
+            if kind == 6 {
+                let mut q = at + 4 + 4; // picture type
+                q += 4 + be(&b, q); // MIME
+                q += 4 + be(&b, q); // description
+                q += 16; // width, height, depth, colors
+                let far = u32::try_from(b.len() * 4).unwrap();
+                b[q..q + 4].copy_from_slice(&far.to_be_bytes());
+                return b;
+            }
+            assert_eq!(b[at] & 0x80, 0, "arted.flac has a PICTURE block");
+            at += 4 + len;
+        }
+    }
+
+    #[test]
+    fn an_unreadable_embedded_picture_falls_back_to_the_sidecar() {
+        let r = fresh("bad-picture");
+        put(&r, "A/01.flac", &unreadable_picture_flac());
+        put(&r, "A/cover.jpg", &img("sidecar", 20));
+        assert!(
+            extract_raw(&r.join("A/01.flac")).has_art,
+            "the tags list the picture"
+        );
+        assert_parity(&r, 1);
+        let out = scan_incremental(&r, &ScanCache::ephemeral(), 1, &mut |_| {}).unwrap();
+        assert!(matches!(out.covers[0][0], CoverChoice::Embedded(_)));
+        assert_eq!(load_covers(&out.covers), [Some(img("sidecar", 20))]);
+    }
+
+    #[test]
+    fn a_vanished_choice_falls_back_to_the_next_level() {
+        let r = fresh("vanished");
+        track(&r, "A/01.flac", "tagged.flac");
+        put(&r, "A/cover.jpg", &img("cover", 20));
+        put(&r, "A/Scans/Front.jpg", &img("scan", 30));
+        put(&r, "folder.jpg", &img("parent", 40));
+        let out = scan_incremental(&r, &ScanCache::ephemeral(), 1, &mut |_| {}).unwrap();
+        assert_eq!(out.covers[0].len(), 3);
+        std::fs::remove_file(r.join("A/cover.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [Some(img("scan", 30))]);
+        std::fs::remove_file(r.join("A/Scans/Front.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [Some(img("parent", 40))]);
+        std::fs::remove_file(r.join("folder.jpg")).unwrap();
+        assert_eq!(load_covers(&out.covers), [None]);
+    }
+
+    #[test]
+    fn the_parent_fallback_never_leaves_the_root() {
+        let base = fresh("bound");
+        put(&base, "folder.jpg", &img("outside", 11));
+        let lib = base.join("Library");
+        track(&lib, "01.flac", "tagged.flac");
+        assert_parity(&lib, 0);
+        let disc = base.join("Disc 1");
+        track(&disc, "01.flac", "tagged.flac");
+        assert_parity(&disc, 0);
+    }
+
+    /// The real library (read-only): every album picks the legacy bytes, and
+    /// a warm rescan with no change opens no file. `SOUL_REAL_LIBRARY`
+    /// overrides the root; `SOUL_PARITY_OUT` receives one line per album.
+    #[test]
+    #[ignore = "reads the real library at E:/audio-library; run with --ignored --nocapture"]
+    fn real_library_cover_parity_and_warm_rescan() {
+        let root = PathBuf::from(
+            std::env::var("SOUL_REAL_LIBRARY").unwrap_or_else(|_| "E:/audio-library".into()),
+        );
+        let rows = parity(&root);
+        let same = rows.iter().filter(|r| r.1 == r.2).count();
+        let mut report = String::new();
+        for (dir, old, new) in &rows {
+            let len = |c: &Option<Vec<u8>>| c.as_ref().map_or(0, Vec::len);
+            report.push_str(&format!(
+                "{}\t{dir:?}\told={}\tnew={}\n",
+                if old == new { "SAME" } else { "DIFF" },
+                len(old),
+                len(new)
+            ));
+        }
+        let t = std::time::Instant::now();
+        let cold = scan_incremental(&root, &ScanCache::default(), 8, &mut |_| {}).unwrap();
+        let cold_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        let warm = scan_incremental(&root, &cold.cache, 8, &mut |_| {}).unwrap();
+        let warm_ms = t.elapsed().as_millis();
+        report.push_str(&format!(
+            "albums={} same={same}\ncold: {:?} in {cold_ms} ms\nwarm: {:?} in {warm_ms} ms\n",
+            rows.len(),
+            cold.stats,
+            warm.stats
+        ));
+        print!("{report}");
+        if let Ok(out) = std::env::var("SOUL_PARITY_OUT") {
+            std::fs::write(out, &report).unwrap();
+        }
+        assert_eq!(warm.covers, cold.covers);
+        assert_eq!(warm.stats.files_opened, 0);
+        assert_eq!(same, rows.len(), "every album picks the legacy cover");
     }
 }

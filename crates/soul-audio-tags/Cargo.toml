@@ -13,6 +13,8 @@ std = ["alloc"]
 [dependencies]
 soul-audio-core = { path = "../soul-audio-core" }
 embedded-io = { workspace = true }
+# Side-file model enums (SideKind/SideRole/InfoKind) — both crates are no_std kernel tier.
+soul-audio-catalog = { path = "../soul-audio-catalog" }
 
 [dev-dependencies]
 # Same version soul-audio-service uses in production (crates/soul-audio-service/Cargo.toml)

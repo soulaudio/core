@@ -15,15 +15,6 @@ use crate::paths;
 use crate::sanitize::{sanitize_file_name, sanitize_segment};
 use crate::template::{disc_dir_name, disc_label};
 
-/// Audio extensions (lower-case): `soul-audio-import`'s `SUPPORTED` +
-/// `KNOWN_AUDIO_WE_DO_NOT_DECODE`, kept in sync by hand (organize must not
-/// depend on import). A file with one of these is never a side file.
-pub(crate) const AUDIO_EXTS: &[&str] = &[
-    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "dsf",
-    "dff", "mka", "webm", "wv", "caf", "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p",
-    "aifc", "au", "ac3", "dts", "amr",
-];
-
 /// Recursion guard for a pathological tree.
 const MAX_DEPTH: usize = 16;
 
@@ -34,14 +25,12 @@ const MAX_NAME_BYTES: usize = 255;
 pub(crate) fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| AUDIO_EXTS.iter().any(|a| a.eq_ignore_ascii_case(e)))
+        .is_some_and(soul_audio_tags::side::is_audio_ext)
 }
 
-/// Hidden (`.`-prefixed: `.DS_Store`, AppleDouble `._x`) or OS junk.
+/// Hidden (`.`-prefixed) or OS junk — `soul_audio_tags::side::is_junk`.
 pub(crate) fn is_junk(name: &str) -> bool {
-    name.starts_with('.')
-        || name.eq_ignore_ascii_case("Thumbs.db")
-        || name.eq_ignore_ascii_case("desktop.ini")
+    soul_audio_tags::side::is_junk(name)
 }
 
 /// What a folder walk saw besides side files.

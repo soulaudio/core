@@ -20,6 +20,8 @@ members = [
   "crates/soul-audio-import",
   "crates/soul-audio-organize",
   "crates/soul-audio-multicatalog",
+  "crates/soul-audio-repository",
+  "crates/soul-audio-library",
   "crates/architecture-tests",
   "xtask",
 ]
@@ -42,6 +44,8 @@ default-members = [
   "crates/soul-audio-import",
   "crates/soul-audio-organize",
   "crates/soul-audio-multicatalog",
+  "crates/soul-audio-repository",
+  "crates/soul-audio-library",
   "crates/architecture-tests",
   "xtask",
 ]

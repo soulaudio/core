@@ -74,7 +74,11 @@ use std::path::{Path, PathBuf};
 const BUDGET: &[(&str, usize)] = &[
     // Cross-built for thumbv7em by `xtask verify`.
     ("soul-audio-core", 46),
-    ("soul-audio-tags", 1),
+    // 7: idiomatic infallible conversions — `h[4..12].try_into().expect("8 bytes")`
+    // over a statically-8-byte slice (the expect can never fire; it carries the
+    // length invariant the slice type cannot). The tag fuzz gate drives malformed
+    // input through these parsers without tripping them.
+    ("soul-audio-tags", 7),
     ("soul-audio-artbake", 0),
     ("soul-audio-control", 0),
     ("soul-audio-dsp", 0),
@@ -86,7 +90,11 @@ const BUDGET: &[(&str, usize)] = &[
     // `no_std` libraries the above link: catalog + index are firmware
     // dependencies, eq is a `soul-audio-dsp` dependency.
     ("soul-audio-catalog", 0),
-    ("soul-audio-index", 0),
+    // 8: all in the feature-gated baker (`build/`, desktop-only — never linked
+    // into the firmware reader) or the desktop `owned` name wrappers, each an
+    // invariant-expect of the bake (a pushed group, a segmented track, a
+    // reserved span, ASCII-only edits). The no_std reader carries none.
+    ("soul-audio-index", 8),
     ("soul-audio-eq", 0),
 ];
 

@@ -43,6 +43,11 @@ pub struct Tags {
     pub genre: Option<String>,
     pub composer: Option<String>,
     pub pictures: Vec<Picture>,
+    /// An embedded lyrics tag is present (Vorbis `LYRICS` / `UNSYNCEDLYRICS`;
+    /// ID3 `USLT` and MP4 `©lyr` are not read yet).
+    pub has_lyrics: bool,
+    /// The embedded lyrics carry `[mm:ss` line timestamps.
+    pub lyrics_synced: bool,
     /// ReplayGain/R128 track gain, in dB. `None` if untagged.
     pub track_gain_db: Option<f32>,
     /// ReplayGain/R128 album gain, in dB. `None` if untagged.
@@ -81,7 +86,16 @@ impl TagSink for OwnedTags {
     /// matching `lofty`'s `Tag::get` (`items().find(...)`, first match wins)
     /// and general tagging convention (the first value is the canonical
     /// single one; later repeats are considered supplementary).
-    fn text(&mut self, field: Option<Field>, _raw_key: &str, value: &str) {
+    fn text(&mut self, field: Option<Field>, raw_key: &str, value: &str) {
+        if field.is_none()
+            && (raw_key.eq_ignore_ascii_case("LYRICS")
+                || raw_key.eq_ignore_ascii_case("UNSYNCEDLYRICS"))
+        {
+            self.tags.has_lyrics = true;
+            self.tags.lyrics_synced |= crate::side::lyrics_flags(value.as_bytes())
+                & soul_audio_catalog::LYRICS_SYNCED
+                != 0;
+        }
         let Some(field) = field else { return };
         match field {
             Field::Title => {
@@ -230,10 +244,18 @@ pub fn read_owned<S: SeekSource>(src: &mut S) -> Result<(Tags, StreamFacts), Tag
 pub fn read_picture_bytes<S: SeekSource>(src: &mut S, p: &Picture) -> Result<Vec<u8>, TagError> {
     match p.encoding {
         DataEncoding::Raw => {
+            // `data_len` is a u32 copied verbatim from the file's own PICTURE/
+            // APIC header (up to ~4 GiB). We scan untrusted Soulseek files, so a
+            // crafted block must never force a huge zeroed pre-allocation. Bound
+            // the declared length by what the source can actually provide (the
+            // bytes between `data_offset` and end-of-source): a length the source
+            // cannot satisfy is a lie — refuse it (`Malformed`) rather than
+            // pre-allocate or return truncated bytes, so an unreadable embedded
+            // picture still falls back to a sidecar cover. A valid picture then
+            // allocates exactly its real size, bounded by the file length.
             let end = src.seek(SeekFrom::End(0)).map_err(|_| TagError::Io)?;
-            // `end - offset` only after the offset is known to be inside, so
-            // this cannot underflow on a descriptor pointing past EOF.
-            if p.data_offset > end || u64::from(p.data_len) > end - p.data_offset {
+            let avail = end.saturating_sub(p.data_offset);
+            if u64::from(p.data_len) > avail {
                 return Err(TagError::Malformed);
             }
             src.seek(SeekFrom::Start(p.data_offset))
@@ -408,6 +430,34 @@ mod tests {
         empty.data_len = 0;
         let mut s = SliceSource::new(&bytes);
         assert!(read_picture_bytes(&mut s, &empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_picture_bytes_refuses_a_data_len_the_source_cannot_satisfy() {
+        // Security (untrusted-input OOM): a crafted FLAC/APIC whose PICTURE
+        // `data_len` claims ~4 GiB while only a handful of real bytes follow must
+        // never force a multi-GB zeroed pre-allocation on the cover-scan path.
+        // A declared length the source cannot satisfy is a lie: it is refused
+        // (`Malformed`) with no allocation — so an unreadable embedded picture
+        // still falls back to a sidecar cover — never a huge alloc / OOM / panic.
+        let bytes = flac_fixture(&["TITLE=x"]);
+        let (tags, _facts) = read_owned(&mut SliceSource::new(&bytes)).unwrap();
+        assert_eq!(tags.pictures.len(), 1);
+
+        let mut lying = tags.pictures[0];
+        assert_eq!(lying.encoding, DataEncoding::Raw);
+        lying.data_len = u32::MAX; // 0xFFFF_FFFF ≈ 4 GiB claimed, 4 real bytes
+
+        let mut src = SliceSource::new(&bytes);
+        assert!(matches!(
+            read_picture_bytes(&mut src, &lying),
+            Err(TagError::Malformed)
+        ));
+
+        // A valid picture (honest `data_len`) still returns its exact bytes.
+        let mut src = SliceSource::new(&bytes);
+        let got = read_picture_bytes(&mut src, &tags.pictures[0]).unwrap();
+        assert_eq!(got, b"\xFF\xD8\xFF\xEE");
     }
 
     #[test]
@@ -615,5 +665,19 @@ mod tests {
             tags.musicbrainz_album_id.as_deref(),
             Some("0b1e5b0a-1111-4222-8333-444455556666")
         );
+    }
+
+    #[test]
+    fn vorbis_lyrics_keys_set_the_lyrics_flags() {
+        let (t, _) = read_owned(&mut SliceSource::new(&flac_fixture(&["TITLE=x"]))).unwrap();
+        assert!(!t.has_lyrics && !t.lyrics_synced);
+        let (t, _) =
+            read_owned(&mut SliceSource::new(&flac_fixture(&["LYRICS=just words"]))).unwrap();
+        assert!(t.has_lyrics && !t.lyrics_synced);
+        let (t, _) = read_owned(&mut SliceSource::new(&flac_fixture(&[
+            "UNSYNCEDLYRICS=[00:01.00]hi",
+        ])))
+        .unwrap();
+        assert!(t.has_lyrics && t.lyrics_synced);
     }
 }
