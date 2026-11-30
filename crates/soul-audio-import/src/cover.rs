@@ -292,13 +292,19 @@ pub(crate) mod legacy {
     /// subdirectories are skipped.
     fn best_in_dir_matching(dir: &Path, matches: impl Fn(&str, &str) -> bool) -> Option<Vec<u8>> {
         let rd = std::fs::read_dir(dir).ok()?;
-        let mut best: Option<(u64, PathBuf)> = None;
+        // (size, upper-cased name, name): a size tie breaks to the name that sorts
+        // first upper-cased (ASCII), then by bytes — the same rule as `best`, so
+        // the choice never depends on the order the filesystem lists entries in.
+        // `read_dir` order differs across platforms (Windows vs. Linux), which
+        // otherwise made two equal-sized sidecars a coin flip and this parity
+        // reference disagree with `best` on one OS but not the other.
+        let mut best: Option<(u64, String, String, PathBuf)> = None;
         for entry in rd.flatten() {
             let p = entry.path();
             if !p.is_file() {
                 continue;
             }
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
                 continue;
             };
             if name.starts_with('.') {
@@ -312,11 +318,15 @@ pub(crate) mod legacy {
                 continue;
             }
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if best.as_ref().is_none_or(|(best_size, _)| size > *best_size) {
-                best = Some((size, p));
+            let upper = name.to_ascii_uppercase();
+            let wins = best.as_ref().is_none_or(|(b, bu, bn, _)| {
+                size > *b || (size == *b && (&upper, &name) < (bu, bn))
+            });
+            if wins {
+                best = Some((size, upper, name, p));
             }
         }
-        best.and_then(|(_, p)| std::fs::read(p).ok())
+        best.and_then(|(_, _, _, p)| std::fs::read(p).ok())
     }
 }
 
