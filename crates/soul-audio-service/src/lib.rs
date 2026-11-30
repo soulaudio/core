@@ -17,7 +17,7 @@ pub mod types;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use actor::AudioPlayer;
+pub use actor::{AudioPlayer, PlayerConfig};
 pub use art::{Cover, cover_bytes};
 pub use driver::{ServicePlayer, apply_command, project_queue, project_tick};
 pub use library::{Library, Track};

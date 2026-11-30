@@ -22,8 +22,12 @@ pub enum Provided {
 /// `PRELOAD` is the deck's gapless preload depth. The engine treats the
 /// sequencer as the single source of truth and reconciles the deck's current +
 /// primed preloads to `seq.current()` / `seq.upcoming(1..=PRELOAD)` each cycle.
-pub struct Engine<K, D, S: Sequencer, const PRELOAD: usize> {
-    deck: Deck<K, D, PRELOAD>,
+///
+/// `P` is the deck's DSP-chain convolution storage (see
+/// [`soul_audio_core::dsp::NoStorage`]); it defaults to none, so an engine that
+/// hosts no convolver is written exactly as before.
+pub struct Engine<K, D, S: Sequencer, const PRELOAD: usize, P = soul_audio_core::dsp::NoStorage> {
+    deck: Deck<K, D, PRELOAD, P>,
     seq: S,
     /// The deck's current slot holds `current_handle`.
     have_current: bool,
@@ -37,10 +41,17 @@ pub struct Engine<K, D, S: Sequencer, const PRELOAD: usize> {
     pending: Option<S::Handle>,
 }
 
-impl<K: Sink, D: SeekableDecoder, S: Sequencer, const PRELOAD: usize> Engine<K, D, S, PRELOAD> {
+impl<
+    K: Sink,
+    D: SeekableDecoder,
+    S: Sequencer,
+    const PRELOAD: usize,
+    P: AsRef<[f32]> + AsMut<[f32]>,
+> Engine<K, D, S, PRELOAD, P>
+{
     /// Wrap `deck` + `seq`. The sequencer starts wherever it is; call
     /// [`rearm`](Self::rearm) after configuring it to begin playback.
-    pub fn new(deck: Deck<K, D, PRELOAD>, seq: S) -> Self {
+    pub fn new(deck: Deck<K, D, PRELOAD, P>, seq: S) -> Self {
         Self {
             deck,
             seq,
@@ -96,12 +107,12 @@ impl<K: Sink, D: SeekableDecoder, S: Sequencer, const PRELOAD: usize> Engine<K, 
 
     /// Borrow the deck (position/duration/rate/sink queries).
     #[must_use]
-    pub fn deck(&self) -> &Deck<K, D, PRELOAD> {
+    pub fn deck(&self) -> &Deck<K, D, PRELOAD, P> {
         &self.deck
     }
 
     /// Mutably borrow the deck (deck-only controls / sink flush).
-    pub fn deck_mut(&mut self) -> &mut Deck<K, D, PRELOAD> {
+    pub fn deck_mut(&mut self) -> &mut Deck<K, D, PRELOAD, P> {
         &mut self.deck
     }
 
@@ -118,15 +129,43 @@ impl<K: Sink, D: SeekableDecoder, S: Sequencer, const PRELOAD: usize> Engine<K, 
     }
 
     /// Hand an opened `decoder` (for `handle`) back. It becomes the current
-    /// track, a preload, or is discarded if the sequence moved on.
+    /// track, a preload, or is discarded if the sequence moved on. The track
+    /// takes the deck-wide ReplayGain; use
+    /// [`provide_with_gain`](Self::provide_with_gain) to give it its own.
     pub fn provide(&mut self, handle: S::Handle, decoder: D) -> Result<Provided, DeckError> {
+        self.provide_inner(handle, decoder, None)
+    }
+
+    /// [`provide`](Self::provide) with this track's own ReplayGain, in dB — the
+    /// figure the driver computed from *this* track's tags (× mode × preamp)
+    /// while it had the file open. It travels with the deck slot, so on a
+    /// gapless album the gain switches exactly at the swap instead of the next
+    /// track inheriting the previous one's level.
+    pub fn provide_with_gain(
+        &mut self,
+        handle: S::Handle,
+        decoder: D,
+        gain_db: f32,
+    ) -> Result<Provided, DeckError> {
+        self.provide_inner(handle, decoder, Some(gain_db))
+    }
+
+    fn provide_inner(
+        &mut self,
+        handle: S::Handle,
+        decoder: D,
+        gain_db: Option<f32>,
+    ) -> Result<Provided, DeckError> {
         if self.pending == Some(handle) {
             self.pending = None;
         }
         if self.wants_playback {
             if !self.have_current {
                 if Some(handle) == self.seq.current() {
-                    self.deck.load(decoder)?;
+                    match gain_db {
+                        Some(db) => self.deck.load_with_gain(decoder, db)?,
+                        None => self.deck.load(decoder)?,
+                    }
                     self.have_current = true;
                     self.current_handle = Some(handle);
                     return Ok(Provided::Loaded);
@@ -134,7 +173,10 @@ impl<K: Sink, D: SeekableDecoder, S: Sequencer, const PRELOAD: usize> Engine<K, 
             } else if self.deck.free_preload_slots() > 0 {
                 let primed = PRELOAD - self.deck.free_preload_slots();
                 if self.seq.upcoming(primed + 1) == Some(handle) {
-                    self.deck.preload(decoder)?;
+                    match gain_db {
+                        Some(db) => self.deck.preload_with_gain(decoder, db)?,
+                        None => self.deck.preload(decoder)?,
+                    }
                     self.primed[primed] = Some(handle);
                     return Ok(Provided::Preloaded);
                 }
@@ -198,6 +240,12 @@ impl<K: Sink, D: SeekableDecoder, S: Sequencer, const PRELOAD: usize> Engine<K, 
     /// Set the deck volume (ramped).
     pub fn set_volume(&mut self, volume: f32) {
         self.deck.set_volume(volume);
+    }
+
+    /// The volume the deck is applying (post-clamp, post-NaN-refusal).
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        self.deck.volume()
     }
 
     /// Seek the current track to per-channel `frame`.

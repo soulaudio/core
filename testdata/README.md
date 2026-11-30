@@ -66,6 +66,7 @@ exercises the hard codec paths. These demanding signals do.
 | `tone.dff`  | DSD64 (Philips DSDIFF, raw) — MSB-first/interleaved DFF + `DIIN` tags |
 | `dst-slice.dff` | DST (arithmetic-coded lossless DSD) — the FFmpeg FATE slice (real music, not a tone). Full-pipeline regression-locked; DST *correctness* is in `formats/dst.rs`'s arithmetic encode↔decode unit tests (no DST encoder / ffmpeg can't decode it → no external conformance ref) |
 | `tagged.flac` | native FLAC with ID3-style tags (title/artist/album) — used by the library-scan `Some(tag)` test |
+| `rva2-only.mp3` | `tone.mp3` with an ID3v2.4 tag whose only loudness frames are `RVA2` (track −7.89 dB + 16-bit peak, album −8.52 dB) and **no** `TXXX replaygain_*` — what mp3gain's ID3v2 mode / mutagen-based taggers leave. Read through `read_owned` and cross-checked against lofty's independent RVA2 parse (`crates/soul-audio-tags/tests/replaygain.rs`) |
 
 DSD is 1-bit at 2.8 MHz, so `tone.dsf` is deliberately shorter (0.5 s) to keep
 it small. The CLI decimates it to multi-bit PCM (DSD64 → 352.8 kHz) and the deck
@@ -127,6 +128,72 @@ raw-DSD DSDIFF (`tone.dff`) are covered end-to-end in the CLI render suite
 (`crates/soul-audio-cli/tests/e2e.rs`). HE-AAC/SBR (`tone-sbr.m4a`) renders pitch-only through
 the CLI e2e, like the other lossy AAC fixtures.
 
+## Reference-differential runs (local-only, last verified 2026-11-28)
+
+These suites compare our decoders against independent references and **cannot
+run on CI** — the reference binaries are not there. So the useful record is when
+they last passed and against what, which is this table. Re-run it after
+touching a decoder; the invocation is in each suite's module doc.
+
+| Suite | Result | Reference |
+|---|---|---|
+| `soul-audio-core` `reference_differential::committed_fixtures_conform_to_reference` | FLAC 3/3, WavPack 8/8, ALAC 5/5 **bit-exact** | flac 1.5.0, wvunpack 5.9.0, ffmpeg 8.1.2 |
+| `soul-audio-core` `downmix_conformance` (5 tests, `--features aac`) | 5/5 — 5.1→stereo matches ffmpeg's `ac2`; Opus family-1, AAC config-order and ALAC centre folds all symmetric | ffmpeg 8.1.2 |
+| `soul-audio-desktop` `vorbis_conformance::committed_vorbis_conforms_to_reference` | 4/4, SNR 68–92 dB (bar ≥ 50) | ffmpeg 8.1.2 |
+| `soul-audio-cli` `pipeline_e2e::pipeline_matches_ffmpeg_decode` | **bit-identical** through the whole pipeline (SNR = ∞) | ffmpeg 8.1.2 |
+| `soul-audio-core` `mp3_conformance` | **10/10** ISO vectors (Layer I, II, III incl. the MPEG-2 LSF set) | ISO/IEC reference `.pcm` |
+| `soul-audio-core` `opus_conformance::full_corpus` | **24/24** — all 12 RFC 8251 vectors at *both* mono and stereo, Q 95.5–100 % on the `opus_compare` criterion | IETF RFC 8251 vectors |
+
+A **generated** corpus (`CONFORMANCE_CORPUS_DIR`) across 6 sample rates × 3
+channel counts × 2 depths then found a real decode gap: every 96 kHz and
+192 kHz FLAC failed with `Unsupported`, because the decoder's block ceiling was
+the subset's ≤48 kHz value (4608) at *every* rate, while the subset allows
+16384 above 48 kHz — and ffmpeg uses it (8192 at 96 kHz, 16384 at 192 kHz). The
+planes are now sized from each stream's declared block size, so all twelve
+hi-res files decode bit-exact and a CD-rate file reserves *less* scratch than
+before. Generating a corpus is worth it: the committed fixtures are all
+≤48 kHz, so nothing in-tree could have caught this.
+
+Two things that run were found not to:
+
+- The **WavPack** half of the core suite had never executed. `wvunpack -y -q
+  <in> <out>` passes the output path as a *second input*, so wvunpack failed on
+  it and the assert fired — the fix is `-o <out>`, which `ref_flac` beside it
+  always used. All 8 fixtures are bit-exact once it runs.
+
+  Worse than inert: with no output flag, wvunpack decoded to its **default**
+  path — the `.wav` beside the input, *in this directory* — and `-y` forced the
+  overwrite. Running that suite silently rewrote the committed
+  `antiphase.wav`, which is the very reference `antiphase.flac` and
+  `antiphase.wv` are asserted bit-exact against. If you ran it before this fix,
+  check `git status` here.
+- The **AAC** downmix test cannot open its fixture without `--features aac`
+  (patent-gated off by default), so it failed partway through an otherwise
+  green `--ignored` run. It is now `#[cfg(feature = "aac")]`.
+
+The two **conformance corpora are fetchable**, so neither is a one-off any
+more — each is a script away, and each suite then finds its vectors with no
+environment variable:
+
+```sh
+bash testdata/fetch-mp3-conformance.sh    # ISO MPEG, ~1 MB
+cargo test -p soul-audio-core --test mp3_conformance
+
+bash testdata/fetch-opus-conformance.sh   # IETF RFC 8251, ~75 MB
+cargo test -p soul-audio-core --release --test opus_conformance \
+    full_corpus -- --ignored --nocapture   # ~4 min in release
+```
+
+Both corpora are gitignored (ISO copyright for the first; sheer size for the
+second). Run the Opus one in **release** — a debug build takes minutes per
+vector rather than seconds.
+
+Still not run anywhere, for want of inputs that cannot simply be downloaded:
+the `CONFORMANCE_CORPUS_DIR` corpus sweeps and `soul-audio-tags`'
+`corpus_parity_report` (`SOUL_TAGS_CORPUS`) both want a personal music
+library. Each **skips with a message** instead of failing, so a
+`--include-ignored` sweep stays readable.
+
 ## Regenerating
 
 ```sh
@@ -140,6 +207,9 @@ PCM→DSD, so a 2nd-order sigma-delta modulator turns the tone into a 1-bit stre
 wrapped in a Sony DSF (`.dsf`, LSB-first/planar) or Philips DSDIFF (`.dff`,
 MSB-first/interleaved) container (ffmpeg *can* decode both, for cross-checking):
 `generate_dsd.py <out> [rate_hz] [dur_secs]` picks the container by extension.
+`rva2-only.mp3` is produced by `generate_rva2_mp3.py` (pure stdlib, no ffmpeg):
+ffmpeg has no mapping for relative-volume frames, so the ID3v2.4 `RVA2` tag is
+assembled byte-for-byte there and prepended to `tone.mp3`.
 `dst-slice.dff` is the committed DST FATE slice (`crates/soul-audio-core/testdata/
 dst-64fs44-2ch.slice.dff`), copied here for the CLI e2e. DST has no open encoder,
 so there is no tone/round-trip fixture for it.

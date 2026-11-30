@@ -1,11 +1,11 @@
-<!-- Theme-aware Soul Audio mark: white-bodied on GitHub's dark theme, dark-bodied
-     on light. Uses GitHub's #gh-*-mode-only fragments, hidden/shown by CSS keyed on
-     GitHub's OWN theme (data-color-mode), rather than <picture>/prefers-color-scheme:
-     fingerprint-resistant browsers (LibreWolf, Tor) force prefers-color-scheme to
-     light, leaving the dark mark on a dark page. The shared mark lives in
-     soul-player-ng. -->
-<img alt="Soul Audio" src="https://raw.githubusercontent.com/soulaudio/soul-player-ng/main/app/icons/icon.png#gh-dark-mode-only" width="84" height="84">
-<img alt="Soul Audio" src="https://raw.githubusercontent.com/soulaudio/soul-player-ng/main/app/icons/icon-light.png#gh-light-mode-only" width="84" height="84">
+<!-- Theme-aware Soul Audio mark via GitHub's #gh-*-mode-only fragments on same-repo
+     (markdown) images: GitHub wraps each in an <a href="...#gh-*-mode-only"> and hides
+     the non-matching one with CSS keyed on its OWN theme (data-color-mode), so it also
+     works in fingerprint-resistant browsers (LibreWolf, Tor) that force
+     prefers-color-scheme to light. Same-repo images are proxied, so no muted tile. The
+     marks are pre-sized (markdown can't resize); the source lives in soul-player-ng. -->
+![Soul Audio](docs/soul-mark-dark.png#gh-dark-mode-only)
+![Soul Audio](docs/soul-mark-light.png#gh-light-mode-only)
 
 # soul-audio-core
 
@@ -32,21 +32,26 @@ allows, and the whole decode + seek surface is fuzzed for panic/hang safety.
 | Container / codec | Details |
 |---|---|
 | **WAV** | PCM integer (8/16/24/32), IEEE float (32/64), G.711 A-law/µ-law, IMA/DVI-ADPCM, RF64/BW64 (>4 GiB), RIFX (big-endian), up to 8 channels |
-| **FLAC** | Full decode, optional CRC-8/16 verification, up to 8 channels, sample-accurate seeking, **FLAC-in-Ogg** (also sample-accurate seeking) |
+| **FLAC** | Full decode, optional CRC-8/16 verification, up to 8 channels, sample-accurate seeking, **FLAC-in-Ogg** (also sample-accurate seeking). Hi-res included: the subset's larger blocks above 48 kHz (8192 at 96 kHz, 16384 at 192 kHz) decode bit-exact, with the decode planes sized from the stream's own declared block size |
 | **MP3** | MPEG-1/2/2.5 **Layers I, II, and III**, VBR (Xing/Info/VBRI), frame-granular + time seeking |
-| **AAC** | **AAC-LC** (mono … 7.1, incl. 5.1 multichannel), **HE-AAC** (SBR), **HE-AACv2** (Parametric Stereo); MP4/M4A and raw ADTS (`.aac`); sample-accurate seeking |
+| **AAC** *(opt-in)* | **AAC-LC** (mono … 7.1, incl. 5.1 multichannel), **HE-AAC** (SBR), **HE-AACv2** (Parametric Stereo); MP4/M4A and raw ADTS (`.aac`); sample-accurate seeking. **Behind the `aac` feature and off by default** — AAC is patent-encumbered (Via LA), and a clean-room implementation does not clear it, so a default build declines an AAC stream as `Unsupported` |
 | **ALAC** | Apple Lossless, MP4/M4A container, sample-accurate seeking |
 | **Vorbis** | Ogg Vorbis, full decode (floor 1), up to 8 channels (5.1/7.1), page-granular seeking |
 | **Opus** | From-scratch RFC 6716 decoder — SILK, CELT, and hybrid modes; Ogg-encapsulated (RFC 7845), RFC 8251-conformant; mono/stereo sample-accurate seeking, plus multichannel surround (5.1/7.1, mapping family 1/255; decode-only) |
 | **DSD** | DSF and DFF/DSDIFF, DoP passthrough, decimation to PCM, DST decompression |
+| **AIFF / AIFF-C** | Big-endian integer PCM (8/16/24/32, true depth preserved) and the `sowt` little-endian variant, IEEE float (32/64), G.711 A-law/µ-law — the same conversion path WAV uses |
+| **WavPack** | **Lossless** `.wv`: 8/16/24-bit integer, joint stereo, the full decorrelation term set, and **multichannel** (5.0/5.1 — a frame is a run of ≤2-channel sub-blocks stitched at their channel offsets, with the stream's WAVEFORMATEXTENSIBLE mask giving the layout; verified bit-exact against ffmpeg). Hybrid/lossy, float, DSD and the `wvc`/`wvx` streams decline as `Unsupported`, as does a file whose encoder chose blocks larger than the staging region: files from WavPack's own encoder decode at every rate (it uses ~0.25 s blocks), but **ffmpeg-encoded stereo above 48 kHz** is declined for now (~0.5 s blocks) — see the module doc and #170 |
+| **CAF** | Apple Core Audio Format: `lpcm` (integer 8/16/24/32, big- **or** little-endian, and IEEE float) and `alac`; reads the `chan` channel layout, and handles a `data` chunk declared "to end of file" |
+| **Matroska / WebM** | `.mka`/`.webm` audio: **Opus**, **FLAC**, and **AAC** (opt-in, as above) through `open`; **Vorbis** decodes too but is constructed by hand (it needs the arena). Seeking uses the container Cues index — frame-granular at its ms resolution, sample-exact for FLAC, with a linear fallback when a file has no Cues |
 
 Output is interleaved `i32` in the source's sample range (16/24/32-bit), matching
 across every format.
 
-`open` handles WAV, FLAC, Ogg-FLAC, MP3, AAC (MP4 + ADTS), ALAC, and Opus
-directly. **DSD** and **Ogg Vorbis** are constructed by hand instead of through
-`open` — DSD needs an explicit output mode (native / DoP / decimate) and Vorbis
-needs a caller-provided decode arena (see the DSD section below).
+`open` handles WAV, AIFF/AIFF-C, FLAC, Ogg-FLAC, MP3, ALAC, Opus, WavPack, CAF,
+and Matroska/WebM directly — plus AAC (MP4 + ADTS) when the `aac` feature is on.
+**DSD** and **Ogg Vorbis** are constructed by hand instead of through `open` —
+DSD needs an explicit output mode (native / DoP / decimate) and Vorbis needs a
+caller-provided decode arena (see the DSD section below).
 
 ---
 
@@ -232,6 +237,12 @@ let n = pcm.decode_into(&mut buf)?;               // via the Decoder trait
 ```
 
 `DopAdapter` instead wraps the 1-bit stream in DoP frames for a DoP-capable DAC.
+Each frame is a 24-bit word — `0x05`/`0xFA` marker byte, then 16 DSD bits —
+delivered as a **canonical signed-24 sample**: the word's bit pattern
+sign-extended, so a `0xFA`-marked word is a negative `i32`. Read the word back
+as `sample as u32 & 0x00FF_FFFF`; the device must run at `dsd_rate / 16`,
+exclusively, with no gain, resampling or DSP, since anything that touches a
+sample destroys the marker.
 
 ---
 

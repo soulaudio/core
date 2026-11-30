@@ -467,10 +467,31 @@ fn committed_vectors_match_enc_final_range() {
 ///
 /// Each vector must pass at BOTH mono and stereo (the `run_vectors.sh` criterion).
 #[test]
-#[ignore]
+#[ignore = "needs the RFC test vectors; set OPUS_VECTORS_DIR and run with --ignored"]
 fn full_corpus() {
-    let dir = std::env::var("OPUS_VECTORS_DIR")
-        .expect("set OPUS_VECTORS_DIR to the extracted opus_newvectors directory");
+    // Skip (not fail) when the corpus is absent, matching the convention the
+    // other corpus-gated tests use (`corpus_conforms_to_reference`,
+    // `corpus_vorbis_conforms_to_reference`). A bare `expect` here turned a
+    // `cargo test -- --include-ignored` sweep red for a *missing input*, which
+    // buries any real failure in the same run — and the bare `#[ignore]` gave
+    // no hint what was missing.
+    // `testdata/opus-conformance-local/` (what `fetch-opus-conformance.sh`
+    // populates) by default, or `OPUS_VECTORS_DIR` for vectors kept elsewhere
+    // — the same fetch-then-run shape `mp3_conformance` uses, so the corpus
+    // does not need an env var to be remembered.
+    let local = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/opus-conformance-local");
+    let dir = match std::env::var("OPUS_VECTORS_DIR") {
+        Ok(d) => d,
+        Err(_) if local.join("testvector01.bit").is_file() => local.display().to_string(),
+        Err(_) => {
+            println!(
+                "SKIP: no vectors — run `bash testdata/fetch-opus-conformance.sh` \
+                 (or set OPUS_VECTORS_DIR)"
+            );
+            return;
+        }
+    };
     let mut failures = Vec::new();
     for n in 1..=12 {
         let name = format!("testvector{n:02}");

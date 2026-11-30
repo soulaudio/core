@@ -1,12 +1,52 @@
 //! From-scratch WavPack (`.wv`) **lossless** decoder (dbry/WavPack format).
 //!
-//! Scope (v1): pure lossless, mono + stereo, 8/16/24-bit integer PCM, joint
-//! stereo, and the full decorrelation term set (including the negative
-//! cross-channel terms). Hybrid (lossy), float, DSD, >2-channel block
-//! stitching, and the `wvc`/`wvx` correction/extension streams are out of scope
-//! and decline as [`DecodeError::Unsupported`]. Seeking rewinds and
-//! decode-discards forward (a block-index scan would make it O(log n) — a
-//! follow-up); `total_frames` comes from the stream header.
+//! Scope: pure lossless, 8/16/24-bit integer PCM, joint stereo, the full
+//! decorrelation term set (including the negative cross-channel terms), and
+//! **multichannel** — a 5.0/5.1 frame is a run of ≤2-channel sub-blocks
+//! (`INITIAL_BLOCK`…`FINAL_BLOCK`) interleaved at their channel offsets, with
+//! the stream's WAVEFORMATEXTENSIBLE mask giving the layout
+//! (`tests/wavpack_multichannel.rs` holds it bit-exact against ffmpeg,
+//! including the odd-channel case where the final sub-block is mono).
+//!
+//! Hybrid (lossy), float, DSD, and the `wvc`/`wvx` correction/extension streams
+//! are out of scope and decline as [`DecodeError::Unsupported`].
+//!
+//! **Block-size limit: the caller's buffer, and nothing smaller.** A sub-block
+//! is staged in `pcm[0..block_samples × sub-block channels]`, so that is the
+//! only bound a mono/stereo stream faces — with `decoder_scratch_len()` on
+//! desktop (327 680 i32) a stereo block may be 163 840 frames, 0.85 s even at
+//! 192 kHz. Multichannel is bounded tighter, because a >2-channel frame needs
+//! two regions: ≤2-channel sub-blocks are staged below [`MAX_BLOCK_PCM`] and
+//! interleaved into the output region above it, so its sub-blocks must fit
+//! `block_samples·2 ≤ 65 536` *and* the assembled frame must fit above the
+//! split. Encoders emit ~0.25–0.5 s blocks, so that is not a limit real files
+//! reach.
+//!
+//! This is the shape of #170, and worth keeping in mind when reading any
+//! "unsupported" in a decoder. The 65 536 slots were a real constraint applied
+//! in the wrong place: every sub-block was held to the multichannel *split
+//! point*, including in streams that never use the region above it. The effect
+//! was that whether a hi-res file played depended on which encoder made it —
+//! the reference `wavpack` CLI picks ~0.25 s blocks and worked at every rate,
+//! while ffmpeg picks ~0.5 s and so produced 96 000-slot blocks that were
+//! declined for 192 kHz stereo and mono. Same format, same rate, same content;
+//! one of them simply did not exist as far as the player was concerned.
+//! `tests/wavpack_hires.rs` holds both ffmpeg cases bit-exact.
+//!
+//! The embedded profile still declines them, and that is not the same bug: its
+//! staging buffer is 65 536 i32 of SRAM, a 96 000-slot block does not fit, and
+//! `Unsupported` is the honest answer. That arm of `wavpack_hires.rs` asserts
+//! it, so the claim cannot quietly stop being true.
+//!
+//! Note the distinction a reader is likely to want: a single *block* carries at
+//! most 2 channels and [`WavpackDecoder::decode_block`] declines more, which is
+//! the format's own structure — it is not a limit on the file's channel count.
+//! (This paragraph said "mono + stereo … >2-channel block stitching out of
+//! scope" long after the stitching landed; the header is the first thing a
+//! reader believes, so it is worth keeping true.)
+//!
+//! Seeking rewinds and decode-discards forward (a block-index scan would make
+//! it O(log n) — a follow-up); `total_frames` comes from the stream header.
 //!
 //! A WavPack file is a sequence of blocks; each block carries a 32-byte header,
 //! a run of metadata sub-blocks (decorrelation terms/weights/samples, entropy
@@ -59,12 +99,17 @@ const ID_WV_BITSTREAM: u8 = 0x0a;
 const ID_CHANNEL_INFO: u8 = 0x0d;
 
 const MAX_TERMS: usize = 16;
-/// Largest decoded block we buffer: `block_samples × channels` interleaved i32.
-/// Covers the common ~0.5–1 s blocks encoders emit (ffmpeg uses 22050 stereo /
-/// 44100 mono); a larger block declines as `Unsupported`. This is also the
-/// minimum length the caller-provided block-staging storage (`P`, see
-/// [`WavpackDecoder::new_in`]) must meet — [`crate::dispatch::decoder_scratch_len`]
-/// exposes it without hardcoding.
+/// The staging/output **split point** in the caller's buffer, and the minimum
+/// length that buffer may have (see [`WavpackDecoder::new_in`];
+/// [`crate::dispatch::decoder_scratch_len`] exposes it without hardcoding).
+///
+/// `pcm[0..MAX_BLOCK_PCM]` stages one ≤2-channel sub-block; `pcm[MAX_BLOCK_PCM..]`
+/// holds the interleaved frame a *multichannel* stream assembles from several of
+/// them. A mono/stereo stream decodes in place and never touches the region
+/// above the split, so it is bounded by the buffer's real length rather than by
+/// this constant — which is the whole of #170: treating a layout boundary as if
+/// it were the decoder's block-size capability declined ordinary ffmpeg-encoded
+/// 192 kHz files. Only the multichannel path may read this as a capacity.
 pub const MAX_BLOCK_PCM: usize = 65536;
 
 /// Largest channel count the decoder assembles. Desktop supports multichannel
@@ -115,7 +160,17 @@ const EXP2_TABLE: [u8; 256] = [
 /// Signed-log → value (`entropy_utils.c:wp_exp2s`).
 fn wp_exp2s(log: i32) -> i32 {
     if log < 0 {
-        return -wp_exp2s(-log);
+        // Two traps on one line, both only reachable from a malformed stream
+        // (a valid one's logs come from the i16 the metadata carries and from
+        // bounded entropy state):
+        //   * `-i32::MIN` overflows — and `wrapping_neg` would leave it
+        //     negative, so the recursion would never terminate. Saturating the
+        //     argument keeps the sign flip total AND the recursion finite.
+        //   * the recursive result can itself be `i32::MIN` (the `value <<`
+        //     branch below can set bit 31 for an extreme log), so negating it
+        //     wraps rather than trapping — which is what the C reference's
+        //     `-wp_exp2s(-log)` does in practice.
+        return wp_exp2s(log.saturating_neg()).wrapping_neg();
     }
     let value = u32::from(EXP2_TABLE[(log & 0xff) as usize]) | 0x100;
     let e = log >> 8;
@@ -819,8 +874,29 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
             let int32 = flags & FLAG_INT32_DATA != 0;
             let joint = flags & FLAG_JOINT_STEREO != 0;
 
+            // Samples this block *decodes* — one channel's worth for a mono or
+            // false-stereo block, two for real stereo.
             let n_samples = block_samples as usize * if decode_mono { 1 } else { 2 };
-            if n_samples > MAX_BLOCK_PCM {
+            // Slots it *occupies*, which is what the buffer has to hold. These
+            // differ for exactly one case, and it matters: a FALSE_STEREO block
+            // decodes one channel and then duplicates it to two in place, so it
+            // writes `block_samples·2` while decoding only `block_samples`.
+            //
+            // Bounding on the decoded count was an out-of-bounds panic rather
+            // than a declined file. Under `embedded-profile` the staging buffer
+            // is exactly 65 536, so any false-stereo block between 32 769 and
+            // 65 536 frames passed the check and then indexed past the end —
+            // `wavpack --blocksize=40000` produces one, and on the DAP that is a
+            // dead player mid-album, not an error message. On desktop the
+            // surplus landed in the (unused, for a stereo stream) multichannel
+            // output region, so it went unnoticed.
+            //
+            // The bound is the storage the caller actually provided, not the
+            // multichannel split point: a mono/stereo stream never writes above
+            // the split. A multichannel frame does, and is bounded separately in
+            // `decode_block`.
+            let slots = block_samples as usize * out_channels;
+            if slots > self.pcm.as_ref().len() {
                 return Err(DecodeError::Unsupported);
             }
 
@@ -857,14 +933,22 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                 }
                 let odd = id & ID_ODD_SIZE != 0;
                 let optional = id & ID_OPTIONAL != 0;
-                id &= !(ID_ODD_SIZE | ID_OPTIONAL);
+                // Only ODD_SIZE is a size flag. ID_OPTIONAL is part of the
+                // sub-block's *identity* (the reference switches on the full
+                // low 6 bits), so stripping it aliases optional sub-blocks onto
+                // mandatory ones that happen to share the low five.
+                id &= !ID_ODD_SIZE;
                 let payload = byte_length; // bytes to read (padded below)
                 let pad = byte_length & 1;
+                // ODD_SIZE: the sub-block's length field counts 16-bit words, so
+                // an odd data length is stored word-aligned with one trailing
+                // pad byte. `data` is the meaningful prefix.
+                let data = payload - u64::from(odd);
 
                 match id {
                     ID_DECORR_TERMS => {
                         let mut t = [0u8; MAX_TERMS];
-                        let cnt = (payload as usize).min(MAX_TERMS);
+                        let cnt = (data as usize).min(MAX_TERMS);
                         read_exact(&mut self.src, &mut t[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         num_terms = cnt;
@@ -877,11 +961,19 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                     }
                     ID_DECORR_WEIGHTS => {
                         let mut raw = [0u8; MAX_TERMS * 2];
-                        let cnt = (payload as usize).min(raw.len());
+                        let cnt = (data as usize).min(raw.len());
                         read_exact(&mut self.src, &mut raw[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         let per = if decode_mono { 1 } else { 2 };
-                        let weights = cnt / per;
+                        // Bound by the terms actually declared. A block may
+                        // carry a `DECORR_WEIGHTS` sub-block with more weights
+                        // than `DECORR_TERMS` had terms — or no terms metadata
+                        // at all (`num_terms == 0`), which a reordered or
+                        // corrupt block gives you — and `num_terms - 1 - j`
+                        // then underflowed. A weight with no term to attach to
+                        // is meaningless, so the excess is dropped (the
+                        // remaining `raw` bytes are simply not consumed).
+                        let weights = (cnt / per).min(num_terms);
                         let mut idx = 0usize;
                         for j in 0..weights {
                             let p = &mut passes[num_terms - 1 - j];
@@ -895,7 +987,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                     }
                     ID_DECORR_SAMPLES => {
                         let mut raw = [0u8; 256];
-                        let cnt = (payload as usize).min(raw.len());
+                        let cnt = (data as usize).min(raw.len());
                         read_exact(&mut self.src, &mut raw[..cnt])?;
                         skip(&mut self.src, payload - cnt as u64 + pad)?;
                         parse_decorr_samples(&raw[..cnt], &mut passes[..num_terms], decode_mono);
@@ -952,11 +1044,17 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                         decoded = true;
                     }
                     _ => {
-                        if !optional && id != 0 {
-                            // A mandatory-but-unknown sub-block: be lenient and skip
-                            // (unknown mandatory blocks are rare in practice).
-                        }
-                        let _ = odd;
+                        // Everything this decoder does not consume is skipped by
+                        // its declared length, which is the only safe way to stay
+                        // in sync: an optional sub-block (`ID_OPTIONAL`) is
+                        // skippable by definition, and a mandatory-but-unknown one
+                        // is rare enough in practice to treat the same way rather
+                        // than reject the file. The length is what matters here —
+                        // misjudging it desynchronises the reader and the *next*
+                        // header is then read out of the middle of this payload,
+                        // which is exactly how #183 turned an optional sub-block
+                        // into a zero-length audio bitstream.
+                        let _ = optional;
                         skip(&mut self.src, payload + pad)?;
                     }
                 }
@@ -1093,7 +1191,18 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
         }
         let bsamp = first.block_samples;
         let out_len = bsamp * total;
+        // Two separate bounds, and both are load-bearing here. The output region
+        // must fit above the split...
         if MAX_BLOCK_PCM + out_len > self.pcm.as_ref().len() {
+            return Err(DecodeError::Unsupported);
+        }
+        // ...and each ≤2-channel sub-block must fit *below* it, since
+        // `interleave_subblock` splits the buffer there and reads
+        // `scratch[i·sub_ch + c]` for `i < bsamp`. `decode_subblock` bounds a
+        // block by the whole buffer (which is right for mono/stereo), so
+        // without this a multichannel frame with a large `block_samples` could
+        // stage past the split and then index out of the staging half.
+        if bsamp * 2 > MAX_BLOCK_PCM {
             return Err(DecodeError::Unsupported);
         }
 
@@ -1332,6 +1441,37 @@ fn parse_decorr_samples(raw: &[u8], passes: &mut [DecorrPass], mono: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `wp_exp2s` must be total: a malformed stream can hand it any `i32`.
+    ///
+    /// Two traps lived on its first line — `-i32::MIN` overflowed, and the
+    /// obvious `wrapping_neg` fix would have left the value negative and
+    /// recursed forever. Found by fuzzing (`FUZZ_SEED=0xD15EA5E FUZZ_ITERS=8000`,
+    /// the `wavpack` seed with a corrupted length field).
+    #[test]
+    fn exp2s_is_total_for_every_input() {
+        // The two that trapped, and their neighbours.
+        for log in [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX] {
+            let v = wp_exp2s(log);
+            // Nothing to assert about the value of a garbage log beyond that it
+            // came back at all — the point is that it did, and in bounded time.
+            let _ = v;
+        }
+        // A sweep over the whole exponent range, both signs: every `e` the
+        // shift branches can take, including the ones that set bit 31 (whose
+        // negation is what wrapped).
+        for e in 0..=0xFF_FFFFi32 {
+            if e % 0x1_0000 != 0 {
+                continue; // stride: 256 points across the range
+            }
+            for sign in [1i32, -1] {
+                let _ = wp_exp2s(e.saturating_mul(sign));
+            }
+        }
+        // The documented identity still holds for real inputs.
+        assert_eq!(wp_exp2s(-1), -wp_exp2s(1));
+        assert_eq!(wp_exp2s(-0x800), -wp_exp2s(0x800));
+    }
 
     #[test]
     fn exp2s_matches_reference_points() {

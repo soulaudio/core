@@ -144,8 +144,8 @@ use walk::{WalkCtx, Walked};
 /// Every entry here is also gated on its decoder actually being compiled in —
 /// see [`is_supported`], which is what `"aac"` depends on.
 const SUPPORTED: &[&str] = &[
-    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "dsf",
-    "dff", "mka", "webm", "wv", "caf",
+    "wav", "flac", "mp3", "mp2", "mp1", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aifc", "aif",
+    "dsf", "dff", "mka", "webm", "wv", "caf",
 ];
 /// Audio formats this library does not decode, but which a music collection
 /// plausibly contains. Listed so a scan can SAY it skipped them instead of
@@ -157,7 +157,7 @@ const SUPPORTED: &[&str] = &[
 /// not to enumerate every container in existence. Anything not here (artwork,
 /// cue sheets, text) is simply not audio and is never mentioned.
 const KNOWN_AUDIO_WE_DO_NOT_DECODE: &[&str] = &[
-    "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p", "aifc", "au", "ac3", "dts", "amr",
+    "wma", "ape", "mpc", "tta", "shn", "ra", "m4b", "m4p", "au", "ac3", "dts", "amr",
 ];
 
 /// Why a file the scan walked past was not imported.

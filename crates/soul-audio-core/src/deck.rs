@@ -13,6 +13,7 @@
 //! already-opened decoders via [`load`](Deck::load) / [`preload`](Deck::preload).
 
 use crate::decoder::{DecodeError, SeekableDecoder};
+use crate::dsp::Chain;
 use crate::model::{SampleFormat, SourceCodec, StreamInfo};
 use crate::resample::{Quality, ResampleError, Resampler};
 use crate::sink::{Sink, SinkError};
@@ -42,6 +43,94 @@ pub struct DecodeInfo {
     pub resampling: bool,
     /// Whether the sink drives the device in exclusive (bit-perfect) mode.
     pub exclusive: bool,
+    /// Whether the deck applies any gain of its own: a ReplayGain other than
+    /// 0 dB, or a volume below unity (which the sink applies at its output
+    /// stage). Either one rescales every sample.
+    pub gain_applied: bool,
+    /// Whether the deck remaps channels — a multichannel fold or a mono upmix
+    /// — rather than passing the decoded channels straight through.
+    pub channel_mapped: bool,
+    /// Whether the sink itself alters the samples
+    /// ([`Sink::modifies_samples`](crate::sink::Sink::modifies_samples)) — an
+    /// active DSP decorator the deck cannot see past.
+    pub sink_modifies: bool,
+    /// Whether the deck's own DSP chain ([`Deck::dsp`]) has an active stage.
+    /// `false` for an empty chain, an all-flat one, or a master-bypassed one.
+    pub dsp_active: bool,
+    /// For a **DSD** source: whether the decoder hands the device the file's
+    /// DSD bits untouched (DoP), rather than decimated PCM. See
+    /// [`Decoder::dsd_passthrough`](crate::decoder::Decoder::dsd_passthrough).
+    pub dsd_passthrough: bool,
+}
+
+impl DecodeInfo {
+    /// The **bit-perfect verdict** for a signal-path display: `true` only when
+    /// the decoded samples reach the device untouched save for an exact
+    /// scaling. That means all of:
+    ///
+    /// - the sink is **exclusive** (no OS mixer in the path),
+    /// - no **resampling** — the device runs at the track's own rate,
+    /// - no **gain**: ReplayGain at 0 dB and volume at unity,
+    /// - no **channel mapping** (no fold, no mono upmix),
+    /// - the **sink** applies no DSP of its own, and
+    /// - no **depth reduction**: every decoded bit survives both the deck's
+    ///   canonical 24-bit pipeline and the device's own format. A shallower
+    ///   source into a deeper device *is* bit-perfect (the normalization is an
+    ///   exact left shift); a source deeper than 24 bits is not, because the
+    ///   canonical pipeline scales it down before the sink ever sees it.
+    ///
+    /// A **DSD** source is never bit-perfect here: it reaches the deck already
+    /// decimated to PCM. True DSD passthrough (DoP / native) is a separate
+    /// output path, not this one.
+    ///
+    /// The transient seek de-click fade is deliberately **not** a term: it is
+    /// a few milliseconds after an explicit seek, and flickering the flag for
+    /// it would be noise rather than information about the configured path.
+    #[must_use]
+    pub fn bit_perfect(&self) -> bool {
+        // A DSD source is bit-perfect only on the DoP path, which repacks the
+        // file's 1-bit stream into carrier words without altering a sample. A
+        // *decimated* DSD source is not: the device gets a conversion, however
+        // pristine the rest of the chain is. (The remaining terms still apply —
+        // DoP through a mixer, a volume multiply or a resampler is not merely
+        // imperfect, it is noise: the markers would be rewritten.)
+        if matches!(self.source, SampleFormat::Dsd { .. }) && !self.dsd_passthrough {
+            return false;
+        }
+        if !self.exclusive
+            || self.resampling
+            || self.gain_applied
+            || self.channel_mapped
+            || self.sink_modifies
+            || self.dsp_active
+        {
+            return false;
+        }
+        // Effective depth the path preserves: the device's own, capped by the
+        // deck's canonical 24-bit processing format. A float device is not a
+        // reduction for anything the canonical pipeline can carry — an f32
+        // mantissa holds exactly 24 bits.
+        let device_bits = match self.output_format {
+            SampleFormat::Int { bits } => u32::from(bits),
+            SampleFormat::Float { bits } => {
+                if bits >= 64 {
+                    53
+                } else {
+                    24
+                }
+            }
+            // A DSD *device* is not fed by this PCM path.
+            SampleFormat::Dsd { .. } => return false,
+        };
+        let decoded_bits = match self.decoded.format {
+            SampleFormat::Int { bits } | SampleFormat::Float { bits } => u32::from(bits),
+            // A decoder handing the deck raw DSD is not on this PCM path at
+            // all (native DSD goes straight to the device); DoP arrives as the
+            // 24-bit carrier, which is the `Int` arm above.
+            SampleFormat::Dsd { .. } => return false,
+        };
+        decoded_bits <= device_bits.min(CANONICAL_BITS as u32)
+    }
 }
 
 /// Canonical output scale: samples are normalized to signed 24-bit (`±2^23`),
@@ -190,11 +279,27 @@ struct Track<D> {
     /// reaches `0` (full scale). `0` for a freshly loaded/preloaded track, so a
     /// normal play/gapless swap never fades — only an explicit seek does.
     fade_remaining: u32,
+    /// This track's ReplayGain, in dB (`0.0` = unity), as resolved at
+    /// load/preload time. Per *track*, not per deck, so a gapless album's
+    /// per-track gain switches at the swap rather than a block or more later
+    /// (or not at all until the driver notices). Clamped to
+    /// `[RG_MIN_DB, RG_MAX_DB]`.
+    rg_gain_db: f32,
+    /// Cached `10^(rg_gain_db/20)` for this track, so the dB→linear conversion
+    /// isn't recomputed per sample. Exactly `1.0` when `rg_gain_db == 0.0`,
+    /// which keeps an unnormalized track a bit-identical passthrough.
+    rg_linear: f32,
 }
 
 /// A streaming player of [`SeekableDecoder`] tracks into a [`Sink`], with a
 /// `PRELOAD`-deep gapless preload buffer.
-pub struct Deck<K, D, const PRELOAD: usize> {
+///
+/// `P` is the storage the chain's **convolution** stage carves its filter from
+/// (see [`dsp::NoStorage`](crate::dsp::NoStorage)). It defaults to no storage,
+/// so a deck that never hosts a convolver is written exactly as before —
+/// `Deck<Sink, Dec, PRELOAD>` — while a host doing room correction names it:
+/// `Deck<Sink, Dec, PRELOAD, Vec<f32>>`.
+pub struct Deck<K, D, const PRELOAD: usize, P = crate::dsp::NoStorage> {
     sink: K,
     sink_rate: u32,
     sink_channels: usize,
@@ -212,18 +317,28 @@ pub struct Deck<K, D, const PRELOAD: usize> {
     /// The live output volume (0.0..=1.0), cached so a [`swap_sink`](Deck::swap_sink)
     /// can re-apply it — a fresh sink starts at unity and would otherwise jump.
     volume: f32,
-    /// Combined ReplayGain, in dB, applied to the deck's output (set by the
-    /// caller via [`set_replay_gain`](Deck::set_replay_gain)). `0.0` is unity.
+    /// The deck-wide ReplayGain, in dB — the gain a track loaded *without* an
+    /// explicit one inherits ([`load`](Deck::load)/[`preload`](Deck::preload)),
+    /// and what [`set_replay_gain`](Deck::set_replay_gain) sets. The gain
+    /// actually applied to audio lives on each [`Track`], so a gapless album
+    /// can switch it at the boundary; this is the fallback for a caller that
+    /// has one figure for everything. `0.0` is unity.
     rg_gain_db: f32,
-    /// Cached linear multiplier `10^(rg_gain_db/20)` so the dB→linear conversion
-    /// isn't recomputed per sample. `1.0` (exact) when `rg_gain_db == 0.0`.
-    rg_linear: f32,
     in_buf: [i32; IN_FIFO * MAX_CH],
     rs_buf: [i32; BLOCK * MAX_CH],
     out_buf: [i32; BLOCK * MAX_CH],
+    /// This output's DSP chain, run on each finished output block (see
+    /// [`dsp`](crate::dsp)). Empty by default, and skipped entirely while
+    /// inactive — which is what keeps a bypassed chain bit-exact.
+    dsp: Chain<P>,
+    /// `f32` working copy of one output block for the DSP chain. Only touched
+    /// while the chain is active.
+    dsp_buf: [f32; BLOCK * MAX_CH],
 }
 
-impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
+impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<[f32]>>
+    Deck<K, D, PRELOAD, P>
+{
     /// Create a deck feeding `sink`. `quality` selects the resampler tier.
     pub fn new(sink: K, quality: Quality) -> Self {
         let si = sink.stream_info();
@@ -241,10 +356,11 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
             fade_len: (FADE_MS * si.sample_rate + 500) / 1000,
             volume: 1.0,
             rg_gain_db: 0.0,
-            rg_linear: 1.0,
             in_buf: [0; IN_FIFO * MAX_CH],
             rs_buf: [0; BLOCK * MAX_CH],
             out_buf: [0; BLOCK * MAX_CH],
+            dsp: Chain::new(),
+            dsp_buf: [0.0; BLOCK * MAX_CH],
         }
     }
 
@@ -311,8 +427,19 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
         Ok(Some(r))
     }
 
-    /// Build the per-track pipeline (channel map + resampler) for `decoder`.
-    fn build_track(&self, decoder: D) -> Result<Track<D>, DeckError> {
+    /// Resolve a requested gain in dB into the `(clamped dB, linear)` pair a
+    /// [`Track`] carries. `None` inherits the deck-wide gain. Unity is kept
+    /// exactly `1.0` so an unnormalized track is a bit-identical passthrough.
+    fn resolve_gain(&self, gain_db: Option<f32>) -> (f32, f32) {
+        let db = gain_db
+            .unwrap_or(self.rg_gain_db)
+            .clamp(RG_MIN_DB, RG_MAX_DB);
+        (db, if db == 0.0 { 1.0 } else { pow10_db(db) })
+    }
+
+    /// Build the per-track pipeline (channel map + resampler) for `decoder`,
+    /// with `gain_db` as its ReplayGain (`None` inherits the deck-wide one).
+    fn build_track(&self, decoder: D, gain_db: Option<f32>) -> Result<Track<D>, DeckError> {
         let si = decoder.stream_info();
         let ch = si.channels as usize;
         let channel_layout = decoder.channel_layout();
@@ -327,6 +454,7 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
         // trailing padding too) or, when it doesn't declare one, everything left
         // after the delay. `total` (the reported duration) follows the same:
         // the playable length if known, else the delay-trimmed stream length.
+        let (gain, linear) = self.resolve_gain(gain_db);
         let encoder_delay = decoder.encoder_delay();
         let emit_cap = decoder.playable_frames();
         let total = emit_cap.or_else(|| {
@@ -349,15 +477,35 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
             eof: false,
             drain: 0,
             fade_remaining: 0,
+            rg_gain_db: gain,
+            rg_linear: linear,
         })
     }
 
-    /// Play `decoder` immediately, discarding the current track and any preloads.
+    /// Play `decoder` immediately, discarding the current track and any
+    /// preloads. The track takes the deck-wide ReplayGain
+    /// ([`set_replay_gain`](Self::set_replay_gain)); use
+    /// [`load_with_gain`](Self::load_with_gain) to give it its own.
     ///
     /// # Errors
     /// [`DeckError::ChannelMismatch`] / [`DeckError::Resample`].
     pub fn load(&mut self, decoder: D) -> Result<(), DeckError> {
-        let track = self.build_track(decoder)?;
+        self.load_inner(decoder, None)
+    }
+
+    /// [`load`](Self::load) with this track's own ReplayGain, in dB (`0.0` =
+    /// unity, clamped to `[-60, 24]`). The caller computes it — track vs album
+    /// gain, preamp, reference-level reconciliation — per track, so each track
+    /// of a gapless album plays at its own level.
+    ///
+    /// # Errors
+    /// As [`load`](Self::load).
+    pub fn load_with_gain(&mut self, decoder: D, gain_db: f32) -> Result<(), DeckError> {
+        self.load_inner(decoder, Some(gain_db))
+    }
+
+    fn load_inner(&mut self, decoder: D, gain_db: Option<f32>) -> Result<(), DeckError> {
+        let track = self.build_track(decoder, gain_db)?;
         self.clear_preloads();
         self.current = Some(track);
         self.state = DeckState::Playing;
@@ -373,10 +521,25 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
     /// [`DeckError::ChannelMismatch`] / [`DeckError::Resample`] if the track is
     /// incompatible with the sink.
     pub fn preload(&mut self, decoder: D) -> Result<(), DeckError> {
+        self.preload_inner(decoder, None)
+    }
+
+    /// [`preload`](Self::preload) with this track's own ReplayGain, in dB. The
+    /// gain travels with the slot, so the gapless swap in [`pump`](Self::pump)
+    /// applies it from the swap's very first output frame — no block-late
+    /// smear, and no need for the driver to re-set anything at the boundary.
+    ///
+    /// # Errors
+    /// As [`preload`](Self::preload).
+    pub fn preload_with_gain(&mut self, decoder: D, gain_db: f32) -> Result<(), DeckError> {
+        self.preload_inner(decoder, Some(gain_db))
+    }
+
+    fn preload_inner(&mut self, decoder: D, gain_db: Option<f32>) -> Result<(), DeckError> {
         if self.preload_len >= PRELOAD {
             return Err(DeckError::Sink(SinkError::Unsupported));
         }
-        let track = self.build_track(decoder)?;
+        let track = self.build_track(decoder, gain_db)?;
         self.preloads[self.preload_len] = Some(track);
         self.preload_len += 1;
         Ok(())
@@ -531,32 +694,117 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
 
     /// Forward the target volume to the sink (0.0..=1.0), where it is applied at
     /// the output stage so the change is heard immediately.
+    ///
+    /// A **NaN** request is ignored and the current volume kept; an infinity is
+    /// an ordinary out-of-range value and still clamps (`+inf` → 1.0, `-inf` →
+    /// 0.0, which is unambiguous). `f32::clamp` returns `NaN` for a `NaN` input
+    /// — it bounds a range, it does not validate one — so a NaN used to flow
+    /// straight through to the sink,
+    /// where it multiplies every sample. In a host whose gain is smoothed (the
+    /// desktop sinks ramp toward the target per sample) the smoother's state
+    /// becomes NaN and **stays** NaN: setting a sane volume afterwards does not
+    /// bring the audio back, because `cur += (target - cur) * k` is NaN forever
+    /// once `cur` is. A volume that cannot be interpreted must not be able to
+    /// silence the player, so it is refused rather than clamped.
     pub fn set_volume(&mut self, volume: f32) {
+        if volume.is_nan() {
+            return;
+        }
         let v = volume.clamp(0.0, 1.0);
         self.volume = v;
         self.sink.set_volume(v);
     }
 
-    /// Set the combined ReplayGain, in dB, applied to the deck's output so
-    /// playback can be loudness-normalized. `0.0` is unity (an exact,
-    /// bit-identical passthrough). The caller (backend) is responsible for
-    /// computing this value — picking track vs album gain, adding any preamp,
-    /// reconciling the tag's reference level to a target — and setting it at a
-    /// track boundary; the deck just applies one constant gain, so there is no
-    /// per-sample ramp and no click to manage. `gain_db` is clamped to
-    /// `[-60, 24]` dB. A positive gain that pushes a sample past full scale is
-    /// still hard-clipped by the output clamp (peak-limited gains avoid it).
-    pub fn set_replay_gain(&mut self, gain_db: f32) {
-        let db = gain_db.clamp(RG_MIN_DB, RG_MAX_DB);
-        self.rg_gain_db = db;
-        // Keep unity exact (1.0) so a 0 dB gain is a bit-identical passthrough.
-        self.rg_linear = if db == 0.0 { 1.0 } else { pow10_db(db) };
+    /// The volume the deck is **actually applying**, after the clamping and
+    /// NaN-refusal in [`set_volume`](Self::set_volume).
+    ///
+    /// A caller that wants to display the volume must ask, not predict. The
+    /// alternative — recomputing `requested.clamp(0.0, 1.0)` at the call site —
+    /// looks equivalent and is not: it disagrees for NaN, which `clamp` passes
+    /// through and this deck refuses. The desktop service made exactly that
+    /// prediction and so reported a volume the audio never had.
+    #[must_use]
+    pub const fn volume(&self) -> f32 {
+        self.volume
     }
 
-    /// The currently-applied combined ReplayGain, in dB (`0.0` = unity).
+    /// Set the ReplayGain, in dB, for **everything the deck is holding**: the
+    /// deck-wide default that later plain [`load`](Self::load)/
+    /// [`preload`](Self::preload) calls inherit, *and* the current track and
+    /// every staged preload, retargeted immediately. That is the
+    /// "mode/preamp changed and one figure covers the lot" path — it takes
+    /// effect live, not at the next boundary.
+    ///
+    /// `0.0` is unity (an exact, bit-identical passthrough) and `gain_db` is
+    /// clamped to `[-60, 24]` dB. The caller (backend) computes the value —
+    /// picking track vs album gain, adding any preamp, reconciling the tag's
+    /// reference level to a target. The deck applies one constant gain per
+    /// track, so there is no per-sample ramp and no click to manage. A
+    /// positive gain that pushes a sample past full scale is still
+    /// hard-clipped by the output clamp (peak-limited gains avoid it).
+    ///
+    /// For a gapless album whose tracks each have their own gain, give each
+    /// one its own at load time ([`load_with_gain`](Self::load_with_gain) /
+    /// [`preload_with_gain`](Self::preload_with_gain)) and update them
+    /// per-slot ([`set_current_replay_gain`](Self::set_current_replay_gain) /
+    /// [`set_preload_replay_gain`](Self::set_preload_replay_gain)) — this
+    /// method would flatten them all to one value.
+    pub fn set_replay_gain(&mut self, gain_db: f32) {
+        let (db, linear) = self.resolve_gain(Some(gain_db));
+        self.rg_gain_db = db;
+        if let Some(t) = self.current.as_mut() {
+            t.rg_gain_db = db;
+            t.rg_linear = linear;
+        }
+        for slot in self.preloads.iter_mut().flatten() {
+            slot.rg_gain_db = db;
+            slot.rg_linear = linear;
+        }
+    }
+
+    /// Retarget just the **current** track's ReplayGain, in dB — the live
+    /// update for a mode/preamp change, where each track's figure differs
+    /// because its tags do. Staged preloads keep theirs (see
+    /// [`set_preload_replay_gain`](Self::set_preload_replay_gain)), and the
+    /// deck-wide default is left alone. A no-op when nothing is loaded.
+    pub fn set_current_replay_gain(&mut self, gain_db: f32) {
+        let (db, linear) = self.resolve_gain(Some(gain_db));
+        if let Some(t) = self.current.as_mut() {
+            t.rg_gain_db = db;
+            t.rg_linear = linear;
+        }
+    }
+
+    /// Retarget the ReplayGain of staged preload `slot` (`0` = the track that
+    /// swaps in next), in dB. Returns `false` if that slot is empty, so a
+    /// driver can walk slots without tracking how many it primed.
+    pub fn set_preload_replay_gain(&mut self, slot: usize, gain_db: f32) -> bool {
+        let (db, linear) = self.resolve_gain(Some(gain_db));
+        match self.preloads.get_mut(slot).and_then(|s| s.as_mut()) {
+            Some(t) => {
+                t.rg_gain_db = db;
+                t.rg_linear = linear;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The ReplayGain being applied right now, in dB (`0.0` = unity): the
+    /// current track's own gain, or — with nothing loaded — the deck-wide
+    /// default that the next plain [`load`](Self::load) would inherit.
     #[must_use]
     pub fn replay_gain_db(&self) -> f32 {
-        self.rg_gain_db
+        match self.current.as_ref() {
+            Some(t) => t.rg_gain_db,
+            None => self.rg_gain_db,
+        }
+    }
+
+    /// The ReplayGain staged for preload `slot`, in dB; `None` if empty.
+    #[must_use]
+    pub fn preload_replay_gain_db(&self, slot: usize) -> Option<f32> {
+        self.preloads.get(slot)?.as_ref().map(|t| t.rg_gain_db)
     }
 
     /// Seek the current track to per-channel `frame`.
@@ -579,6 +827,11 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
         // Arm the seek de-click fade-in (re-arming overwrites any in-flight fade),
         // so `produce_block` ramps the first post-seek frames up from zero.
         track.fade_remaining = fade_len;
+        // A seek is a discontinuity: clear the DSP stages' filter state so the
+        // pre-seek tail cannot ring into the landing point. (A gapless track
+        // swap is NOT a discontinuity — the audio is continuous there, so the
+        // chain's state deliberately carries across it.)
+        self.dsp.reset();
         // The `track` borrow of `self.current` ends above; drop the sink's
         // already-buffered pre-seek audio so the landing point is heard promptly
         // instead of after the old buffer drains.
@@ -590,6 +843,21 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
     #[must_use]
     pub fn state(&self) -> DeckState {
         self.state
+    }
+
+    /// This output's DSP chain — the ordered, bypassable stages run on each
+    /// output block after decode/resample/downmix and before the sink. One
+    /// chain per deck, i.e. per output.
+    #[must_use]
+    pub fn dsp(&self) -> &Chain<P> {
+        &self.dsp
+    }
+
+    /// The DSP chain, mutably: add/remove/reorder stages, configure one, or
+    /// bypass the lot. Changes take effect on the next block — stages are
+    /// configuration, not audio, so there is nothing to synchronize.
+    pub fn dsp_mut(&mut self) -> &mut Chain<P> {
+        &mut self.dsp
     }
 
     /// Borrow the output sink (e.g. to query its stream info).
@@ -635,6 +903,11 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
             output_format: self.sink.stream_info().format,
             resampling: t.resampler.is_some(),
             exclusive: self.sink.exclusive(),
+            gain_applied: t.rg_linear != 1.0 || self.volume != 1.0,
+            channel_mapped: !matches!(t.map, Map::Passthrough),
+            sink_modifies: self.sink.modifies_samples(),
+            dsp_active: self.dsp.is_active(),
+            dsd_passthrough: t.decoder.dsd_passthrough(),
         })
     }
 
@@ -738,13 +1011,21 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
         // out so the per-frame decrement doesn't need a mutable track borrow here.
         let (src_ch, g, map, mut fade_remaining) = {
             let track = self.current.as_ref().unwrap();
-            (track.channels, track.norm, track.map, track.fade_remaining)
+            // Fold this TRACK's constant ReplayGain linear factor into its
+            // normalization scale once (constant within a track), so the
+            // per-sample output cost is unchanged. Reading it from the track —
+            // not the deck — is what makes the gain switch exactly at a
+            // gapless swap: `pump` promotes the preload, and the very next
+            // block already multiplies by the new track's factor. Applied
+            // BEFORE the existing output clamp, so a boost past full scale
+            // still hard-clips there.
+            (
+                track.channels,
+                track.norm * track.rg_linear,
+                track.map,
+                track.fade_remaining,
+            )
         };
-        // Fold the constant ReplayGain linear factor into the per-track
-        // normalization scale once (it's constant within a track), so the
-        // per-sample output cost is unchanged. Applied BEFORE the existing
-        // output clamp, so a boost past full scale still hard-clips there.
-        let g = g * self.rg_linear;
         let fade_len = self.fade_len;
         for f in 0..out_frames {
             // Seek de-click gain for this output frame: smoothstep `t*t*(3 - 2*t)`
@@ -775,8 +1056,25 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize> Deck<K, D, PRELOAD> {
         }
         // Persist the fade progress for the next block (a fade can span several).
         self.current.as_mut().unwrap().fade_remaining = fade_remaining;
+        // DSP chain (EQ / crossfeed / …), on the finished output block. Skipped
+        // whole while inactive — stages, conversion and all — so a bypassed
+        // chain costs nothing and is a bit-exact passthrough.
+        let n = out_frames * sink_ch;
+        if self.dsp.is_active() {
+            for (dst, &src) in self.dsp_buf[..n].iter_mut().zip(&self.out_buf[..n]) {
+                *dst = src as f32;
+            }
+            self.dsp
+                .process(&mut self.dsp_buf[..n], sink_ch, self.sink_rate);
+            for (dst, &src) in self.out_buf[..n].iter_mut().zip(&self.dsp_buf[..n]) {
+                // Same round-half-away-from-zero + hard clamp as the output
+                // stage above: a stage's boost clips rather than wrapping.
+                let r = if src >= 0.0 { src + 0.5 } else { src - 0.5 };
+                *dst = r.clamp(-CANONICAL_MAX - 1.0, CANONICAL_MAX) as i32;
+            }
+        }
         self.sink
-            .write(&self.out_buf[..out_frames * sink_ch])
+            .write(&self.out_buf[..n])
             .map_err(DeckError::Sink)?;
         Ok(finished)
     }
@@ -1049,7 +1347,9 @@ mod tests {
     }
 
     /// Pump to `Ended`, returning (all output, count of TrackChanged events).
-    fn run<K: Sink, D: SeekableDecoder, const P: usize>(deck: &mut Deck<K, D, P>) -> usize {
+    fn run<K: Sink, D: SeekableDecoder, const N: usize, P: AsRef<[f32]> + AsMut<[f32]>>(
+        deck: &mut Deck<K, D, N, P>,
+    ) -> usize {
         let mut swaps = 0;
         for _ in 0..100_000 {
             match deck.pump().unwrap() {
@@ -1613,10 +1913,58 @@ mod tests {
         let mut deck: Deck<_, ConstDecoder, 1> = Deck::new(sink, Quality::Fast);
         deck.set_volume(0.5);
         assert_eq!(deck.sink().last_volume, Some(0.5));
+        assert_eq!(deck.volume(), 0.5, "and reports what it applied");
         deck.set_volume(1.5);
         assert_eq!(deck.sink().last_volume, Some(1.0), "clamped to 1.0");
+        assert_eq!(deck.volume(), 1.0, "reports the clamped figure, not 1.5");
         deck.set_volume(-0.5);
         assert_eq!(deck.sink().last_volume, Some(0.0), "clamped to 0.0");
+
+        // A NaN request is REFUSED, not clamped: `f32::clamp` returns NaN for
+        // a NaN (it bounds a range, it does not validate one), and a NaN gain
+        // reaching a smoothed output stage sticks for the life of the stream —
+        // see `set_volume`. The sink must not even be told. An infinity, by
+        // contrast, is an ordinary out-of-range value and still clamps.
+        deck.set_volume(f32::NAN);
+        assert_eq!(
+            deck.sink().last_volume,
+            Some(0.0),
+            "a NaN volume must leave the sink's volume untouched"
+        );
+        assert_eq!(
+            deck.volume(),
+            0.0,
+            "and `volume()` must keep reporting the volume in force — a caller \
+             that predicts `requested.clamp(0.0, 1.0)` instead gets NaN here"
+        );
+        // Infinities are ordinary out-of-range values: clamp handles those.
+        deck.set_volume(f32::INFINITY);
+        assert_eq!(deck.sink().last_volume, Some(1.0), "+inf clamps to 1.0");
+        deck.set_volume(f32::NEG_INFINITY);
+        assert_eq!(deck.sink().last_volume, Some(0.0), "-inf clamps to 0.0");
+        // A sane value still works after a refused one.
+        deck.set_volume(0.75);
+        assert_eq!(deck.sink().last_volume, Some(0.75));
+    }
+
+    /// Why the refusal matters: the desktop sinks ramp toward the target
+    /// (`cur += (target - cur) * k`) so a volume change is heard without a
+    /// click. That recurrence has no way back from a NaN — this pins the
+    /// arithmetic the guard exists for, so the reasoning cannot quietly rot
+    /// even though the smoother itself lives in `soul-audio-desktop`.
+    #[test]
+    fn a_smoothed_gain_never_recovers_from_a_nan_target() {
+        let step = |cur: f32, target: f32| cur + (target - cur) * 0.01;
+        let mut cur = 1.0f32;
+        cur = step(cur, f32::NAN);
+        assert!(cur.is_nan(), "one NaN target poisons the smoother");
+        for _ in 0..100_000 {
+            cur = step(cur, 1.0);
+        }
+        assert!(
+            cur.is_nan(),
+            "and it stays poisoned forever, so the audio cannot come back"
+        );
     }
 
     #[test]
@@ -2022,6 +2370,665 @@ mod tests {
         let c = run_rg(100, 100, Some(-1000.0));
         let d = run_rg(100, 100, Some(-60.0));
         assert_eq!(c, d, "attenuation clamps to -60 dB");
+    }
+
+    // --- the DSP chain in the deck ---------------------------------------
+
+    /// A non-flat biquad — enough to make the EQ stage active and audibly
+    /// change the block (the coefficient *design* lives outside core).
+    fn non_flat_band() -> crate::eq::Biquad {
+        crate::eq::Biquad::new(1.5, -0.5, 0.1, -0.4, 0.05)
+    }
+
+    fn eq_stage(active: bool) -> crate::dsp::Stage {
+        let mut st = crate::dsp::EqStage::new();
+        if active {
+            st.equalizer_mut().set_band(0, non_flat_band());
+        }
+        crate::dsp::Stage::Eq(st)
+    }
+
+    /// Play a 24-bit ramp (norm = 1, so the deck's arithmetic is the identity)
+    /// through a stereo deck whose chain is configured by `setup`.
+    fn run_with_dsp(setup: impl FnOnce(&mut crate::dsp::Chain)) -> Vec<i32> {
+        let sink = MockSink {
+            rate: 48_000,
+            ch: 2,
+            written: Vec::new(),
+            last_volume: None,
+        };
+        let mut deck: Deck<_, _, 1> = Deck::new(sink, Quality::Fast);
+        setup(deck.dsp_mut());
+        deck.load(ConstDecoder {
+            rate: 48_000,
+            ch: 2,
+            bits: 24,
+            value: 100_000,
+            frames: 1_000,
+            pos: 0,
+        })
+        .unwrap();
+        run(&mut deck);
+        deck.sink.written
+    }
+
+    /// The headline property of the chain: **bypass is bit-exact**. An empty
+    /// chain, a chain holding a flat stage, and a master-bypassed chain holding
+    /// an active one must each produce output identical — sample for sample —
+    /// to no chain at all. Anything else (an `i32`→`f32`→`i32` round trip left
+    /// switched on, say) would quietly cost every listener their bit-perfect
+    /// path.
+    #[test]
+    fn a_bypassed_dsp_chain_is_bit_identical() {
+        let plain = run_with_dsp(|_| {});
+        assert!(!plain.is_empty());
+        assert_eq!(
+            plain,
+            run_with_dsp(|c| {
+                c.push(eq_stage(false));
+            }),
+            "a flat stage must be bit-identical"
+        );
+        assert_eq!(
+            plain,
+            run_with_dsp(|c| {
+                c.push(eq_stage(true));
+                c.set_bypass_all(true);
+            }),
+            "a master-bypassed chain must be bit-identical"
+        );
+    }
+
+    /// An active stage actually processes the deck's output — and the result is
+    /// still bounded (the chain's write-back clamps exactly like the output
+    /// stage, so a stage's boost clips rather than wrapping).
+    #[test]
+    fn an_active_dsp_stage_processes_the_output_and_stays_clamped() {
+        let plain = run_with_dsp(|_| {});
+        let eqd = run_with_dsp(|c| {
+            c.push(eq_stage(true));
+        });
+        assert_eq!(eqd.len(), plain.len(), "the chain must not change length");
+        assert_ne!(plain, eqd, "an active stage must change the audio");
+        assert!(
+            eqd.iter()
+                .all(|&s| s >= -(CANONICAL_MAX as i32) - 1 && s <= CANONICAL_MAX as i32),
+            "the chain's write-back must clamp to the canonical range"
+        );
+    }
+
+    /// The chain is a term of the bit-perfect verdict, and the signal path can
+    /// list which stages are active.
+    #[test]
+    fn an_active_dsp_chain_costs_the_bit_perfect_claim() {
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(deck.decode_info().unwrap().bit_perfect());
+
+        deck.dsp_mut().push(eq_stage(true));
+        let di = deck.decode_info().unwrap();
+        assert!(di.dsp_active);
+        assert!(!di.bit_perfect(), "an active DSP stage is not bit-perfect");
+
+        let mut kinds = [crate::dsp::StageKind::Eq; crate::dsp::MAX_STAGES];
+        assert_eq!(deck.dsp().active_kinds(&mut kinds), 1);
+        assert_eq!(kinds[0], crate::dsp::StageKind::Eq);
+
+        // Bypassing it restores the claim without discarding the configuration.
+        deck.dsp_mut().set_bypass_all(true);
+        let di = deck.decode_info().unwrap();
+        assert!(!di.dsp_active);
+        assert!(di.bit_perfect(), "a bypassed chain is bit-perfect again");
+        assert_eq!(deck.dsp().len(), 1, "the stage is still configured");
+    }
+
+    /// A **convolver in the deck's chain**, over caller-provided storage: room
+    /// correction running in the real output path. The storage type parameter
+    /// defaults to none, so this is also the test that a deck which *does* name
+    /// storage behaves like any other.
+    #[test]
+    fn a_deck_with_storage_can_host_a_convolver() {
+        use crate::dsp::convolve::{Convolver, storage_len};
+
+        let ir = [0.5f32, 0.25, -0.125, 0.0625];
+        let mut conv = Convolver::new(vec![0.0f32; storage_len(ir.len(), 2)]);
+        conv.set_impulse_response(&ir, 2).expect("install IR");
+
+        let play = |stage: Option<crate::dsp::Stage<Vec<f32>>>| {
+            let sink = MockSink {
+                rate: 48_000,
+                ch: 2,
+                written: Vec::new(),
+                last_volume: None,
+            };
+            // The fourth parameter is the chain's convolution storage; every
+            // other deck in this suite leaves it defaulted.
+            let mut deck: Deck<MockSink, ConstDecoder, 1, Vec<f32>> =
+                Deck::new(sink, Quality::Fast);
+            if let Some(stage) = stage {
+                assert!(deck.dsp_mut().push(stage));
+            }
+            deck.load(ConstDecoder {
+                rate: 48_000,
+                ch: 2,
+                bits: 24,
+                value: 100_000,
+                frames: 600,
+                pos: 0,
+            })
+            .unwrap();
+            run(&mut deck);
+            deck.sink.written
+        };
+
+        let plain = play(None);
+        let corrected = play(Some(crate::dsp::Stage::Convolver(conv.clone())));
+        assert_eq!(plain.len(), corrected.len(), "the chain must not resize");
+        assert_ne!(plain, corrected, "the convolver must process the output");
+        // A 0.5-gain-at-DC IR over a constant source settles below the input.
+        assert!(
+            corrected.iter().all(|&s| s.abs() <= 100_000 * 256),
+            "the corrected output must stay bounded"
+        );
+
+        // And it is declared: an active convolver is not a bit-perfect path.
+        let mut deck: Deck<BpSink, ConstDecoder, 1, Vec<f32>> = Deck::new(
+            BpSink {
+                rate: 44_100,
+                ch: 2,
+                format: INT24,
+                exclusive: true,
+                modifies: false,
+            },
+            Quality::Fast,
+        );
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(deck.decode_info().unwrap().bit_perfect());
+        deck.dsp_mut()
+            .push(crate::dsp::Stage::Convolver(conv.clone()));
+        let di = deck.decode_info().unwrap();
+        assert!(di.dsp_active);
+        assert!(!di.bit_perfect(), "room correction is not bit-perfect");
+        let mut kinds = [crate::dsp::StageKind::Eq; crate::dsp::MAX_STAGES];
+        assert_eq!(deck.dsp().active_kinds(&mut kinds), 1);
+        assert_eq!(kinds[0], crate::dsp::StageKind::Convolver);
+    }
+
+    /// A seek clears the stages' filter state: the pre-seek tail must not ring
+    /// into the landing point. (A gapless track swap deliberately does **not**
+    /// reset — the audio is continuous there, so the filters should carry.)
+    ///
+    /// Compared as "played-then-seeked vs immediately-seeked": both decks seek
+    /// to frame 0, so both have the de-click fade armed, the same resampler
+    /// state and the same decoder position. The *only* thing that can differ is
+    /// the DSP chain's biquad history — so the blocks match iff the seek reset
+    /// it.
+    #[test]
+    fn a_seek_resets_the_dsp_chain_state() {
+        let deck_with = |warmup: usize| {
+            let sink = MockSink {
+                rate: 48_000,
+                ch: 2,
+                written: Vec::new(),
+                last_volume: None,
+            };
+            let mut deck: Deck<_, _, 1> = Deck::new(sink, Quality::Fast);
+            deck.dsp_mut().push(eq_stage(true));
+            deck.load(RampDecoder {
+                ch: 2,
+                frames: 40_000,
+                pos: 0,
+                delay: 0,
+                playable: None,
+            })
+            .unwrap();
+            for _ in 0..warmup {
+                deck.pump().unwrap();
+            }
+            deck.seek(0).unwrap();
+            let before = deck.sink.written.len();
+            deck.pump().unwrap();
+            deck.sink.written[before..].to_vec()
+        };
+        // 8 blocks of real audio leave the biquads with substantial history.
+        let played_then_seeked = deck_with(8);
+        let seeked_immediately = deck_with(0);
+        assert!(
+            played_then_seeked.iter().any(|&s| s != 0),
+            "the compared block must contain real audio"
+        );
+        assert_eq!(
+            played_then_seeked, seeked_immediately,
+            "a seek must reset the chain, so the landing block cannot depend on \
+             what played before it"
+        );
+    }
+
+    // --- the bit-perfect verdict -----------------------------------------
+
+    /// A sink whose exclusivity, format and sample-modifying behaviour are all
+    /// configurable — the three device-side terms of the bit-perfect verdict.
+    struct BpSink {
+        rate: u32,
+        ch: usize,
+        format: SampleFormat,
+        exclusive: bool,
+        modifies: bool,
+    }
+    impl Sink for BpSink {
+        fn stream_info(&self) -> StreamInfo {
+            StreamInfo {
+                sample_rate: self.rate,
+                channels: self.ch as u16,
+                format: self.format,
+            }
+        }
+        fn exclusive(&self) -> bool {
+            self.exclusive
+        }
+        fn modifies_samples(&self) -> bool {
+            self.modifies
+        }
+        fn write(&mut self, _frames: &[i32]) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    /// A deck on an exclusive 24-bit sink at `rate`, playing a `bits`-deep,
+    /// `ch`-channel track at `track_rate` — the shape every term below perturbs
+    /// exactly one part of.
+    fn bp_deck(
+        rate: u32,
+        ch: usize,
+        format: SampleFormat,
+        exclusive: bool,
+        modifies: bool,
+    ) -> Deck<BpSink, ConstDecoder, 1> {
+        Deck::new(
+            BpSink {
+                rate,
+                ch,
+                format,
+                exclusive,
+                modifies,
+            },
+            Quality::Fast,
+        )
+    }
+
+    const INT24: SampleFormat = SampleFormat::Int { bits: 24 };
+
+    fn bp_track(bits: u8, rate: u32, ch: usize) -> ConstDecoder {
+        ConstDecoder {
+            rate,
+            ch,
+            bits,
+            value: 1000,
+            frames: 100,
+            pos: 0,
+        }
+    }
+
+    /// The headline case: an exclusive device at the track's own rate, unity
+    /// gain, no channel mapping, no sink-side DSP — bit-perfect.
+    #[test]
+    fn bit_perfect_when_exclusive_native_rate_and_untouched() {
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        let di = deck.decode_info().unwrap();
+        assert!(di.bit_perfect(), "{di:?}");
+        // A shallower source into a deeper device is still bit-perfect: the
+        // deck's canonical-24 normalization is an exact left shift.
+        deck.load(bp_track(16, 44_100, 2)).unwrap();
+        assert!(deck.decode_info().unwrap().bit_perfect());
+    }
+
+    /// Each term, perturbed one at a time. Every one of these is a real way to
+    /// stop being bit-perfect, and a UI that claims otherwise is lying to the
+    /// listener about their signal path.
+    #[test]
+    fn bit_perfect_is_false_for_every_thing_that_touches_the_samples() {
+        // Shared mode: the OS mixer is in the path.
+        let mut deck = bp_deck(44_100, 2, INT24, false, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "shared mode");
+
+        // Resampling (device rate ≠ track rate).
+        let mut deck = bp_deck(48_000, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "resampled");
+
+        // ReplayGain.
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load_with_gain(bp_track(24, 44_100, 2), -6.0).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "replaygain");
+
+        // Volume below unity (applied at the sink's output stage).
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        deck.set_volume(0.5);
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "volume");
+        deck.set_volume(1.0);
+        assert!(deck.decode_info().unwrap().bit_perfect(), "back to unity");
+
+        // Channel mapping: a 5.1 source folded to the stereo device, and a mono
+        // source upmixed to it.
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 6)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "downmixed");
+        let mut deck = bp_deck(44_100, 2, INT24, true, false);
+        deck.load(bp_track(24, 44_100, 1)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "mono upmix");
+
+        // A sink-side DSP decorator (the host's EQ sink) says so itself.
+        let mut deck = bp_deck(44_100, 2, INT24, true, true);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "sink DSP");
+
+        // A device narrower than the source: the sink truncates.
+        let mut deck = bp_deck(44_100, 2, SampleFormat::Int { bits: 16 }, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(!deck.decode_info().unwrap().bit_perfect(), "16-bit device");
+
+        // A source deeper than the canonical 24-bit pipeline: the deck itself
+        // scales it down, so even a 32-bit device cannot be handed it intact.
+        let mut deck = bp_deck(44_100, 2, SampleFormat::Int { bits: 32 }, true, false);
+        deck.load(bp_track(32, 44_100, 2)).unwrap();
+        assert!(
+            !deck.decode_info().unwrap().bit_perfect(),
+            "32-bit source through a 24-bit canonical pipeline"
+        );
+
+        // Nothing loaded: there is no signal path to call bit-perfect.
+        let deck = bp_deck(44_100, 2, INT24, true, false);
+        assert!(deck.decode_info().is_none());
+    }
+
+    /// **DoP is bit-perfect; decimated DSD is not.** A DoP path hands the DAC
+    /// the file's own 1-bit stream, repacked into 24-bit carrier words without
+    /// altering a sample, so an exclusive device at the carrier rate with no
+    /// gain, no resampling and no DSP really is delivering the file. A
+    /// *decimated* DSD source on the identical chain is a conversion and must
+    /// never claim otherwise.
+    #[test]
+    fn dop_is_bit_perfect_but_decimated_dsd_is_not() {
+        /// A stand-in for the two DSD adapters: PCM out, a DSD *source*, and
+        /// the passthrough flag the DoP framer sets.
+        struct DsdSource {
+            passthrough: bool,
+        }
+        impl Decoder for DsdSource {
+            fn stream_info(&self) -> StreamInfo {
+                StreamInfo {
+                    sample_rate: 176_400, // the DSD64 DoP carrier
+                    channels: 2,
+                    format: SampleFormat::Int { bits: 24 },
+                }
+            }
+            fn decode_into(&mut self, out: &mut [i32]) -> Result<usize, DecodeError> {
+                out.fill(0);
+                Ok(out.len())
+            }
+            fn source_format(&self) -> SampleFormat {
+                SampleFormat::Dsd {
+                    rate: crate::model::DsdRate::Dsd64,
+                }
+            }
+            fn dsd_passthrough(&self) -> bool {
+                self.passthrough
+            }
+        }
+        impl SeekableDecoder for DsdSource {
+            fn seek_to(&mut self, s: u64) -> Result<u64, DecodeError> {
+                Ok(s)
+            }
+            fn total_frames(&self) -> Option<u64> {
+                Some(10_000)
+            }
+        }
+
+        let verdict = |passthrough: bool| {
+            let mut deck: Deck<_, DsdSource, 1> = Deck::new(
+                BpSink {
+                    rate: 176_400, // the device opened at the carrier rate
+                    ch: 2,
+                    format: INT24,
+                    exclusive: true,
+                    modifies: false,
+                },
+                Quality::Fast,
+            );
+            deck.load(DsdSource { passthrough }).unwrap();
+            let di = deck.decode_info().unwrap();
+            (di.bit_perfect(), di.dsd_passthrough)
+        };
+        assert_eq!(
+            verdict(true),
+            (true, true),
+            "DoP on an exclusive device at the carrier rate is bit-perfect"
+        );
+        assert_eq!(
+            verdict(false),
+            (false, false),
+            "decimated DSD is a conversion, never bit-perfect"
+        );
+    }
+
+    /// A float device is not a reduction: a 24-bit integer sample is exact in
+    /// f32 (its mantissa holds 24 bits), so an exclusive float device is still
+    /// bit-perfect — but a 32-bit source is not exact in f32.
+    #[test]
+    fn bit_perfect_accounts_for_float_device_formats() {
+        let mut deck = bp_deck(44_100, 2, SampleFormat::Float { bits: 32 }, true, false);
+        deck.load(bp_track(24, 44_100, 2)).unwrap();
+        assert!(deck.decode_info().unwrap().bit_perfect(), "24-bit into f32");
+        deck.load(bp_track(32, 44_100, 2)).unwrap();
+        assert!(
+            !deck.decode_info().unwrap().bit_perfect(),
+            "32-bit source is not exact in f32 (nor in canonical 24)"
+        );
+    }
+
+    // --- per-track ReplayGain at the gapless boundary --------------------
+
+    /// A 1-channel 48 kHz deck (no resampling, so every output frame maps 1:1
+    /// to a source frame and the boundary index is exact) with PRELOAD = 1.
+    fn gapless_rg_deck() -> Deck<MockSink, ConstDecoder, 1> {
+        Deck::new(
+            MockSink {
+                rate: 48_000,
+                ch: 1,
+                written: Vec::new(),
+                last_volume: None,
+            },
+            Quality::Fast,
+        )
+    }
+
+    /// Two gapless tracks with **different** per-track gains must switch gain
+    /// exactly at the swap: the first track's samples all carry its own gain,
+    /// the second's all carry the second's, with no block-late smear in
+    /// between. Both tracks carry the same source value, so any difference in
+    /// the output is the gain and nothing else.
+    #[test]
+    fn per_track_replay_gain_switches_exactly_at_the_gapless_boundary() {
+        const FRAMES: u64 = 1_200;
+        let value = 10_000;
+        let base = value * 256; // 16-bit → canonical 24-bit
+        let mut deck = gapless_rg_deck();
+        // Track A at unity, track B at −6.0206 dB (×0.5).
+        deck.load_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        deck.preload_with_gain(const_dec(48_000, 1, value, FRAMES), -6.0206)
+            .unwrap();
+        let swaps = run(&mut deck);
+        assert_eq!(swaps, 1, "the preload must have swapped in");
+        let out = &deck.sink.written;
+        assert_eq!(out.len(), 2 * FRAMES as usize, "both tracks played in full");
+
+        let boundary = FRAMES as usize;
+        for (i, &s) in out[..boundary].iter().enumerate() {
+            assert_eq!(s, base, "track A must be unity at frame {i}");
+        }
+        for (i, &s) in out[boundary..].iter().enumerate() {
+            assert!(
+                (s - base / 2).abs() <= 3,
+                "track B must be halved at frame {i}: {s} vs {}",
+                base / 2
+            );
+        }
+    }
+
+    /// The inverse direction (attenuated → unity), so the test can't pass by
+    /// some gain merely decaying. Also proves the gain is not one block late:
+    /// the very first sample after the boundary is already at the new gain.
+    #[test]
+    fn per_track_replay_gain_switches_up_at_the_boundary_too() {
+        const FRAMES: u64 = 1_200;
+        let value = 10_000;
+        let base = value * 256;
+        let mut deck = gapless_rg_deck();
+        // Set the deck-wide gain to a third value first, so neither track's
+        // level can be reached by inheriting the default: if either explicit
+        // gain were dropped, the output would be at −20 dB instead.
+        deck.set_replay_gain(-20.0);
+        deck.load_with_gain(const_dec(48_000, 1, value, FRAMES), -6.0206)
+            .unwrap();
+        deck.preload_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        run(&mut deck);
+        let out = &deck.sink.written;
+        let boundary = FRAMES as usize;
+        assert!(
+            (out[boundary - 1] - base / 2).abs() <= 3,
+            "last sample of track A is still attenuated: {}",
+            out[boundary - 1]
+        );
+        assert_eq!(
+            out[boundary], base,
+            "first sample of track B is already at unity"
+        );
+    }
+
+    /// A per-track 0 dB gain stays a bit-identical passthrough — the gapless
+    /// concatenation of two unity tracks must be sample-for-sample what no
+    /// gain at all produces (an `rg_linear` of exactly 1.0, not 0.99999994).
+    #[test]
+    fn per_track_unity_gain_is_bit_identical_across_a_swap() {
+        let play = |with_gain: bool| {
+            let mut deck = gapless_rg_deck();
+            if with_gain {
+                deck.load_with_gain(const_dec(48_000, 1, 12_345, 600), 0.0)
+                    .unwrap();
+                deck.preload_with_gain(const_dec(48_000, 1, 12_345, 600), 0.0)
+                    .unwrap();
+            } else {
+                deck.load(const_dec(48_000, 1, 12_345, 600)).unwrap();
+                deck.preload(const_dec(48_000, 1, 12_345, 600)).unwrap();
+            }
+            run(&mut deck);
+            deck.sink.written
+        };
+        assert_eq!(play(true), play(false));
+        assert!(play(true).iter().all(|&s| s == 12_345 * 256));
+    }
+
+    /// `set_replay_gain` stays deck-wide, as it was before per-track gains:
+    /// it sets the gain for tracks loaded later **and** retargets the current
+    /// track and every staged preload — the "user changed mode/preamp and the
+    /// driver has no per-track figure" path, which must take effect live
+    /// rather than at the next boundary.
+    #[test]
+    fn set_replay_gain_retargets_the_current_track_and_preloads() {
+        const FRAMES: u64 = 1_200;
+        let value = 10_000;
+        let base = value * 256;
+        let mut deck = gapless_rg_deck();
+        deck.load_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        deck.preload_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        // Before any audio is produced, the user drops the preamp by 6 dB.
+        deck.set_replay_gain(-6.0206);
+        assert!((deck.replay_gain_db() - -6.0206).abs() < 1e-6);
+        run(&mut deck);
+        let out = &deck.sink.written;
+        assert_eq!(out.len(), 2 * FRAMES as usize);
+        for (i, &s) in out.iter().enumerate() {
+            assert!(
+                (s - base / 2).abs() <= 3,
+                "both tracks must take the deck-wide gain at frame {i}: {s}"
+            );
+        }
+    }
+
+    /// The per-slot live update: when the mode changes mid-track, the driver
+    /// recomputes each track's own gain (its tags differ), so it must be able
+    /// to retarget the current track and each preload *individually*.
+    #[test]
+    fn per_slot_replay_gain_can_be_updated_live() {
+        const FRAMES: u64 = 1_200;
+        let value = 10_000;
+        let base = value * 256;
+        let mut deck = gapless_rg_deck();
+        deck.load_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        deck.preload_with_gain(const_dec(48_000, 1, value, FRAMES), 0.0)
+            .unwrap();
+        // Album mode: this track −6.0206 dB, the next −20 dB.
+        deck.set_current_replay_gain(-6.0206);
+        assert!(deck.set_preload_replay_gain(0, -20.0));
+        // There is no second preload slot to retarget.
+        assert!(!deck.set_preload_replay_gain(1, -20.0));
+        run(&mut deck);
+        let out = &deck.sink.written;
+        let boundary = FRAMES as usize;
+        assert!(
+            (out[boundary - 1] - base / 2).abs() <= 3,
+            "current track took its new gain: {}",
+            out[boundary - 1]
+        );
+        assert!(
+            (out[boundary] - base / 10).abs() <= 3,
+            "the preload took its own new gain: {}",
+            out[boundary]
+        );
+    }
+
+    /// A plain `load`/`preload` (no explicit gain) inherits whatever
+    /// `set_replay_gain` last set — the pre-per-track behaviour every existing
+    /// caller relies on.
+    #[test]
+    fn load_without_a_gain_inherits_the_deck_gain() {
+        const FRAMES: u64 = 600;
+        let value = 10_000;
+        let base = value * 256;
+        let mut deck = gapless_rg_deck();
+        deck.set_replay_gain(-6.0206);
+        deck.load(const_dec(48_000, 1, value, FRAMES)).unwrap();
+        deck.preload(const_dec(48_000, 1, value, FRAMES)).unwrap();
+        run(&mut deck);
+        for &s in &deck.sink.written {
+            assert!((s - base / 2).abs() <= 3, "inherited deck gain: {s}");
+        }
+    }
+
+    /// Per-track gains are clamped like the deck-wide one, and reported back.
+    #[test]
+    fn per_track_gain_is_clamped_and_reported() {
+        let mut deck = gapless_rg_deck();
+        deck.load_with_gain(const_dec(48_000, 1, 100, 100), 1000.0)
+            .unwrap();
+        assert_eq!(deck.replay_gain_db(), RG_MAX_DB);
+        deck.set_current_replay_gain(-1000.0);
+        assert_eq!(deck.replay_gain_db(), RG_MIN_DB);
+        // With no track loaded, the reported gain falls back to the deck's own.
+        deck.stop();
+        deck.set_replay_gain(-3.0);
+        assert_eq!(deck.replay_gain_db(), -3.0);
     }
 
     #[test]

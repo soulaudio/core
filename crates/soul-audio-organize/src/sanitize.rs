@@ -12,6 +12,49 @@
 
 pub(crate) use soul_audio_index::names::{sanitize_file_name, sanitize_segment};
 
+/// Windows-illegal filename characters, replaced with `_` when sanitizing a
+/// source file's extension. The segment/file-name sanitizers themselves live in
+/// `soul_audio_index::names`; the extension is sanitized here because it is the
+/// one destination path component taken from the source file name rather than a
+/// template.
+const ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+/// Sanitize a file **extension** taken from a source file name, returning
+/// `None` when nothing usable is left (so the caller appends no `.` at all).
+///
+/// The extension is the one part of a destination path that does **not** come
+/// from a template, so it is the one part the segment sanitizers never saw: it
+/// is whatever the source file happened to be called. A name that is perfectly
+/// legal on Linux — `track.a:b`, `track.a\x01b`, or `track.` (whose extension
+/// is the empty string) — would otherwise be appended verbatim and produce a
+/// destination component that NTFS or the DAP's FAT card cannot hold, which
+/// breaks this module's whole promise of one layout that works on every body.
+///
+/// `track.` is the sharper case: appending an empty extension leaves a trailing
+/// dot, which Windows silently strips — so the planned path and the path that
+/// actually appears on disk differ, and a collision the planner thought it had
+/// resolved can reappear. The segment sanitizers already trim trailing dots for
+/// exactly this reason; this keeps the append from putting one back.
+///
+/// Legitimate extensions (`flac`, `mp3`, `M4A`) pass through untouched, case
+/// preserved.
+pub(crate) fn sanitize_extension(ext: &str) -> Option<String> {
+    let replaced: String = ext
+        .chars()
+        .map(|c| {
+            if ILLEGAL.contains(&c) || matches!(c, '\u{0}'..='\u{1f}') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced
+        .trim_start_matches(' ')
+        .trim_end_matches([' ', '.']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{sanitize_file_name, sanitize_segment};

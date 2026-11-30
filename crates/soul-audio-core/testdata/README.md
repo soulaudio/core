@@ -41,6 +41,75 @@ not here — these are minimal decode-correctness vectors.
   only via `open_seekable()` (the forward-only `open()` returns `Unsupported`
   because `moov` follows `mdat`). Golden in `tests/decode.rs`.
 
+## WavPack (hi-res blocks — issue #170)
+
+All four are self-encoded from a 997 Hz sine, and all four exist because of the
+**block size** they carry rather than their audio. ffmpeg's WavPack encoder
+picks roughly half a second per block, so at 192 kHz its blocks hold 96 000
+interleaved samples — past the 65 536-slot staging/output split point the
+decoder used to apply to every sub-block. Goldens are ffmpeg's own decode of the
+same stream (`-f s16le`), so lossless is checked against another implementation.
+
+- `tone-wv-192k-stereo.wv` / `.ref.pcm` — 192 kHz stereo, first block 48 000
+  frames × 2 channels = 96 000 slots.
+- `tone-wv-192k-mono.wv` / `.ref.pcm` — 192 kHz mono, first block 96 000 frames
+  × 1 channel. Mono blocks are twice as long in frames for the same slot count,
+  which is why the old bound bit mono only above 96 kHz while stereo broke above
+  48 kHz. Both goldens in `tests/wavpack_hires.rs`.
+
+  ```sh
+  ffmpeg -f lavfi -i "sine=frequency=997:sample_rate=192000:duration=0.26" \
+         -af "aformat=channel_layouts=stereo" -c:a wavpack -sample_fmt s16p \
+         tone-wv-192k-stereo.wv
+  ffmpeg -i tone-wv-192k-stereo.wv -f s16le -c:a pcm_s16le tone-wv-192k-stereo.ref.pcm
+  ```
+
+  `-sample_fmt s16p` is load-bearing: ffmpeg's wavpack encoder accepts only
+  **planar** formats, and passing `s16` makes every stereo encode fail. (A seek
+  corpus generated with `-sample_fmt s16` was silently mono-only; see the note in
+  `tests/seek_corpus.rs`.) The mono file is the same command with
+  `channel_layouts=mono` and `duration=0.55`.
+
+- `tone-wv-quad-bigblock.wv` — 4-channel, 48 kHz, sub-blocks of **40 000 frames**
+  (80 000 slots for the stereo pair). The multichannel path assembles its output
+  *above* the split and stages sub-blocks below it, so a sub-block this large
+  must be declined rather than staged past the split — without that guard the
+  decoder indexes out of the staging region and panics. Encoders left alone do
+  not choose block sizes like this (ffmpeg halves them for 5.1), so it takes the
+  reference CLI's explicit `--blocksize` to produce one:
+
+  ```sh
+  ffmpeg -f lavfi -i "sine=frequency=997:sample_rate=48000:duration=2.0" \
+         -af "aformat=channel_layouts=quad" -c:a pcm_s16le quad.wav
+  wavpack --blocksize=40000 -q -o tone-wv-quad-bigblock.wv quad.wav
+  ```
+
+  No golden: the decoder is expected to return `Unsupported` for it, and the test
+  asserts that it does so cleanly. Note `wavpack` writes only to its `-o`
+  argument and prompts on an existing file — `rm -f` the target first rather than
+  reaching for `-y` next to a positional path.
+
+- `tone-wv-false-stereo-bigblock.wv` / `.ref.pcm` — a stereo stream whose two
+  channels are **identical**, which makes the reference encoder mark every block
+  `FLAG_FALSE_STEREO`: one channel is stored and duplicated to two at decode
+  time. With `--blocksize=40000` the first block decodes 40 000 samples and
+  *writes* 80 000, and bounding on the decoded count was an out-of-bounds index
+  rather than a declined file (a panic on the DAP, where the staging buffer is
+  exactly 65 536).
+
+  ```sh
+  ffmpeg -f lavfi -i "sine=frequency=997:sample_rate=48000:duration=1.5" \
+         -af "aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0" \
+         -c:a pcm_s16le fs.wav
+  wavpack --blocksize=40000 -q -o tone-wv-false-stereo-bigblock.wv fs.wav
+  ffmpeg -i tone-wv-false-stereo-bigblock.wv -f s16le -c:a pcm_s16le \
+         tone-wv-false-stereo-bigblock.ref.pcm
+  ```
+
+  The golden currently backs an **`#[ignore]`d failing test**: false-stereo
+  blocks decode to the wrong values (#183), which writing the bound test is what
+  turned up. Keep both files — they are that bug's reproduction.
+
 ## AAC-LC
 
 - `aac.m4a` / `aac.m4a.ref.pcm` — an ffmpeg-encoded AAC-LC stream in an

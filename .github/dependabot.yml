@@ -10,6 +10,24 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
+    ignore:
+      # `coreaudio-rs` is deliberately pinned to the 0.11 line **cpal depends
+      # on**, so the graph carries one copy of the CoreAudio bindings (see the
+      # comment on the dependency in `crates/soul-audio-desktop/Cargo.toml`).
+      #
+      # 0.12+ replaced the `coreaudio-sys` bindgen bindings with the `objc2-*`
+      # crates, so moving ahead of cpal means two independent binding stacks
+      # linked into one binary — exactly what the pin exists to prevent — plus
+      # porting the exclusive-output path (hog mode, nominal-rate switching,
+      # physical-format selection) across an API break, on code whose failure
+      # mode is a silently non-bit-perfect stream. #128 did that bump and broke
+      # every macOS job.
+      #
+      # So: no major bumps here until cpal itself moves, at which point this
+      # entry comes out and both move together. Patch/minor updates inside the
+      # pinned line still come through.
+      - dependency-name: "coreaudio-rs"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: "/"

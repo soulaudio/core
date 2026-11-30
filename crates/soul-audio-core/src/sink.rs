@@ -48,6 +48,22 @@ pub trait Sink {
     fn exclusive(&self) -> bool {
         false
     }
+    /// Whether this sink **alters the samples** it is handed before they reach
+    /// the device — a DSP decorator (EQ, crossfeed, convolution) wrapping
+    /// another sink, as the desktop host's does. Default `false`: a plain
+    /// device sink passes the deck's block through untouched.
+    ///
+    /// The deck cannot see past its sink, so a decorator that is processing has
+    /// to say so itself; this is the term
+    /// [`DecodeInfo::bit_perfect`](crate::deck::DecodeInfo::bit_perfect) uses
+    /// to avoid claiming a bit-perfect path through an active DSP stage. A
+    /// decorator that is *bypassed* (a bit-exact passthrough) should report
+    /// `false` — the claim is about what it does to the audio, not about
+    /// whether it is in the chain.
+    fn modifies_samples(&self) -> bool {
+        false
+    }
+
     /// Write **all** of `frames` (interleaved `i32`, length = frame count ×
     /// channels), blocking as needed for buffer space. Returns on completion.
     ///
@@ -78,6 +94,15 @@ pub trait Sink {
     /// Set output volume 0.0..=1.0. A sink that applies gain at its output stage
     /// (e.g. a device callback) overrides this so changes are heard immediately;
     /// the default is a no-op for sinks without an output-side gain.
+    ///
+    /// An implementation **must ignore a `NaN`** (an infinity is fine to clamp:
+    /// `+inf` → 1.0 is unambiguous). `f32::clamp` does not help for the NaN —
+    /// it returns `NaN` for a `NaN` input — and a NaN gain is not a transient
+    /// glitch: a smoothed gain (`cur += (target - cur) * k`) stays
+    /// NaN for the life of the stream once it has seen one, so a later sane
+    /// volume cannot recover the audio. [`Deck::set_volume`](crate::Deck::set_volume)
+    /// already refuses such a request, so this is the guard for a host that
+    /// drives a sink directly.
     fn set_volume(&mut self, volume: f32) {
         let _ = volume;
     }

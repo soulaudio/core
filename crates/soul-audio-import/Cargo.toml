@@ -15,6 +15,9 @@ soul-audio-core = { path = "../soul-audio-core" }
 soul-audio-catalog = { path = "../soul-audio-catalog" }
 soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
 soul-audio-tags = { path = "../soul-audio-tags", features = ["std"] }
+# The `.cue` parser: a single-file album is expanded into its tracks at scan
+# time (`cue::expand`), each carrying its slice of the shared audio file.
+soul-audio-playlist = { path = "../soul-audio-playlist" }
 embedded-io-adapters = { workspace = true, features = ["std"] }
 embedded-io = { workspace = true }
 # XXH3-64 for audio / side-file content keys. MIT (xxhash-rust is BSL-1.0, not
