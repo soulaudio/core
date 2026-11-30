@@ -115,6 +115,11 @@ use soul_audio_repository::{CachedSource, IndexReader, Repository};
 mod persist;
 pub use persist::{NoopPersister, ScanStatePersister};
 
+mod store;
+pub use store::{
+    CommittedRoot, LibraryStore, RelinkOutcome, RescanOutcome, StoreGhost, StoreWriteError,
+};
+
 /// Owning, in-memory `.soulidx` bytes for one source. Cloned (`Arc`) into each
 /// reader's `Cursor`.
 pub type IndexBlob = Arc<[u8]>;
