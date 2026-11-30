@@ -124,6 +124,19 @@ fn reader_for(blob: IndexBlob) -> MemReader {
     IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob))))
 }
 
+/// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
+/// check a baked blob's version without constructing a reader themselves.
+#[must_use]
+pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
+    reader_for(blob.clone()).format_version()
+}
+
+/// Whether `blob` is the current `.soulidx` format version.
+#[must_use]
+pub fn index_is_current(blob: &IndexBlob) -> bool {
+    reader_for(blob.clone()).is_current()
+}
+
 /// The result of [`Library::locate`]: which source a track belongs to and its
 /// path relative to that source's root, e.g. for a remote source, whose
 /// "root" isn't a real local directory, the relative path (not an absolute
@@ -670,6 +683,20 @@ mod tests {
     fn blob(n: u32, seed: u64) -> IndexBlob {
         let input = soul_audio_index::build::synth::synth(n, seed, false);
         soul_audio_index::build::write_index(&input).unwrap().into()
+    }
+
+    #[test]
+    fn index_format_version_and_is_current_read_a_baked_blob_without_a_reader() {
+        let blob = blob(2, 7);
+        assert!(index_format_version(&blob).is_some());
+        assert!(index_is_current(&blob));
+    }
+
+    #[test]
+    fn index_format_version_and_is_current_read_an_empty_index_blob() {
+        let bytes: IndexBlob = soul_audio_import::empty_index().unwrap().into();
+        assert!(index_format_version(&bytes).is_some());
+        assert!(index_is_current(&bytes));
     }
 
     #[test]
