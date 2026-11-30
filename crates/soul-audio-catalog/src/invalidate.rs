@@ -6,7 +6,7 @@ pub trait Invalidate {
     fn invalidate_range(&mut self, lo: u64, hi: u64);
 }
 
-/// A [`Catalog`] that can also have its caches invalidated. The member type of
+/// A [`Catalog`](crate::Catalog) that can also have its caches invalidated. The member type of
 /// `MultiCatalog`. `as_catalog` is an explicit upcast to `&dyn Catalog`
 /// (MSRV 1.85 has no trait upcasting).
 pub trait CatalogInvalidate: crate::Catalog + Invalidate {
