@@ -806,6 +806,12 @@ pub fn bake_input(input: &CatalogInput) -> std::io::Result<Vec<u8>> {
     Ok(soul_audio_index::build::write_index(input)?)
 }
 
+/// Bake an EMPTY `.soulidx` (zero tracks) to index bytes — the `CatalogInput::default()`
+/// case of [`bake_input`]. For callers that need a valid empty index without scanning.
+pub fn empty_index() -> std::io::Result<Vec<u8>> {
+    bake_input(&soul_audio_index::build::CatalogInput::default())
+}
+
 #[cfg(test)]
 mod bake_input_tests {
     use super::*;
@@ -843,6 +849,14 @@ mod bake_input_tests {
         assert_eq!(rdr.track_count(), 2, "both fixtures baked into the index");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_index_bakes_a_valid_zero_track_index() {
+        let bytes = empty_index().expect("empty_index");
+
+        let rdr = soul_audio_index::IndexReader::new(soul_audio_core::SliceSource::new(&bytes));
+        assert_eq!(rdr.track_count(), 0, "empty_index bakes zero tracks");
     }
 }
 
