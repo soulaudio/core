@@ -13,6 +13,15 @@ use twox_hash::XxHash3_64;
 /// Bit 63 set: the key is the first 8 bytes of the FLAC STREAMINFO MD5.
 pub const KIND_FLAC_MD5: u64 = 1 << 63;
 
+/// Upper bound on how many audio bytes the MD5-less fallback hashes per file.
+/// Without this, a scan of many large MD5-less files (e.g. FLACs encoded with
+/// no STREAMINFO MD5) reads every file's whole audio stream — tens of GB over a
+/// large library, an I/O-bound first scan that looks hung. The first
+/// `KEY_SPAN` bytes of compressed audio, folded with the total audio span (so a
+/// shared leading prefix plus a different length still keys apart), uniquely
+/// identify a track in practice and stay stable across a retag.
+const KEY_SPAN: u64 = 1 << 20; // 1 MiB
+
 pub(crate) fn key_from_md5(md5: &[u8; 16]) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&md5[..8]);
@@ -49,19 +58,37 @@ pub(crate) fn audio_key<S: SeekSource>(src: &mut S, len: u64, facts: &StreamFact
     if found.is_err() || regions.is_empty() {
         return 0;
     }
+    hash_audio_regions_capped(&mut src, &regions)
+}
+
+/// Hash a track's audio into a 63-bit key, reading **at most [`KEY_SPAN`] bytes**
+/// so the cost is O(1) per file rather than O(file size). The total audio span
+/// is folded in first, so two tracks that share a leading prefix (a common intro
+/// or silence) but differ in length still key apart. A track whose audio is
+/// `<= KEY_SPAN` is hashed in full (only the leading span write is added vs. the
+/// pre-cap key). Returns `0` on a seek/read error (treated as "no key").
+fn hash_audio_regions_capped<S: Read + Seek>(src: &mut S, regions: &[(u64, u64)]) -> u64 {
     let mut h = XxHash3_64::with_seed(0);
+    let total_span: u64 = regions.iter().map(|(_, l)| *l).sum();
+    h.write(&total_span.to_le_bytes());
     let mut buf = vec![0u8; 1 << 18];
-    for (off, mut left) in regions {
+    let mut budget = KEY_SPAN;
+    'regions: for &(off, mut left) in regions {
         if src.seek(SeekFrom::Start(off)).is_err() {
             return 0;
         }
         while left > 0 {
-            let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+            if budget == 0 {
+                break 'regions;
+            }
+            let want = left.min(budget);
+            let n = usize::try_from(want).map_or(buf.len(), |l| l.min(buf.len()));
             if src.read_exact(&mut buf[..n]).is_err() {
                 return 0;
             }
             h.write(&buf[..n]);
             left -= n as u64;
+            budget -= n as u64;
         }
     }
     nonzero(h.finish() & !KIND_FLAC_MD5)
@@ -250,5 +277,36 @@ mod tests {
         let mut m = [0u8; 16];
         m[7] = 1;
         assert_eq!(key_from_md5(&m), KIND_FLAC_MD5 | 1);
+    }
+
+    #[test]
+    fn audio_key_hash_caps_the_read_and_folds_the_total_span() {
+        let span = KEY_SPAN as usize;
+        // Two sources identical for the first KEY_SPAN bytes, differing after.
+        let a: Vec<u8> = (0..2 * span).map(|i| (i % 251) as u8).collect();
+        let mut b = a.clone();
+        for x in b[span..].iter_mut() {
+            *x ^= 0xFF;
+        }
+        let whole = [(0u64, (2 * span) as u64)];
+        let ka = hash_audio_regions_capped(&mut SliceSource::new(&a), &whole);
+        let kb = hash_audio_regions_capped(&mut SliceSource::new(&b), &whole);
+        assert_ne!(ka, 0);
+        assert_eq!(ka, kb, "bytes past KEY_SPAN must not affect the key (cap)");
+        assert_eq!(ka & KIND_FLAC_MD5, 0, "never the FLAC-MD5 kind");
+
+        // Same leading prefix but a different total span keys apart.
+        let longer: Vec<u8> = (0..2 * span + 64).map(|i| (i % 251) as u8).collect();
+        let whole_longer = [(0u64, (2 * span + 64) as u64)];
+        let kc = hash_audio_regions_capped(&mut SliceSource::new(&longer), &whole_longer);
+        assert_ne!(ka, kc, "the total audio span is folded into the key");
+
+        // A sub-cap region is hashed in full and is deterministic.
+        let small = vec![1u8, 2, 3, 4, 5];
+        let rs = [(0u64, 5u64)];
+        assert_eq!(
+            hash_audio_regions_capped(&mut SliceSource::new(&small), &rs),
+            hash_audio_regions_capped(&mut SliceSource::new(&small), &rs),
+        );
     }
 }
