@@ -462,8 +462,15 @@ impl LibraryStore {
             .iter()
             .position(|s| s.root.as_path() == root)
             .ok_or_else(|| StoreWriteError::UnknownRoot(root.to_path_buf()))?;
+        if uids.is_empty() {
+            return Ok(0);
+        }
         let mut cache = self.sources[idx].cache.clone();
         let count = soul_audio_import::purge_ghosts(&mut cache, uids);
+        if count == 0 {
+            // Nothing matched: no identity change, so no persist (matches the host).
+            return Ok(0);
+        }
         persister
             .persist_identity(root, cache.identity())
             .map_err(|e| StoreWriteError::NotSaved(e.to_string()))?;
@@ -527,6 +534,19 @@ impl LibraryStore {
         self.sources[idx].source_uid = rs.source_uid;
         self.sources[idx].bytes = Some(rs.bytes);
         self.rebuild();
+        // The relinked track must resolve in the republished snapshot: a source
+        // that is not currently published rebakes its bytes but stays out of the
+        // aggregate, so the relink would not actually be visible.
+        let relinked = soul_audio_catalog::TrackRef {
+            source_uid: self.sources[idx].source_uid,
+            uid: ghost_uid,
+        };
+        if self
+            .snapshot
+            .read(|repo| repo.catalog().resolve_persistent(relinked).is_none())
+        {
+            return Err(StoreWriteError::NotPublished);
+        }
         Ok(RelinkOutcome {
             uid: ghost_uid,
             displaced,
