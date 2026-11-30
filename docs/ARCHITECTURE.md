@@ -108,10 +108,10 @@ build.
 
 | Tier | Constraint | Members |
 | --- | --- | --- |
-| **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-loudness` |
+| **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-repository` (sanctioned caching read layer over the index), `soul-audio-loudness` |
 | **T1 — no_std + alloc** | `no_std`; may use `alloc`; no `std`-only dep; deps ⊆ {`embedded-io`, `libm`} ∪ T0 ∪ T1 (+ `serde` behind an **optional** feature, off by default — keeps the no-default surface within the set) | `soul-audio-queue`, `soul-audio-engine`, `soul-audio-control`, `soul-audio-eq` (RBJ EQ design; no-alloc + `libm`), `soul-audio-dsp` (DSP-chain + audio-profile model; optional serde exchange format), `soul-audio-playlist` (editable playlist model + durable track locators + cover selection; DAP-reusable) |
 | **Firmware** | `no_std` binary; may depend on T0/T1 + embedded HAL; **never** a std-adapter | `soul-audio-firmware` |
-| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-service`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
+| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-service`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`, `soul-audio-library`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
 | **Tests** | may depend on anything; nothing depends on it | `architecture-tests` |
 
 > `soul-audio-index`'s **`build` feature is `std`** (the baker); its default
@@ -163,6 +163,8 @@ gate. Adding a crate or a dep that violates these fails CI.
 | The reader path never allocates | `no_alloc.rs` (counting `GlobalAlloc` probe) |
 | Every crate is classified; deps flow one way; no_std tiers carry no std dep; firmware excludes std adapters | `tiers.rs` (manifest-driven, `cargo_metadata`) |
 | Core/catalog/index stay lean (exact allowlists) | `layering.rs` |
+| The card index is reached only through the repository or internal bakers (no direct-dep bypass) | `layering.rs` (`index_is_only_reached_through_the_repository_or_internal_bakers`) |
+| Raw reader construction (`IndexReader::new`/`CachedSource::new`) is sealed to repository/library/index — closes the symbol-level escape hatch the dep-edge tests above can't see (e.g. via `soul-audio-repository`'s public re-export) | `sealed_reader.rs` |
 | `.soulidx` round-trips (bake → read) | `soul-audio-index/tests/roundtrip.rs` |
 | `.soulidx` v9 optional sections, segments and limits round-trip | `soul-audio-index/tests/{roundtrip,v9_sections,segments,bake_stream}.rs` |
 | Desktop pipeline (scan → bake → read) | `soul-audio-import/tests/` |
