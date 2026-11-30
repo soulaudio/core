@@ -50,11 +50,10 @@ struct SourceState {
 pub struct LibraryStore {
     sources: Vec<SourceState>,
     snapshot: Arc<Library>,
-    /// The audio-key -> loudness stamps a rescan carries forward into the next
-    /// bake (mirrors `Library::scan_many_incremental`'s `loudness` parameter).
-    /// Written here starting with the rescan write method (a later task); not
-    /// yet read by this skeleton.
-    #[allow(dead_code)]
+    /// The audio-key -> loudness stamps the last [`rescan`](Self::rescan) carried
+    /// into its bake (mirrors `Library::scan_many_incremental`'s `loudness`
+    /// parameter). Retained so a [`relink`](Self::relink) rebake restamps loudness
+    /// without the caller re-threading it.
     last_loudness: Arc<HashMap<u64, LoudnessRec>>,
 }
 
@@ -426,6 +425,8 @@ impl LibraryStore {
                 .position(|r| r == &s.root)
                 .unwrap_or(usize::MAX)
         });
+        // Retain this rescan's loudness so a later relink rebake restamps it.
+        self.last_loudness = Arc::new(loudness.clone());
         self.rebuild();
 
         Ok(RescanOutcome {
@@ -437,6 +438,99 @@ impl LibraryStore {
             truncate_marks,
             metadata,
             stale: false,
+        })
+    }
+
+    /// Forget the ghosts `uids` in `root`: mutate the retained [`ScanCache`],
+    /// persist the shrunken identity, roll back on a persist failure. This does
+    /// NOT rebake or republish - ghosts are served from the cache, not the baked
+    /// bytes, so the snapshot is unaffected (the baked index still carries the
+    /// ghost row until the next rescan). Returns how many ghosts were removed.
+    ///
+    /// # Errors
+    /// [`StoreWriteError::UnknownRoot`] if `root` is not a configured source;
+    /// [`StoreWriteError::NotSaved`] if persisting the edited identity failed
+    /// (the cache is left unchanged).
+    pub fn purge_ghosts(
+        &mut self,
+        root: &Path,
+        uids: &[u32],
+        persister: &dyn ScanStatePersister,
+    ) -> Result<usize, StoreWriteError> {
+        let idx = self
+            .sources
+            .iter()
+            .position(|s| s.root.as_path() == root)
+            .ok_or_else(|| StoreWriteError::UnknownRoot(root.to_path_buf()))?;
+        let mut cache = self.sources[idx].cache.clone();
+        let count = soul_audio_import::purge_ghosts(&mut cache, uids);
+        persister
+            .persist_identity(root, cache.identity())
+            .map_err(|e| StoreWriteError::NotSaved(e.to_string()))?;
+        self.sources[idx].cache = cache;
+        Ok(count)
+    }
+
+    /// Give the live track at `path` the identity of ghost `ghost_uid` (a
+    /// move/rename the scan could not match on its own): mutate the retained
+    /// [`ScanCache`], persist (rolling back on failure), rebake just this source
+    /// from the edited cache, and rebuild the snapshot. The caller must already
+    /// have scanned `path` into the source (it must be a live track).
+    ///
+    /// # Errors
+    /// [`StoreWriteError::UnknownRoot`] if `root` is not a configured source;
+    /// `UnknownGhost`/`UnknownPath`/`UidInUse` from the relink itself;
+    /// [`StoreWriteError::NotSaved`] on a persist failure (cache unchanged);
+    /// [`StoreWriteError::NotPublished`] if the rebaked snapshot does not resolve
+    /// `path` (e.g. the source is not currently published).
+    pub fn relink(
+        &mut self,
+        root: &Path,
+        ghost_uid: u32,
+        path: &Path,
+        persister: &dyn ScanStatePersister,
+    ) -> Result<RelinkOutcome, StoreWriteError> {
+        let idx = self
+            .sources
+            .iter()
+            .position(|s| s.root.as_path() == root)
+            .ok_or_else(|| StoreWriteError::UnknownRoot(root.to_path_buf()))?;
+        let mut cache = self.sources[idx].cache.clone();
+        let displaced =
+            soul_audio_import::relink(&mut cache, ghost_uid, path).map_err(|e| match e {
+                soul_audio_import::RelinkError::UnknownGhost(u) => StoreWriteError::UnknownGhost(u),
+                soul_audio_import::RelinkError::UnknownPath(p) => StoreWriteError::UnknownPath(p),
+                soul_audio_import::RelinkError::UidInUse(p) => StoreWriteError::UidInUse(p),
+            })?;
+        persister
+            .persist_identity(root, cache.identity())
+            .map_err(|e| StoreWriteError::NotSaved(e.to_string()))?;
+        // Rebake just this source from the edited cache (the identity is already
+        // durable, so the bake's own persist is a no-op success).
+        let loudness = Arc::clone(&self.last_loudness);
+        let roots = [root.to_path_buf()];
+        let build = Library::scan_many_incremental(
+            &roots,
+            std::slice::from_ref(&cache),
+            1,
+            &AtomicUsize::new(0),
+            &mut |_| {},
+            &loudness,
+        )
+        .map_err(|e| StoreWriteError::NotSaved(e.to_string()))?;
+        let rs = build
+            .roots
+            .into_iter()
+            .next()
+            .ok_or(StoreWriteError::NotPublished)?;
+        self.sources[idx].cache = rs.cache;
+        self.sources[idx].source_uid = rs.source_uid;
+        self.sources[idx].bytes = Some(rs.bytes);
+        self.rebuild();
+        Ok(RelinkOutcome {
+            uid: ghost_uid,
+            displaced,
+            snapshot: self.snapshot.clone(),
         })
     }
 }
@@ -895,5 +989,134 @@ mod tests {
         assert!(Arc::ptr_eq(&out.snapshot, &snapshot_before));
         assert!(Arc::ptr_eq(&store.snapshot(), &snapshot_before));
         assert_eq!(store.source_bytes(), bytes_before);
+    }
+
+    // --- purge_ghosts / relink ------------------------------------------
+
+    /// Scan `root` once, then delete `gone` and rescan so `gone` becomes a
+    /// ghost. Returns the store and the ghost's uid.
+    fn store_with_a_ghost(root: &Path, gone: &str) -> (LibraryStore, u32) {
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.to_path_buf()];
+        let conf = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        let run = |store: &mut LibraryStore| {
+            store
+                .rescan(
+                    &to_scan,
+                    &conf,
+                    None,
+                    &HashMap::new(),
+                    1,
+                    &target,
+                    &mut |_| {},
+                    &|| true,
+                    &RecordingPersister::default(),
+                )
+                .unwrap();
+        };
+        run(&mut store);
+        std::fs::remove_file(root.join(gone)).unwrap();
+        run(&mut store);
+        let uid = store.ghosts().first().expect("a ghost appeared").ghost.uid;
+        (store, uid)
+    }
+
+    #[test]
+    fn purge_ghosts_removes_the_ghost_and_persists() {
+        let root = tmpdir("purge_root");
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 44_100)).unwrap();
+        let (mut store, ghost_uid) = store_with_a_ghost(&root, "gone.wav");
+        assert_eq!(store.ghosts().len(), 1);
+
+        let persister = RecordingPersister::default();
+        let n = store.purge_ghosts(&root, &[ghost_uid], &persister).unwrap();
+        assert_eq!(n, 1);
+        assert!(store.ghosts().is_empty());
+        assert_eq!(persister.persisted_roots(), vec![root.clone()]);
+    }
+
+    #[test]
+    fn purge_ghosts_rolls_back_on_persist_failure() {
+        let root = tmpdir("purge_fail_root");
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 44_100)).unwrap();
+        let (mut store, ghost_uid) = store_with_a_ghost(&root, "gone.wav");
+
+        let failing = RecordingPersister::failing(std::slice::from_ref(&root));
+        let err = store
+            .purge_ghosts(&root, &[ghost_uid], &failing)
+            .unwrap_err();
+        assert!(matches!(err, StoreWriteError::NotSaved(_)));
+        // Rolled back: the ghost is still present.
+        assert_eq!(store.ghosts().len(), 1);
+    }
+
+    #[test]
+    fn relink_gives_a_ghost_to_a_live_file_and_republishes() {
+        let root = tmpdir("relink_root");
+        std::fs::write(root.join("orig.wav"), wav(48_000, 48_000)).unwrap();
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.clone()];
+        let conf = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        let run = |store: &mut LibraryStore| {
+            store
+                .rescan(
+                    &to_scan,
+                    &conf,
+                    None,
+                    &HashMap::new(),
+                    1,
+                    &target,
+                    &mut |_| {},
+                    &|| true,
+                    &RecordingPersister::default(),
+                )
+                .unwrap();
+        };
+        run(&mut store);
+        // Replace orig.wav with a different-content file: orig ghosts, moved is
+        // a distinct live track (different content avoids auto move-matching).
+        std::fs::remove_file(root.join("orig.wav")).unwrap();
+        std::fs::write(root.join("moved.wav"), wav(44_100, 44_100)).unwrap();
+        run(&mut store);
+        let ghost_uid = store.ghosts().first().expect("orig ghosted").ghost.uid;
+
+        let out = store
+            .relink(
+                &root,
+                ghost_uid,
+                &root.join("moved.wav"),
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert_eq!(out.uid, ghost_uid);
+        // moved.wav held its own fresh uid before the relink: it is displaced.
+        assert!(out.displaced.is_some());
+        // Still exactly one live track (moved.wav, now under the relinked id).
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 1);
+    }
+
+    #[test]
+    fn relink_and_purge_report_unknown_root() {
+        let mut store = LibraryStore::new();
+        let other = PathBuf::from("/not/configured");
+        assert!(matches!(
+            store
+                .purge_ghosts(&other, &[1], &RecordingPersister::default())
+                .unwrap_err(),
+            StoreWriteError::UnknownRoot(_)
+        ));
+        assert!(matches!(
+            store.relink(
+                &other,
+                1,
+                Path::new("/x.wav"),
+                &RecordingPersister::default()
+            ),
+            Err(StoreWriteError::UnknownRoot(_))
+        ));
     }
 }
