@@ -23,6 +23,7 @@
 //! // Task 15 adds the MediaStore facade (MediaConfig/MediaStore) to this file.
 //! ```
 
+mod custom;
 mod decode;
 mod disk;
 mod generated;
@@ -31,6 +32,7 @@ mod remote;
 mod request;
 mod thumbhash;
 
+pub use custom::{COVER_EXTS, COVER_MAX_BYTES, CustomStore};
 pub use generated::{album_seed, artist_seed};
 pub use remote::{EncodedImage, RemoteMediaSource};
 pub use request::*;
