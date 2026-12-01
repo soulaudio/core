@@ -174,7 +174,7 @@ impl MediaStore {
         let tier = tier_for(size);
         let bucket = cache_bucket(tier, size);
         let ck = (req.clone(), tier, bucket);
-        if let Some(img) = self.mem.borrow_mut().get(&ck) {
+        if let Some((img, _source)) = self.mem.borrow_mut().get(&ck) {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.cached_placeholder(&ck),
@@ -240,7 +240,7 @@ impl MediaStore {
         let img = Image { w, h, rgba };
         self.mem
             .borrow_mut()
-            .insert(ck.clone(), img.clone(), size_bytes);
+            .insert(ck.clone(), img.clone(), None, size_bytes);
         let placeholder = self.build_placeholder(ck, &hash);
         Some(MediaFrame {
             full: Some(img),
@@ -479,7 +479,7 @@ impl MediaStore {
                 }
                 self.mem
                     .borrow_mut()
-                    .insert(ck.clone(), img.clone(), size_bytes);
+                    .insert(ck.clone(), img.clone(), None, size_bytes);
                 let placeholder = self.cached_placeholder(&ck);
                 MediaFrame {
                     full: Some(img),

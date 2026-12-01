@@ -22,11 +22,11 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::hash::Hash;
 
-use crate::request::Image;
+use crate::request::{ArtSource, Image};
 
 #[allow(dead_code)]
 pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
-    map: HashMap<K, (Image, usize)>,
+    map: HashMap<K, (Image, Option<ArtSource>, usize)>,
     order: VecDeque<K>, // front = least recently used
     bytes: usize,
     budget: usize,
@@ -44,28 +44,35 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn get(&mut self, k: &K) -> Option<Image> {
-        if let Some((img, _)) = self.map.get(k) {
+    pub(crate) fn get(&mut self, k: &K) -> Option<(Image, Option<ArtSource>)> {
+        if let Some((img, source, _)) = self.map.get(k) {
             let img = img.clone();
+            let source = *source;
             self.touch(k);
-            Some(img)
+            Some((img, source))
         } else {
             None
         }
     }
 
     #[allow(dead_code)]
-    pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
-        if let Some((_, old)) = self.map.remove(&k) {
+    pub(crate) fn insert(
+        &mut self,
+        k: K,
+        img: Image,
+        source: Option<ArtSource>,
+        size_bytes: usize,
+    ) {
+        if let Some((_, _, old)) = self.map.remove(&k) {
             self.bytes -= old;
             self.order.retain(|x| x != &k);
         }
         self.bytes += size_bytes;
-        self.map.insert(k.clone(), (img, size_bytes));
+        self.map.insert(k.clone(), (img, source, size_bytes));
         self.order.push_back(k);
         while self.bytes > self.budget && self.order.len() > 1 {
             if let Some(evict) = self.order.pop_front()
-                && let Some((_, b)) = self.map.remove(&evict)
+                && let Some((_, _, b)) = self.map.remove(&evict)
             {
                 self.bytes -= b;
             }
@@ -75,7 +82,7 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     /// Drop one entry (if present), reclaiming its bytes.
     #[allow(dead_code)]
     pub(crate) fn remove(&mut self, k: &K) {
-        if let Some((_, b)) = self.map.remove(k) {
+        if let Some((_, _, b)) = self.map.remove(k) {
             self.bytes -= b;
             self.order.retain(|x| x != k);
         }
@@ -108,8 +115,8 @@ mod tests {
     #[test]
     fn insert_over_budget_evicts_the_lru_entry_and_keeps_the_other() {
         let mut lru = ByteLru::<u32>::new(10); // budget: 10 bytes
-        lru.insert(1, img(1, 1), 6); // 6 bytes
-        lru.insert(2, img(1, 1), 6); // 6+6=12 > 10 -> evict key 1 (LRU)
+        lru.insert(1, img(1, 1), None, 6); // 6 bytes
+        lru.insert(2, img(1, 1), None, 6); // 6+6=12 > 10 -> evict key 1 (LRU)
         assert!(
             lru.get(&1).is_none(),
             "first-inserted entry must be evicted once the budget is exceeded"
@@ -121,13 +128,13 @@ mod tests {
     #[test]
     fn get_touches_the_entry_so_the_untouched_one_is_evicted_instead() {
         let mut lru = ByteLru::<u32>::new(10); // budget: 10 bytes
-        lru.insert(1, img(1, 1), 4); // key 1: 4 bytes
-        lru.insert(2, img(1, 1), 4); // key 2: 4 bytes; total 8, within budget
+        lru.insert(1, img(1, 1), None, 4); // key 1: 4 bytes
+        lru.insert(2, img(1, 1), None, 4); // key 2: 4 bytes; total 8, within budget
         assert!(lru.get(&1).is_some(), "both entries fit before touching");
 
         // Touch key 1 so it becomes most-recently-used; key 2 is now the LRU victim.
         let _ = lru.get(&1);
-        lru.insert(3, img(1, 1), 4); // total would be 12 > 10 -> evict ONE entry
+        lru.insert(3, img(1, 1), None, 4); // total would be 12 > 10 -> evict ONE entry
 
         assert!(
             lru.get(&2).is_none(),
@@ -140,7 +147,7 @@ mod tests {
     #[test]
     fn remove_drops_the_entry_and_reclaims_its_bytes() {
         let mut lru = ByteLru::<u32>::new(10); // budget: 10 bytes
-        lru.insert(1, img(1, 1), 6); // 6 of 10 bytes used
+        lru.insert(1, img(1, 1), None, 6); // 6 of 10 bytes used
 
         // Inserting another 6-byte entry now would exceed budget (12 > 10) and evict key 1.
         lru.remove(&1);
@@ -149,11 +156,30 @@ mod tests {
 
         // With key 1's bytes reclaimed, a second 6-byte entry now fits without evicting
         // anything (nothing else is present to evict).
-        lru.insert(2, img(1, 1), 6);
+        lru.insert(2, img(1, 1), None, 6);
         assert!(
             lru.get(&2).is_some(),
             "insert after remove fits without needing to evict"
         );
         assert_eq!(lru.bytes(), 6);
+    }
+
+    #[test]
+    fn get_returns_the_co_stored_source() {
+        use crate::request::ArtSource;
+        let mut lru = ByteLru::<u32>::new(100);
+        lru.insert(1, img(1, 1), Some(ArtSource::Generated), 4);
+        lru.insert(2, img(1, 1), None, 4);
+        assert_eq!(
+            lru.get(&1).map(|(_, s)| s),
+            Some(Some(ArtSource::Generated)),
+            "a cached generated cover reports Some(Generated) on a mem hit"
+        );
+        assert_eq!(
+            lru.get(&2).map(|(_, s)| s),
+            Some(None),
+            "a cached disk-sourced image reports None"
+        );
+        assert!(lru.get(&3).is_none());
     }
 }
