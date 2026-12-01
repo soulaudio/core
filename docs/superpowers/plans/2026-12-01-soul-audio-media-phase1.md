@@ -201,7 +201,9 @@
 
 **Files:** Create `crates/soul-audio-media/src/decode.rs`; test fixtures under `crates/soul-audio-media/tests/decode.rs` (reuse small images from `crates/soul-audio-core/testdata` or embed tiny ones).
 
-**Port source (read via `git -C D:/dev/soulaudio/ng-mainmerge show origin/main:app/src/media/decode.rs`):** lift `Produced`, `MAX_PIXELS`, `MAX_DECODE_BYTES`, `Decode`, `decode_kind`, `exceeds_pixel_budget`, `dims_over_budget`, `is_decodable`, `decode_any_rgba`, `decode_jxl_rgba`, `downscale_rgba`. **Adaptation:** replace `soul_player_host::ImageFormat` with `soul_audio_catalog::side::ImageFormat` (same variants). Make the ported items `pub(crate)`.
+**Port source (read via `git -C D:/dev/soulaudio/ng-mainmerge show origin/main:app/src/media/decode.rs`):** lift `Produced`, `MAX_PIXELS`, `MAX_DECODE_BYTES`, `Decode`, `decode_kind`, `exceeds_pixel_budget`, `dims_over_budget`, `is_decodable`, `decode_any_rgba`, `decode_jxl_rgba`, `downscale_rgba`. **Adaptation:** replace `soul_player_host::ImageFormat` with `soul_audio_catalog::side::ImageFormat` (verified present, `crates/soul-audio-catalog/src/side.rs:59`, variants include `Jxl` + `Tiff`). Make the ported items `pub(crate)`.
+
+**JXL / deps decision (controller, verified against app `origin/main` 2026-12-01 - supersedes the plan's original `jxl-oxide`):** app main REMOVED `jxl-oxide` and now decodes JXL via the `jxl` crate (`jxl = "0.8"`, libjxl/jxl-rs). So in this task: (1) in `crates/soul-audio-media/Cargo.toml` REMOVE the `jxl-oxide` dep that Task 5 scaffolded and ADD `jxl = "0.8"`; (2) also ADD `"tiff"` to the `image` feature list (app main carries it; scans are commonly TIFF) so the committed features become `["png","jpeg","webp","gif","tiff","bmp"]`; (3) port the CURRENT **sequential** `decode_jxl_rgba` from app main's `decode.rs` (its `decode_jxl_inner(bytes, false)` path, driving `jxl::api::JxlDecoder`). **Explicitly DEFER (out of scope for this task, note as a follow-up in your report):** the parallel `decode_jxl_rgba_parallel` + `RayonRunner` + dedicated capped rayon decode-pool, AND the `zune-jpeg` reduced-res JPEG-at-scale path. Those are post-plan performance optimizations; Phase 1 ports correctness + format coverage first. Do NOT add `rayon` or `zune-jpeg` deps in this task.
 
 **Interfaces:** Produces `pub(crate) fn decode_any_rgba(&[u8], &str, u32) -> Produced`, `downscale_rgba(u32,u32,Vec<u8>,u32) -> (u32,u32,Vec<u8>)`, `decode_jxl_rgba(&[u8]) -> anyhow::Result<(u32,u32,Vec<u8>)>`, `enum Produced { Encoded{..}, Rgba{w,h,rgba}, Failed }`, `is_decodable`, `Decode`. Consumes `soul_audio_catalog::side::ImageFormat`.
 
@@ -209,7 +211,7 @@
 - [ ] **Step 2:** Run it (fails: module missing). `cargo test -p soul-audio-media decode`.
 - [ ] **Step 3:** Port `decode.rs` with the `ImageFormat` adaptation; `mod decode;` in lib.rs.
 - [ ] **Step 4:** Run tests PASS; `cargo clippy ... -D warnings`.
-- [ ] **Step 5: Commit** `feat(media): decode->RGBA + downscale (image + jxl-oxide)`.
+- [ ] **Step 5: Commit** `feat(media): decode->RGBA + downscale (image + jxl)`.
 
 ---
 
