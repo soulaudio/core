@@ -9,14 +9,27 @@
 //! # Status
 //!
 //! Phase 1 is complete: the request model (`request.rs`), the decode path
-//! (`decode.rs`, Task 6), ThumbHash generation (`thumbhash.rs`, Task 7), the
-//! byte-budgeted RGBA memory cache (`mem.rs`, Task 8), the content-addressed
-//! disk thumb cache (`disk.rs`, Task 9), deterministic generated covers
-//! (`generated.rs`, Task 10), the `RemoteMediaSource` seam (`remote.rs`, Task
-//! 11), per-request retrieval (`retrieve.rs`, Task 12), the custom-art store
-//! (`custom.rs`, Task 13) and the priority decode pool (`pool.rs`, Task 14) are
-//! all wired together behind the public `MediaStore` facade (`store.rs`, Task
-//! 15 -- [`MediaStore`]/[`MediaConfig`]), the crate's primary API.
+//! (`decode.rs`), ThumbHash generation (`thumbhash.rs`), the byte-budgeted RGBA
+//! memory cache (`mem.rs`), the content-addressed disk thumb cache (`disk.rs`),
+//! deterministic generated covers (`generated.rs`), the `RemoteMediaSource` seam
+//! (`remote.rs`), per-request retrieval (`retrieve.rs`), the custom-art store
+//! (`custom.rs`) and the priority decode pool (`pool.rs`) are all wired together
+//! behind the public `MediaStore` facade (`store.rs` -- [`MediaStore`]/
+//! [`MediaConfig`]), the crate's primary API.
+//!
+//! Phase 2 layers on top of that facade: every resolved [`MediaFrame`] carries
+//! an [`ArtSource`] provenance signal (`source`/[`MediaFrame::is_real_art`]) so
+//! a caller can tell real art (embedded/external/remote/custom) from the
+//! deterministic generated fallback, even on a warm mem hit. Custom-art
+//! identity moved from an index file to [`AlbumKey`] (a durable `.soulidx` uid
+//! pair, or an app-supplied path key for an ephemeral source); [`CustomStore`]
+//! loads by directly SCANNING its root for the app's own `albumuid-`/`albumid-`/
+//! `artist-` filename scheme (no index.tsv, so an app-written cover is
+//! recognized in place with zero migration), and exposes `rekey_*`/`copy_*` for
+//! an identity move or duplicate that never overwrites an occupied destination.
+//! [`decode_local_image`] adds an uncached, on-demand decode of an arbitrary
+//! local file for a crop/preview flow that should not pollute the mem/disk
+//! caches.
 
 mod custom;
 mod decode;
@@ -31,6 +44,7 @@ mod store;
 mod thumbhash;
 
 pub use custom::{COVER_EXTS, COVER_MAX_BYTES, CustomStore};
+pub use decode::decode_local_image;
 pub use generated::{album_seed, artist_seed};
 pub use remote::{EncodedImage, RemoteMediaSource};
 pub use request::*;

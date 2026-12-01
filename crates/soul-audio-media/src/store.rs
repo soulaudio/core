@@ -70,7 +70,9 @@ use crate::disk::DiskThumbCache;
 use crate::mem::ByteLru;
 use crate::pool::{PoolHandle, Priority};
 use crate::remote::RemoteMediaSource;
-use crate::request::{CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier};
+use crate::request::{
+    ArtSource, CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier,
+};
 use crate::retrieve::{nth_image_side, retrieve};
 use crate::thumbhash::{placeholder_rgba, thumbhash_of};
 
@@ -105,10 +107,14 @@ type OnReady = Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>;
 /// `Produced` and did the final GPU upload in `finish`), core decodes all the
 /// way to raw RGBA on the worker, so this carries a ready [`Image`]. The
 /// `Option<Vec<u8>>` is the ThumbHash sidecar the worker produced (so `finish`
-/// builds the placeholder without re-hashing), and the trailing `Option<u64>`
-/// is the content stamp the decode was scheduled for, so `finish` can DROP a
+/// builds the placeholder without re-hashing), and the `Option<u64>` is the
+/// content stamp the decode was scheduled for, so `finish` can DROP a
 /// completion whose source was `forget`-ten under it (the staleness guard).
-type Completion = (CacheKey, Ready, Option<Vec<u8>>, Option<u64>);
+/// The trailing [`ArtSource`] is the provenance `retrieve` resolved for this
+/// request, stored beside the image in `mem` and set on the returned
+/// `MediaFrame`. On a `Ready::Failed` completion it is the inert
+/// `ArtSource::Generated` default and is never read.
+type Completion = (CacheKey, Ready, Option<Vec<u8>>, Option<u64>, ArtSource);
 
 /// The decoded outcome a worker hands back: real pixels, or a permanent failure
 /// to negatively cache.
@@ -174,10 +180,11 @@ impl MediaStore {
         let tier = tier_for(size);
         let bucket = cache_bucket(tier, size);
         let ck = (req.clone(), tier, bucket);
-        if let Some(img) = self.mem.borrow_mut().get(&ck) {
+        if let Some((img, source)) = self.mem.borrow_mut().get(&ck) {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.cached_placeholder(&ck),
+                source,
             };
         }
         // The content stamp (size-INDEPENDENT, memoized) does double duty: the
@@ -209,6 +216,7 @@ impl MediaStore {
             return MediaFrame {
                 full: None,
                 placeholder: self.cached_placeholder(&ck),
+                source: None,
             };
         }
         if tier == Tier::Thumb {
@@ -224,6 +232,7 @@ impl MediaStore {
         MediaFrame {
             full: None,
             placeholder: self.cached_placeholder(&ck),
+            source: None,
         }
     }
 
@@ -237,11 +246,12 @@ impl MediaStore {
         let img = Image { w, h, rgba };
         self.mem
             .borrow_mut()
-            .insert(ck.clone(), img.clone(), size_bytes);
+            .insert(ck.clone(), img.clone(), None, size_bytes);
         let placeholder = self.build_placeholder(ck, &hash);
         Some(MediaFrame {
             full: Some(img),
             placeholder,
+            source: None,
         })
     }
 
@@ -347,10 +357,7 @@ impl MediaStore {
     fn custom_path(&self, entity: &MediaEntity) -> Option<PathBuf> {
         let custom = lock(&self.custom);
         match entity {
-            MediaEntity::Album {
-                source_uid,
-                album_uid,
-            } => custom.album_path(*source_uid, *album_uid),
+            MediaEntity::Album(key) => custom.album_path(key),
             MediaEntity::Artist(name) => custom.artist_path(name),
         }
     }
@@ -389,19 +396,32 @@ impl MediaStore {
             // its own copy to still build a completion for the right key.
             let ck_for_panic = ck.clone();
             let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                let produced = {
+                let resolved = {
                     let guard = lock(&custom);
                     retrieve(&req, size, max_px, &lib, &*remote, &guard)
                 };
-                match decode_to_rgba(produced, max_px) {
+                let source = resolved.source;
+                match decode_to_rgba(resolved.produced, max_px) {
                     Some((w, h, rgba)) => {
                         let hash = persist_thumb(&disk, tier, w, h, &rgba, disk_key);
-                        (ck, Ready::Image(Image { w, h, rgba }), hash, content)
+                        (
+                            ck,
+                            Ready::Image(Image { w, h, rgba }),
+                            hash,
+                            content,
+                            source,
+                        )
                     }
-                    None => (ck, Ready::Failed, None, content),
+                    None => (ck, Ready::Failed, None, content, source),
                 }
             }))
-            .unwrap_or((ck_for_panic, Ready::Failed, None, content));
+            .unwrap_or((
+                ck_for_panic,
+                Ready::Failed,
+                None,
+                content,
+                ArtSource::Generated,
+            ));
 
             lock(&done).push_back(completion);
 
@@ -422,9 +442,9 @@ impl MediaStore {
         loop {
             let next = lock(&self.done).pop_front();
             match next {
-                Some((ck, ready, hash, content)) => {
+                Some((ck, ready, hash, content, source)) => {
                     let req = ck.0.clone();
-                    let frame = self.finish(ck, ready, hash, content);
+                    let frame = self.finish(ck, ready, hash, content, source);
                     out.push((req, frame));
                 }
                 None => break,
@@ -449,6 +469,7 @@ impl MediaStore {
         ready: Ready,
         hash: Option<Vec<u8>>,
         content: Option<u64>,
+        source: ArtSource,
     ) -> MediaFrame {
         self.inflight.borrow_mut().remove(&ck);
         let fresh = self.stamps.borrow().get(&ck.0).copied() == Some(content);
@@ -456,6 +477,7 @@ impl MediaStore {
             return MediaFrame {
                 full: None,
                 placeholder: self.cached_placeholder(&ck),
+                source: None,
             };
         }
         match ready {
@@ -464,6 +486,7 @@ impl MediaStore {
                 MediaFrame {
                     full: None,
                     placeholder: self.cached_placeholder(&ck),
+                    source: None,
                 }
             }
             Ready::Image(img) => {
@@ -473,11 +496,12 @@ impl MediaStore {
                 }
                 self.mem
                     .borrow_mut()
-                    .insert(ck.clone(), img.clone(), size_bytes);
+                    .insert(ck.clone(), img.clone(), Some(source), size_bytes);
                 let placeholder = self.cached_placeholder(&ck);
                 MediaFrame {
                     full: Some(img),
                     placeholder,
+                    source: Some(source),
                 }
             }
         }
@@ -491,10 +515,7 @@ impl MediaStore {
         let ok = {
             let mut custom = lock(&self.custom);
             match &entity {
-                MediaEntity::Album {
-                    source_uid,
-                    album_uid,
-                } => custom.set_album(*source_uid, *album_uid, source),
+                MediaEntity::Album(key) => custom.set_album(key, source),
                 MediaEntity::Artist(name) => custom.set_artist(name, source),
             }
         };
@@ -514,15 +535,49 @@ impl MediaStore {
         {
             let mut custom = lock(&self.custom);
             match &entity {
-                MediaEntity::Album {
-                    source_uid,
-                    album_uid,
-                } => custom.clear_album(*source_uid, *album_uid),
+                MediaEntity::Album(key) => custom.clear_album(key),
                 MediaEntity::Artist(name) => custom.clear_artist(name),
             }
         }
         self.forget(&MediaRequest::Custom(entity));
         Ok(())
+    }
+
+    /// Move the custom cover from `old` to `new` (e.g. a re-bake uid renumber or
+    /// an in-root move). The file is renamed within the store dir, NEVER
+    /// overwriting an existing `new` cover; both `Custom` requests are
+    /// `forget`-ten so the next `get` re-resolves. Returns `Ok(true)` iff a file
+    /// moved. `old`/`new` must be the same entity kind. Caller-thread only.
+    pub fn rekey_custom(&self, old: MediaEntity, new: MediaEntity) -> anyhow::Result<bool> {
+        let moved = {
+            let mut custom = lock(&self.custom);
+            match (&old, &new) {
+                (MediaEntity::Album(o), MediaEntity::Album(n)) => custom.rekey_album(o, n)?,
+                (MediaEntity::Artist(o), MediaEntity::Artist(n)) => custom.rekey_artist(o, n)?,
+                _ => anyhow::bail!("rekey_custom requires matching entity kinds"),
+            }
+        };
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        Ok(moved)
+    }
+
+    /// Copy the custom cover from `old` to `new` (organize-Copy), leaving `old`
+    /// in place and NEVER overwriting an existing `new` cover; `forget`s both
+    /// `Custom` requests. Returns `Ok(true)` iff a file was copied. `old`/`new`
+    /// must be the same entity kind. Caller-thread only.
+    pub fn copy_custom(&self, old: MediaEntity, new: MediaEntity) -> anyhow::Result<bool> {
+        let copied = {
+            let mut custom = lock(&self.custom);
+            match (&old, &new) {
+                (MediaEntity::Album(o), MediaEntity::Album(n)) => custom.copy_album(o, n)?,
+                (MediaEntity::Artist(o), MediaEntity::Artist(n)) => custom.copy_artist(o, n)?,
+                _ => anyhow::bail!("copy_custom requires matching entity kinds"),
+            }
+        };
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        Ok(copied)
     }
 
     /// Drop every cached tier/bucket of `req` from `mem`/`placeholders`/
@@ -669,6 +724,7 @@ mod tests {
 
     use super::*;
     use crate::remote::EncodedImage;
+    use crate::request::AlbumKey;
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
     const UID_A: u32 = 42;
@@ -904,19 +960,19 @@ mod tests {
         std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
         store
             .set_custom(
-                MediaEntity::Album {
+                MediaEntity::Album(AlbumKey::Uid {
                     source_uid: SRC,
                     album_uid: UID_A,
-                },
+                }),
                 &custom_file,
             )
             .expect("a valid png is accepted");
 
         // The Custom request reflects the uploaded art (its own dims + colour).
-        let custom_req = MediaRequest::Custom(MediaEntity::Album {
+        let custom_req = MediaRequest::Custom(MediaEntity::Album(AlbumKey::Uid {
             source_uid: SRC,
             album_uid: UID_A,
-        });
+        }));
         let _ = store.get(custom_req.clone(), big());
         let custom_frame = drive(&store, &custom_req);
         let custom_img = custom_frame.full.expect("custom art decoded");
@@ -1117,6 +1173,236 @@ mod tests {
         assert!(
             hits.load(Ordering::SeqCst) >= 1,
             "the worker fired on_ready after pushing the completion"
+        );
+    }
+
+    /// A Thumb-tier request size (<= 512 device px) so the decode IS disk-cached.
+    fn thumb() -> DisplaySize {
+        DisplaySize {
+            px: 128.0,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn fresh_decode_and_warm_mem_hit_carry_the_resolved_source() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        // Album A: no embedded art -> external cover.png -> External.
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+
+        let _ = store.get(req.clone(), big());
+        let fresh = drive(&store, &req);
+        assert_eq!(
+            fresh.source,
+            Some(ArtSource::External),
+            "fresh decode carries the source"
+        );
+        assert!(fresh.is_real_art());
+
+        let hit = store.get(req, big());
+        assert!(hit.full.is_some(), "second get is a warm mem hit");
+        assert_eq!(
+            hit.source,
+            Some(ArtSource::External),
+            "source survives in mem"
+        );
+        assert!(hit.is_real_art());
+    }
+
+    #[test]
+    fn an_embedded_cover_reports_source_embedded() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_B));
+        let _ = store.get(req.clone(), big());
+        let frame = drive(&store, &req);
+        assert_eq!(frame.source, Some(ArtSource::Embedded));
+        assert!(frame.is_real_art());
+    }
+
+    #[test]
+    fn a_cached_generated_cover_stays_not_real_art_on_a_mem_hit() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::Generated(0xA5A5_1234);
+
+        let _ = store.get(req.clone(), big());
+        let fresh = drive(&store, &req);
+        assert_eq!(fresh.source, Some(ArtSource::Generated));
+        assert!(!fresh.is_real_art());
+
+        let hit = store.get(req, big());
+        assert!(hit.full.is_some());
+        assert_eq!(
+            hit.source,
+            Some(ArtSource::Generated),
+            "a cached generated cover keeps Some(Generated)"
+        );
+        assert!(!hit.is_real_art(), "it must NOT flip to real art from mem");
+    }
+
+    #[test]
+    fn cold_disk_hit_reports_real_art_with_unknown_source() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        // Store 1 persists a Thumb to the shared disk cache, then is dropped.
+        let req = {
+            let store = store_over(root.path(), cache.path(), custom.path());
+            let r = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+            let _ = store.get(r.clone(), thumb());
+            let _ = drive(&store, &r);
+            r
+        };
+        // A fresh store over the SAME cache dir: the first get is a cold DISK hit.
+        let store2 = store_over(root.path(), cache.path(), custom.path());
+        let frame = store2.get(req, thumb());
+        let img = frame
+            .full
+            .clone()
+            .expect("a disk hit serves the thumb immediately");
+        assert!(img.w > 0 && img.h > 0);
+        assert_eq!(
+            frame.source, None,
+            "a disk-served thumb drops the provenance byte"
+        );
+        assert!(
+            frame.is_real_art(),
+            "but a disk-served thumb is still real art"
+        );
+    }
+
+    #[test]
+    fn rekey_custom_moves_the_cover_to_the_new_entity() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let old = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let new = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(old.clone(), &custom_file)
+            .expect("png accepted");
+
+        assert!(
+            store.rekey_custom(old, new.clone()).expect("rekey ok"),
+            "the cover moved"
+        );
+
+        // The NEW entity now resolves to the moved custom bytes, tagged Custom.
+        let req = MediaRequest::Custom(new);
+        let _ = store.get(req.clone(), big());
+        let frame = drive(&store, &req);
+        let img = frame
+            .full
+            .expect("the moved custom cover resolves under the new entity");
+        assert_eq!((img.w, img.h), (5, 5));
+        assert_eq!(frame.source, Some(ArtSource::Custom));
+    }
+
+    #[test]
+    fn copy_custom_duplicates_to_the_new_entity_and_both_resolve() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let from = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let to = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(from.clone(), &custom_file)
+            .expect("png accepted");
+
+        assert!(
+            store
+                .copy_custom(from.clone(), to.clone())
+                .expect("copy ok"),
+            "the cover was copied"
+        );
+
+        // BOTH entities now resolve to an existing decoded image.
+        let from_req = MediaRequest::Custom(from);
+        let _ = store.get(from_req.clone(), big());
+        let from_frame = drive(&store, &from_req);
+        assert!(
+            from_frame.full.is_some(),
+            "the source entity still resolves after a copy"
+        );
+
+        let to_req = MediaRequest::Custom(to);
+        let _ = store.get(to_req.clone(), big());
+        let to_frame = drive(&store, &to_req);
+        assert!(
+            to_frame.full.is_some(),
+            "the destination entity resolves to the copied file"
+        );
+    }
+
+    #[test]
+    fn rekey_custom_forgets_both_so_a_stale_cached_image_is_not_served() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let old = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let new = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(old.clone(), &custom_file)
+            .expect("png accepted");
+
+        // Warm the cache for `old`: get + pump a real image so it sits in mem.
+        let old_req = MediaRequest::Custom(old.clone());
+        let _ = store.get(old_req.clone(), big());
+        let warmed = drive(&store, &old_req);
+        assert!(warmed.full.is_some(), "old is warm in mem before the rekey");
+
+        assert!(
+            store.rekey_custom(old.clone(), new).expect("rekey ok"),
+            "the cover moved"
+        );
+
+        // A subsequent get(Custom(old)) must NOT serve the stale cached image:
+        // forget(old) cleared mem/stamps, so this resolves cold (no full yet).
+        let after = store.get(old_req, big());
+        assert!(
+            after.full.is_none(),
+            "rekey's forget(old) must drop the stale mem entry, not keep serving it"
         );
     }
 }

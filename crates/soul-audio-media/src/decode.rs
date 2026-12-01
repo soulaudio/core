@@ -32,7 +32,11 @@
 //! fields (stamped from the request's `DisplaySize` for a future cache key, per `request.rs`'s
 //! `CacheKey`).
 
+use std::path::Path;
+
 use soul_audio_catalog::ImageFormat;
+
+use crate::request::Image;
 
 pub(crate) const MAX_PIXELS: u64 = 100_000_000;
 pub(crate) const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
@@ -263,6 +267,25 @@ pub(crate) fn downscale_rgba(w: u32, h: u32, rgba: Vec<u8>, max_px: u32) -> (u32
     (nw, nh, small.into_raw())
 }
 
+/// Decode a just-picked LOCAL image file to raw RGBA for the crop preview:
+/// synchronous, uncached, off the request/pool path. Reads the file (capped at
+/// [`MAX_DECODE_BYTES`]) and routes it through the sealed [`decode_any_rgba`]
+/// (which auto-detects the format and downscales to `max_px`, never upscaling).
+/// `None` on a missing/oversize file or undecodable bytes. Keeps ALL image
+/// decode inside this crate so `sealed_media` stays green — the app has no
+/// decoder of its own.
+pub fn decode_local_image(path: &Path, max_px: u32) -> Option<Image> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_DECODE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    match decode_any_rgba(&bytes, "", max_px) {
+        Produced::Rgba { w, h, rgba } => Some(Image { w, h, rgba }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +363,40 @@ mod tests {
         assert!(dims_over_budget(Some((30_000, 30_000))));
         assert!(!dims_over_budget(Some((200, 200))));
         assert!(!dims_over_budget(None), "unknown dims cannot be pre-judged");
+    }
+
+    #[test]
+    fn decode_local_image_decodes_a_file_and_downscales() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pick.png");
+        let img = image::RgbaImage::from_pixel(10, 4, image::Rgba([1, 2, 3, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        let out = super::decode_local_image(&path, 5).expect("a real png decodes");
+        assert_eq!(
+            out.w.max(out.h),
+            5,
+            "downscaled so the longest side is max_px"
+        );
+        assert_eq!(out.rgba.len(), (out.w * out.h * 4) as usize);
+    }
+
+    #[test]
+    fn decode_local_image_returns_none_for_garbage_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.bin");
+        std::fs::write(&junk, [0u8, 1, 2, 3, 4]).unwrap();
+        assert!(
+            super::decode_local_image(&junk, 256).is_none(),
+            "non-image bytes -> None"
+        );
+        assert!(
+            super::decode_local_image(&dir.path().join("nope.png"), 256).is_none(),
+            "a missing file -> None"
+        );
     }
 }

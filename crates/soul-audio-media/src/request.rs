@@ -1,11 +1,19 @@
 //! The media request model: what a caller asks for (`MediaRequest`), what
 //! identifies a settable custom-art entity (`MediaEntity`), the decode result
-//! shape (`Image`/`MediaFrame`), and the internal cache key the later tasks
-//! (mem/disk cache) index by.
+//! shape (`Image`/`MediaFrame`), and the internal cache key the mem/disk
+//! caches index by.
 //!
 //! Mirrors the app's `media/key.rs`/`media/mod.rs` request model, but `Image`
 //! here is raw RGBA (`Vec<u8>`), not `rune::Image` — this crate stays
 //! headless/GPU-free so it is testable without a windowing system.
+//!
+//! `MediaEntity::Album` is keyed by [`AlbumKey`] — a durable `.soulidx` uid
+//! pair for a cataloged album, or an app-supplied path identity for an
+//! ephemeral source that has no minted uid yet — not by a bare title or uid,
+//! so a custom cover survives a rescan and a multi-source uid collision.
+//! [`MediaFrame::source`] carries the [`ArtSource`] `MediaStore` resolved for
+//! `full` (embedded/external/remote/custom/generated), so a caller can tell
+//! real art from the deterministic fallback without re-deriving it.
 
 /// Raw decoded pixels, row-major, 4 bytes (RGBA8) per pixel.
 pub type Rgba = Vec<u8>;
@@ -26,6 +34,22 @@ pub enum Tier {
     Placeholder,
     Thumb,
     Full,
+}
+
+/// Where a resolved image came from. The app reads this to tell REAL art
+/// (anything but `Generated`) from the deterministic generated fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArtSource {
+    /// A track's embedded front picture.
+    Embedded,
+    /// An external cover file next to the track / in an art subdir.
+    External,
+    /// A `RemoteMediaSource` fetch (cover or side).
+    Remote,
+    /// A user-set override from the `CustomStore`.
+    Custom,
+    /// A deterministic generated PNG — NOT real art.
+    Generated,
 }
 
 /// What a caller is asking `MediaStore` for. Each variant names a different
@@ -58,20 +82,48 @@ pub enum MediaRequest {
     Custom(MediaEntity),
 }
 
+/// How an album is identified for custom-art storage. Mirrors the app's
+/// `AlbumIdentity`: a durable `.soulidx` uid pair, OR an app-supplied path key
+/// for an ephemeral source (`source_uid == 0`, no minted uid). Core never
+/// COMPUTES a `Path` key (that needs catalog/path knowledge it must not pull
+/// in) — the app passes the string.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlbumKey {
+    Uid { source_uid: u64, album_uid: u32 },
+    Path(String),
+}
+
 /// An entity the custom-art store (Task 13) can hold a user-set override for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MediaEntity {
-    Album { source_uid: u64, album_uid: u32 },
+    Album(AlbumKey),
     Artist(String),
 }
 
 /// A progressively-ready decode result: the placeholder is available near
 /// instantly (ThumbHash or a blur), `full` fills in once the real decode (or
-/// cache hit) completes.
+/// cache hit) completes. `source` carries `full`'s provenance once known.
 #[derive(Clone, Debug)]
 pub struct MediaFrame {
     pub full: Option<Image>,
     pub placeholder: Option<Image>,
+    /// `Some(..)` once `full`'s provenance is known (a fresh decode or a warm
+    /// mem hit). `None` on a cold disk hit (the provenance byte is not retained
+    /// on disk) and on placeholder-only frames — `is_real_art()` stays correct
+    /// regardless.
+    pub source: Option<ArtSource>,
+}
+
+impl MediaFrame {
+    /// Total real-vs-generated predicate, correct on EVERY path (fresh decode,
+    /// warm mem hit, cold disk hit). A present `full` whose source is not
+    /// `Generated` is real art; generated art ALWAYS carries `Some(Generated)`,
+    /// and generated art is never disk-cached, so a disk hit (source `None`)
+    /// is always real.
+    #[must_use]
+    pub fn is_real_art(&self) -> bool {
+        self.full.is_some() && self.source != Some(ArtSource::Generated)
+    }
 }
 
 /// Raw decoded RGBA pixels. Not `rune::Image`: this crate is headless and
@@ -166,19 +218,40 @@ mod tests {
 
     #[test]
     fn media_entity_distinguishes_album_and_artist() {
-        let album = MediaEntity::Album {
+        let album = MediaEntity::Album(AlbumKey::Uid {
             source_uid: 1,
             album_uid: 2,
-        };
+        });
         let artist = MediaEntity::Artist("Boris".into());
         assert_ne!(album, artist);
         assert_eq!(
             album.clone(),
-            MediaEntity::Album {
+            MediaEntity::Album(AlbumKey::Uid {
                 source_uid: 1,
                 album_uid: 2,
-            }
+            })
         );
+    }
+
+    #[test]
+    fn album_key_distinguishes_uid_from_path_identity() {
+        let uid = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: 1,
+            album_uid: 2,
+        });
+        let path = MediaEntity::Album(AlbumKey::Path("src/Artist/Album".into()));
+        assert_ne!(
+            uid, path,
+            "a uid album and a path-identity album are distinct"
+        );
+        assert_eq!(
+            uid.clone(),
+            MediaEntity::Album(AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 2,
+            })
+        );
+        assert_ne!(uid, MediaEntity::Artist("x".into()));
     }
 
     #[test]
@@ -207,8 +280,49 @@ mod tests {
         let frame = MediaFrame {
             full: Some(img.clone()),
             placeholder: None,
+            source: None,
         };
         assert!(frame.full.is_some());
         assert!(frame.placeholder.is_none());
+    }
+
+    #[test]
+    fn is_real_art_is_total_across_fresh_mem_and_disk_paths() {
+        let img = Image {
+            w: 1,
+            h: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        // Fresh/mem real art: full present, source a real variant.
+        let real = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: Some(ArtSource::Embedded),
+        };
+        assert!(real.is_real_art());
+        // Cold disk hit: full present, source None (provenance byte not on disk) -> still real.
+        let disk = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: None,
+        };
+        assert!(
+            disk.is_real_art(),
+            "a disk-served thumb is real even with no source byte"
+        );
+        // Generated fallback: full present but source Generated -> NOT real art.
+        let generated = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: Some(ArtSource::Generated),
+        };
+        assert!(!generated.is_real_art());
+        // Nothing decoded yet -> not real.
+        let empty = MediaFrame {
+            full: None,
+            placeholder: None,
+            source: None,
+        };
+        assert!(!empty.is_real_art());
     }
 }
