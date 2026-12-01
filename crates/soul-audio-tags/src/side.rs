@@ -416,15 +416,24 @@ pub enum Tiebreak {
 }
 
 /// `stem`'s [`COVER_STEMS`] rank (lower is better), or `None` if it matches
-/// none. A stem matches an entry by starting with it, case-insensitively, so
-/// `cover-a`, `FrontCover` and `albumart_small` all match; entries are tried
-/// in priority order, so a stem matching more than one gets the better rank.
+/// none. A stem matches an entry by exact equality, case-insensitively,
+/// except `"front"`, which matches by case-insensitive prefix (so `Front`,
+/// `FrontCover` and `front-01` all match `front`, but `coverart-insert` does
+/// not match `cover`); entries are tried in priority order, so a stem
+/// matching more than one gets the better rank.
 fn cover_stem_rank(stem: &str) -> Option<usize> {
+    const FRONT: &str = "front";
     let starts_with_ci = |entry: &str| {
         stem.len() >= entry.len()
             && stem.as_bytes()[..entry.len()].eq_ignore_ascii_case(entry.as_bytes())
     };
-    COVER_STEMS.iter().position(|&entry| starts_with_ci(entry))
+    COVER_STEMS.iter().position(|&entry| {
+        if entry.eq_ignore_ascii_case(FRONT) {
+            starts_with_ci(entry)
+        } else {
+            stem.eq_ignore_ascii_case(entry)
+        }
+    })
 }
 
 /// `a < b`, comparing both ASCII-upper-cased byte-by-byte. No allocation.
@@ -693,13 +702,18 @@ mod tests {
             ("back.jpg", 99u64),
         ];
         assert_eq!(best_cover(&c, Tiebreak::Smallest), Some(1));
-        // same stem, Smallest vs Largest flip.
-        let t = [("cover-a.jpg", 20u64), ("cover-b.jpg", 5u64)];
+        // same stem "front" (both match via the front prefix), Smallest vs Largest flip.
+        let t = [("front-0.jpg", 20u64), ("front-1.jpg", 5u64)];
         assert_eq!(best_cover(&t, Tiebreak::Smallest), Some(1));
         assert_eq!(best_cover(&t, Tiebreak::Largest), Some(0));
         // non-cover / non-image rejected.
         assert_eq!(
             best_cover(&[("notes.txt", 1), ("disc.log", 2)], Tiebreak::Largest),
+            None
+        );
+        // a non-exact non-front stem does NOT match (canonical, not prefix-all).
+        assert_eq!(
+            best_cover(&[("coverart-insert.jpg", 9u64)], Tiebreak::Largest),
             None
         );
     }
