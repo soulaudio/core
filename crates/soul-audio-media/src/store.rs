@@ -543,6 +543,43 @@ impl MediaStore {
         Ok(())
     }
 
+    /// Move the custom cover from `old` to `new` (e.g. a re-bake uid renumber or
+    /// an in-root move). The file is renamed within the store dir, NEVER
+    /// overwriting an existing `new` cover; both `Custom` requests are
+    /// `forget`-ten so the next `get` re-resolves. Returns `Ok(true)` iff a file
+    /// moved. `old`/`new` must be the same entity kind. Caller-thread only.
+    pub fn rekey_custom(&self, old: MediaEntity, new: MediaEntity) -> anyhow::Result<bool> {
+        let moved = {
+            let mut custom = lock(&self.custom);
+            match (&old, &new) {
+                (MediaEntity::Album(o), MediaEntity::Album(n)) => custom.rekey_album(o, n)?,
+                (MediaEntity::Artist(o), MediaEntity::Artist(n)) => custom.rekey_artist(o, n)?,
+                _ => anyhow::bail!("rekey_custom requires matching entity kinds"),
+            }
+        };
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        Ok(moved)
+    }
+
+    /// Copy the custom cover from `old` to `new` (organize-Copy), leaving `old`
+    /// in place and NEVER overwriting an existing `new` cover; `forget`s both
+    /// `Custom` requests. Returns `Ok(true)` iff a file was copied. `old`/`new`
+    /// must be the same entity kind. Caller-thread only.
+    pub fn copy_custom(&self, old: MediaEntity, new: MediaEntity) -> anyhow::Result<bool> {
+        let copied = {
+            let mut custom = lock(&self.custom);
+            match (&old, &new) {
+                (MediaEntity::Album(o), MediaEntity::Album(n)) => custom.copy_album(o, n)?,
+                (MediaEntity::Artist(o), MediaEntity::Artist(n)) => custom.copy_artist(o, n)?,
+                _ => anyhow::bail!("copy_custom requires matching entity kinds"),
+            }
+        };
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        Ok(copied)
+    }
+
     /// Drop every cached tier/bucket of `req` from `mem`/`placeholders`/
     /// `stamps`/`failed`/`inflight` (and cancel any still-queued decode) so the
     /// next `get` re-resolves it from scratch. Caller-thread only.
@@ -1240,5 +1277,43 @@ mod tests {
             frame.is_real_art(),
             "but a disk-served thumb is still real art"
         );
+    }
+
+    #[test]
+    fn rekey_custom_moves_the_cover_to_the_new_entity() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let old = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let new = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(old.clone(), &custom_file)
+            .expect("png accepted");
+
+        assert!(
+            store.rekey_custom(old, new.clone()).expect("rekey ok"),
+            "the cover moved"
+        );
+
+        // The NEW entity now resolves to the moved custom bytes, tagged Custom.
+        let req = MediaRequest::Custom(new);
+        let _ = store.get(req.clone(), big());
+        let frame = drive(&store, &req);
+        let img = frame
+            .full
+            .expect("the moved custom cover resolves under the new entity");
+        assert_eq!((img.w, img.h), (5, 5));
+        assert_eq!(frame.source, Some(ArtSource::Custom));
     }
 }

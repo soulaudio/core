@@ -13,12 +13,19 @@
 //! -- a truly-legacy title file is re-linked app-side (not here). An artist stays keyed by its
 //! name, slugified, exactly as the app.
 //!
-//! Deferred (YAGNI for Phase 1, a Phase-2/Task-7 follow-up once the legacy-adoption rewire lands
-//! in core): the app's `adopt_identity_covers`, `LegacyCoverAdoption`, the
-//! `legacy-albumid`/`legacy-title-keyed` backup dirs and their `adopted.tsv` ledgers, and
-//! `rekey_album_cover`/`copy_album_cover`/`reattach_by_path` (the identity-reset re-attach
-//! machinery, itself downstream of the fallback/legacy layer). None of that applies without the
-//! pre-uid/pre-identity data it exists to migrate.
+//! Task 7 lands the identity-move half of the app's re-attach machinery as
+//! [`CustomStore::rekey_album`]/[`rekey_artist`](CustomStore::rekey_artist) (an
+//! in-dir rename, the core equivalent of the app's `rekey_album_cover`) and
+//! [`copy_album`](CustomStore::copy_album)/[`copy_artist`](CustomStore::copy_artist)
+//! (a crash-safe copy, the app's `copy_album_cover`) -- both NEVER overwriting an
+//! occupied destination.
+//!
+//! Still deferred (YAGNI for Phase 1, once the legacy-adoption rewire lands in
+//! core): the app's `adopt_identity_covers`, `LegacyCoverAdoption`, the
+//! `legacy-albumid`/`legacy-title-keyed` backup dirs and their `adopted.tsv`
+//! ledgers, and `reattach_by_path` (the identity-reset re-attach machinery,
+//! itself downstream of the fallback/legacy layer). None of that applies without
+//! the pre-uid/pre-identity data it exists to migrate.
 //!
 //! Layout:
 //! ```text
@@ -312,6 +319,82 @@ impl CustomStore {
     pub fn clear_album(&mut self, key: &AlbumKey) {
         self.clear_cover(&album_stem(key));
     }
+
+    /// In-dir RENAME of the cover stored under `old_stem` to `new_stem`. Returns
+    /// `Ok(false)` if nothing is stored under `old_stem` or a cover already
+    /// exists under `new_stem` (NEVER overwrites). Updates `known`.
+    fn rekey(&mut self, old_stem: &str, new_stem: &str) -> std::io::Result<bool> {
+        if old_stem == new_stem {
+            return Ok(false);
+        }
+        let Some(src) = self.known.get(old_stem).cloned() else {
+            return Ok(false);
+        };
+        if self.known.contains_key(new_stem) {
+            return Ok(false);
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("jpg")
+            .to_string();
+        let dst = self.root.join(format!("{new_stem}.{ext}"));
+        if dst.exists() {
+            return Ok(false);
+        }
+        fs::rename(&src, &dst)?;
+        self.known.remove(old_stem);
+        remove_by_stem(&self.root, old_stem); // sweep any other-ext leftovers of the old stem
+        self.known.insert(new_stem.to_string(), dst);
+        Ok(true)
+    }
+
+    /// Crash-safe COPY of the cover under `old_stem` to `new_stem` (via
+    /// `<new>.partial` then rename). Returns `Ok(false)` on an absent source or
+    /// an occupied destination (NEVER overwrites). Leaves the source in place.
+    fn copy(&mut self, old_stem: &str, new_stem: &str) -> std::io::Result<bool> {
+        if old_stem == new_stem {
+            return Ok(false);
+        }
+        let Some(src) = self.known.get(old_stem).cloned() else {
+            return Ok(false);
+        };
+        if self.known.contains_key(new_stem) {
+            return Ok(false);
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("jpg")
+            .to_string();
+        let dst = self.root.join(format!("{new_stem}.{ext}"));
+        if dst.exists() {
+            return Ok(false);
+        }
+        copy_into_place(&src, &dst)?;
+        self.known.insert(new_stem.to_string(), dst);
+        Ok(true)
+    }
+
+    /// Rename an album cover from `old` to `new` (e.g. a re-bake uid renumber).
+    pub fn rekey_album(&mut self, old: &AlbumKey, new: &AlbumKey) -> std::io::Result<bool> {
+        self.rekey(&album_stem(old), &album_stem(new))
+    }
+
+    /// Rename an artist cover from `old` to `new`.
+    pub fn rekey_artist(&mut self, old: &str, new: &str) -> std::io::Result<bool> {
+        self.rekey(&artist_stem(old), &artist_stem(new))
+    }
+
+    /// Copy an album cover from `old` to `new` (organize-Copy).
+    pub fn copy_album(&mut self, old: &AlbumKey, new: &AlbumKey) -> std::io::Result<bool> {
+        self.copy(&album_stem(old), &album_stem(new))
+    }
+
+    /// Copy an artist cover from `old` to `new`.
+    pub fn copy_artist(&mut self, old: &str, new: &str) -> std::io::Result<bool> {
+        self.copy(&artist_stem(old), &artist_stem(new))
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +628,75 @@ mod tests {
             .expect("path-identity cover recognized in place");
         assert!(path_hit.exists());
         assert_eq!(path_hit.file_stem().unwrap().to_str().unwrap(), path_stem);
+    }
+
+    #[test]
+    fn rekey_album_moves_the_cover_and_never_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut store = CustomStore::open(root.path().to_path_buf());
+        let old = AlbumKey::Uid {
+            source_uid: 1,
+            album_uid: 5,
+        };
+        let new = AlbumKey::Uid {
+            source_uid: 1,
+            album_uid: 9,
+        };
+        let src = write_src(src_dir.path(), "a.jpg");
+        assert!(store.set_album(&old, &src));
+
+        assert!(store.rekey_album(&old, &new).unwrap(), "a rename applies");
+        assert!(store.album_path(&old).is_none(), "the old stem is gone");
+        let moved = store.album_path(&new).expect("the new stem resolves");
+        assert!(moved.exists());
+
+        // Setting old again then rekeying onto the occupied new must NOT overwrite.
+        let src2 = write_src(src_dir.path(), "b.png");
+        assert!(store.set_album(&old, &src2));
+        assert!(
+            !store.rekey_album(&old, &new).unwrap(),
+            "never overwrite an occupied new stem"
+        );
+        assert!(
+            store.album_path(&old).is_some(),
+            "the old cover is left intact"
+        );
+        assert!(
+            store.album_path(&new).is_some(),
+            "the new cover is left intact"
+        );
+    }
+
+    #[test]
+    fn copy_album_duplicates_and_rekey_absent_is_a_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut store = CustomStore::open(root.path().to_path_buf());
+        let old = AlbumKey::Uid {
+            source_uid: 2,
+            album_uid: 1,
+        };
+        let new = AlbumKey::Uid {
+            source_uid: 2,
+            album_uid: 2,
+        };
+
+        assert!(
+            !store.rekey_album(&old, &new).unwrap(),
+            "nothing stored -> noop false"
+        );
+
+        let src = write_src(src_dir.path(), "a.jpg");
+        assert!(store.set_album(&old, &src));
+        assert!(store.copy_album(&old, &new).unwrap(), "copy applies");
+        assert!(
+            store.album_path(&old).is_some(),
+            "copy leaves the source cover"
+        );
+        assert!(
+            store.album_path(&new).is_some(),
+            "copy creates the destination cover"
+        );
     }
 }
