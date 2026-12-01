@@ -153,8 +153,10 @@ fn load_index(root: &Path) -> HashMap<String, PathBuf> {
 
 /// Rewrite [`INDEX_FILE`] from `known` in full (not an append): this is what gives `clear_*`
 /// correct removal semantics, unlike the app's append-only ledger (which never needed to drop a
-/// line). Best-effort; a failed write just leaves the previous `index.tsv` in place, and `known`
-/// (kept correct in memory) still drives this process's own lookups.
+/// line). Crash-safe like [`copy_into_place`]: written to `<INDEX_FILE>.partial` first, then
+/// renamed over `index.tsv`, so a crash mid-write never truncates the previous file. Best-effort;
+/// a failed write/rename just leaves the previous `index.tsv` in place, and `known` (kept correct
+/// in memory) still drives this process's own lookups.
 fn write_index(root: &Path, known: &HashMap<String, PathBuf>) {
     let mut out = String::new();
     for (stem, path) in known {
@@ -165,7 +167,15 @@ fn write_index(root: &Path, known: &HashMap<String, PathBuf>) {
             out.push('\n');
         }
     }
-    let _ = fs::write(root.join(INDEX_FILE), out);
+    let dst = root.join(INDEX_FILE);
+    let mut partial = dst.as_os_str().to_owned();
+    partial.push(".");
+    partial.push(PARTIAL_EXT);
+    let partial = PathBuf::from(partial);
+    let res = fs::write(&partial, out).and_then(|_| fs::rename(&partial, &dst));
+    if res.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
 }
 
 /// Remove any leftover `<name>.partial` file in `dir` (a crash mid-copy; never referenced by

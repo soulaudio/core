@@ -19,12 +19,15 @@
 //!   dependency), mirroring that crate's private `embedded_cover`;
 //! - the non-local (remote) arms call [`RemoteMediaSource`] (Task 11);
 //! - `Generated` renders a PNG via [`crate::generated::render_png`] (Task 10);
-//! - `Custom` reads the custom-art store (Task 13).
+//! - `Custom` reads the custom-art store (Task 13);
+//! - `ArtistAvatar { cover_id, seed }` resolves the representative cover
+//!   track's art, else the generated fallback for `seed` — it carries no
+//!   artist name, so it never consults the custom-art store. The spec's
+//!   custom-first rung for an artist is reached by the CALLER issuing a
+//!   separate `Custom(MediaEntity::Artist(name))` request first; that
+//!   ordering is a caller-orchestration concern, not handled inside this arm.
 //!
-//! Consumed by the decode worker pool / `MediaStore` facade (Task 15); until
-//! that lands nothing in non-test code calls [`retrieve`], hence the
-//! module-level `allow(dead_code)` (consistent with `decode.rs`).
-#![allow(dead_code)]
+//! Consumed by the decode worker pool / `MediaStore` facade (`store.rs`, Task 15).
 
 use std::path::{Path, PathBuf};
 

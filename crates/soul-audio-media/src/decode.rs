@@ -24,11 +24,13 @@
 //!   straight through to the generic `image`-crate path below. No `rayon` or
 //!   `zune-jpeg` dep was added.
 //!
-//! Ported ahead of its consumers: nothing in this crate calls into this module yet
-//! (Tasks 7/12/14/15 wire it up into the caches/pool/`MediaStore`). Until then this
-//! module's `pub(crate)` surface is reachable only from `#[cfg(test)]`, so the
-//! plain (non-test) library build sees it as entirely unused.
-#![allow(dead_code)]
+//! `store.rs` (Task 15) consumes `decode_any_rgba`/`downscale_rgba`/`Produced` via its decode
+//! worker pool / `MediaStore` facade. Still ported ahead of their consumer, each reachable only
+//! from `#[cfg(test)]` and so carrying its own `#[allow(dead_code)]` rather than a module-wide
+//! allow: the pre-decode gate (`Decode`/`decode_kind`/`dims_over_budget`/`is_decodable`, meant
+//! for a future fetch-skip decision upstream of this module) and `Encoded`'s `px`/`scale`
+//! fields (stamped from the request's `DisplaySize` for a future cache key, per `request.rs`'s
+//! `CacheKey`).
 
 use soul_audio_catalog::ImageFormat;
 
@@ -39,7 +41,9 @@ pub(crate) enum Produced {
     Encoded {
         bytes: Vec<u8>,
         mime: String,
+        #[allow(dead_code)] // stamped from the request's DisplaySize for a future cache key
         px: f32,
+        #[allow(dead_code)] // stamped from the request's DisplaySize for a future cache key
         scale: f32,
     },
     Rgba {
@@ -50,6 +54,7 @@ pub(crate) enum Produced {
     Failed,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decode {
     ImageCrate,
@@ -60,6 +65,7 @@ pub(crate) enum Decode {
 /// Which decoder a known catalog format routes to. Built-in raster formats ride the `image`
 /// crate; JPEG XL needs the `jxl` crate; AVIF/HEIC and unknown formats have no in-tree decoder, so
 /// they resolve to the broken-image placeholder (never a crash).
+#[allow(dead_code)]
 pub(crate) fn decode_kind(format: Option<ImageFormat>) -> Decode {
     match format {
         Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Webp)
@@ -76,6 +82,7 @@ pub(crate) fn exceeds_pixel_budget(w: u64, h: u64) -> bool {
 /// Whether KNOWN index dimensions are over the pixel budget. `None` (unknown dims, e.g. a
 /// format the indexer could not measure) cannot be pre-judged, so it is not over budget here;
 /// the decoder's own gate backstops it.
+#[allow(dead_code)]
 pub(crate) fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
     matches!(dims, Some((w, h)) if exceeds_pixel_budget(u64::from(w), u64::from(h)))
 }
@@ -83,6 +90,7 @@ pub(crate) fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
 /// Whether a side image is worth fetching + decoding at all: a supported format AND not a
 /// known decompression bomb. An un-decodable item goes straight to the broken placeholder,
 /// never fetched.
+#[allow(dead_code)]
 pub(crate) fn is_decodable(format: Option<ImageFormat>, dims: Option<(u16, u16)>) -> bool {
     decode_kind(format) != Decode::Broken && !dims_over_budget(dims)
 }

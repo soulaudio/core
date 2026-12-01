@@ -447,9 +447,9 @@ fn upper_lt(a: &str, b: &str) -> bool {
 }
 
 /// Pick the best cover among `candidates` (file name, size): the highest
-/// [`COVER_STEMS`] priority wins; on a stem-rank tie, `tiebreak` decides by
+/// `COVER_STEMS` priority wins; on a stem-rank tie, `tiebreak` decides by
 /// size; on a further tie, the name that sorts first upper-cased wins.
-/// Non-image files, and stems matching no [`COVER_STEMS`] entry, are
+/// Non-image files, and stems matching no `COVER_STEMS` entry, are
 /// ignored. Returns the winner's index, or `None` if none match. A single
 /// linear scan over `candidates`: no allocation.
 pub fn best_cover(candidates: &[(&str, u64)], tiebreak: Tiebreak) -> Option<usize> {
