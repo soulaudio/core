@@ -28,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use soul_audio_catalog::{Catalog, SideKind};
+use soul_audio_catalog::{Catalog, SideFileRec, SideKind};
 use soul_audio_tags::side::{Tiebreak, best_cover};
 
 use crate::decode::Produced;
@@ -161,6 +161,32 @@ fn track_cover(lib: &soul_audio_library::Library, track: u32, want: DisplaySize)
     }
 }
 
+/// The `index`-th IMAGE side file of `album` (skipping cue/log/nfo/lyrics/
+/// other non-image sides) — the ONE shared definition of "the Nth scanned
+/// image", so [`scan_local`] (which serves these bytes) and the
+/// `MediaStore::stamp_for` disk-cache key (which must key off the exact same
+/// side) can never drift onto different files. A disk stamp keyed off a
+/// sibling non-image side would otherwise survive an in-place replacement of
+/// the actual served image and keep serving a stale cached thumbnail forever
+/// (see the Task 15 review). `None` if `album` has fewer than `index + 1`
+/// image sides.
+pub(crate) fn nth_image_side<C: Catalog>(cat: &C, album: u32, index: u32) -> Option<SideFileRec> {
+    let mut images_seen = 0u32;
+    for i in 0..cat.side_file_count(album) {
+        let Ok(side) = cat.side_file(album, i) else {
+            continue;
+        };
+        if side.kind != SideKind::Image {
+            continue;
+        }
+        if images_seen == index {
+            return Some(side);
+        }
+        images_seen += 1;
+    }
+    None
+}
+
 /// A local album's `index`-th scan IMAGE: resolve the side file's root-relative
 /// name against the album root (the representative track's parent), then read
 /// the file. `None` / out-of-range / a read failure -> `Failed` (a local source
@@ -171,29 +197,17 @@ fn scan_local(
     index: u32,
     want: DisplaySize,
 ) -> Produced {
-    // One locked read: the representative track + the index-th image side
-    // file's resolved relative name. `path_of` re-locks, so it must run AFTER
-    // this closure releases the catalog lock (the mutex is not reentrant).
+    // One locked read: the representative track + the index-th IMAGE side
+    // file's resolved relative name, both via the shared `nth_image_side`
+    // helper. `path_of` re-locks, so it must run AFTER this closure releases
+    // the catalog lock (the mutex is not reentrant).
     let resolved = lib.read(|repo| -> Option<(u32, String)> {
-        let albums = repo.albums();
-        let rep = albums.track(album, 0).ok()?;
-        let mut images_seen = 0u32;
-        for i in 0..albums.side_file_count(album) {
-            let Ok(side) = albums.side_file(album, i) else {
-                continue;
-            };
-            if side.kind != SideKind::Image {
-                continue;
-            }
-            if images_seen == index {
-                let mut buf = [0u8; 1024];
-                let n = repo.catalog().resolve_str(side.name, &mut buf).ok()?;
-                let name = core::str::from_utf8(&buf[..n]).ok()?.to_string();
-                return Some((rep, name));
-            }
-            images_seen += 1;
-        }
-        None
+        let rep = repo.albums().track(album, 0).ok()?;
+        let side = nth_image_side(repo.catalog(), album, index)?;
+        let mut buf = [0u8; 1024];
+        let n = repo.catalog().resolve_str(side.name, &mut buf).ok()?;
+        let name = core::str::from_utf8(&buf[..n]).ok()?.to_string();
+        Some((rep, name))
     });
     let Some((rep, name)) = resolved else {
         return Produced::Failed;

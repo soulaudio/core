@@ -71,7 +71,7 @@ use crate::mem::ByteLru;
 use crate::pool::{PoolHandle, Priority};
 use crate::remote::RemoteMediaSource;
 use crate::request::{CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier};
-use crate::retrieve::retrieve;
+use crate::retrieve::{nth_image_side, retrieve};
 use crate::thumbhash::{placeholder_rgba, thumbhash_of};
 
 /// The canonical set of resolution buckets, for enumerating a request's slots
@@ -292,24 +292,25 @@ impl MediaStore {
             MediaRequest::TrackCover(id) => Some(u64::from(*id)),
             // An artist avatar keys by its cover-track id, same reasoning.
             MediaRequest::ArtistAvatar { cover_id, .. } => Some(u64::from(*cover_id)),
-            // A scan keys by the side file's already-computed XXH3-64 content
-            // key (in-memory, from the catalog); `0` = not computed -> no stamp,
-            // so it simply won't disk-cache. NOTE: this reads `side_file(album,
-            // index)` by the raw side-file index, per the task brief; `retrieve`
-            // carries the true scan identity, so a stamp keyed off a sibling
-            // side only affects disk-cache hit rate, never which bytes serve.
+            // A scan keys by the `index`-th IMAGE side's already-computed
+            // XXH3-64 content key (in-memory, from the catalog), via the SAME
+            // `nth_image_side` helper `retrieve::scan_local` resolves the
+            // served bytes through — so this can never key off a sibling
+            // non-image side (a stamp keyed off the wrong side would survive
+            // an in-place replacement of the actual served image and keep
+            // `try_disk` serving a stale cached thumbnail forever). `0` = not
+            // computed -> degrade to a (size, mtime) mix, matching how the
+            // other stamp_for arms (e.g. `Custom`) degrade.
             MediaRequest::Scan {
                 source_uid,
                 album_uid,
                 index,
             } => {
                 let album = self.lib.album_id_for(*source_uid, *album_uid)?;
-                let key = self
+                let side = self
                     .lib
-                    .read(|repo| repo.albums().side_file(album, *index))
-                    .ok()?
-                    .content_key;
-                (key != 0).then_some(key)
+                    .read(|repo| nth_image_side(repo.catalog(), album, *index))?;
+                Some(mix_stamp(side.content_key, side.size, side.mtime_s))
             }
             // A LOCAL album keys by its representative track id (stable per bake,
             // consistent with the embedded-cover keying, and no UI-thread file
@@ -355,10 +356,14 @@ impl MediaStore {
     }
 
     /// Schedule the retrieval + decode of `ck` on the pool. The job runs
-    /// `retrieve` (Task 12) then decodes to RGBA, persists the Thumb to disk
+    /// `retrieve` (Task 12), decodes to RGBA, and persists the Thumb to disk
     /// with its ThumbHash sidecar, pushes the [`Completion`] to `done`, and
-    /// fires `on_ready`. A panic anywhere in retrieve/decode is recovered to a
-    /// `Failed` completion so the key is never left zombied in `inflight`.
+    /// fires `on_ready`. The ENTIRE body (retrieve + decode + persist_thumb +
+    /// completion build) runs inside ONE `catch_unwind`: a panic ANYWHERE in
+    /// it is recovered to a `Failed` completion for `ck`, so a completion is
+    /// ALWAYS pushed and `ck` can never be left zombied in `inflight` (the
+    /// pool's own per-job `catch_unwind` keeps the worker thread alive either
+    /// way; this one guarantees the mailbox write happens).
     fn schedule(
         &self,
         ck: CacheKey,
@@ -379,24 +384,25 @@ impl MediaStore {
         let on_ready = self.on_ready.clone();
 
         let job = move || {
-            // retrieve (worker-side) then decode all the way to RGBA. Recover a
-            // panic to `None` so a completion is ALWAYS pushed (drains inflight).
-            let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // A separate owned copy for the unwind fallback below: the success
+            // path moves `ck` into the inner closure, so the panic path needs
+            // its own copy to still build a completion for the right key.
+            let ck_for_panic = ck.clone();
+            let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
                 let produced = {
                     let guard = lock(&custom);
                     retrieve(&req, size, max_px, &lib, &*remote, &guard)
                 };
-                decode_to_rgba(produced, max_px)
-            }))
-            .unwrap_or(None);
-
-            let completion = match decoded {
-                Some((w, h, rgba)) => {
-                    let hash = persist_thumb(&disk, tier, w, h, &rgba, disk_key);
-                    (ck, Ready::Image(Image { w, h, rgba }), hash, content)
+                match decode_to_rgba(produced, max_px) {
+                    Some((w, h, rgba)) => {
+                        let hash = persist_thumb(&disk, tier, w, h, &rgba, disk_key);
+                        (ck, Ready::Image(Image { w, h, rgba }), hash, content)
+                    }
+                    None => (ck, Ready::Failed, None, content),
                 }
-                None => (ck, Ready::Failed, None, content),
-            };
+            }))
+            .unwrap_or((ck_for_panic, Ready::Failed, None, content));
+
             lock(&done).push_back(completion);
 
             // Wake the caller OUTSIDE the lock (clone the Arc out, then call).
@@ -959,6 +965,136 @@ mod tests {
         assert!(
             store.get(req, big()).full.is_none(),
             "forget drops the cached full; the next get re-resolves (cold)"
+        );
+    }
+
+    /// A `Library` fixture for ONE album whose side files are interleaved:
+    /// raw index 0 is a non-image `Info` side (`notes.txt`), raw index 1 is
+    /// the album's ONLY image side (`Scans/Front.jpg`). Used to prove
+    /// `stamp_for`'s `Scan` arm keys the disk stamp off the index-th IMAGE
+    /// side (via the shared `nth_image_side` helper `retrieve::scan_local`
+    /// also resolves through), never off `side_file(album, index)` by raw
+    /// index — the Task 15 review's reachable-stale-thumbnail bug.
+    fn build_library_with_interleaved_sides(root: &Path) -> Library {
+        let dir = root.join("Artist").join("Interleaved");
+        write(&dir.join("01 - A.flac"), b"not a real flac, just bytes");
+
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Artist".into(),
+                parent: 0,
+            },
+            FolderInput {
+                path: "Artist/Interleaved".into(),
+                parent: 1,
+            },
+        ];
+        let albums = vec![AlbumMeta {
+            title: "Interleaved".into(),
+            folder: 2,
+            disc_count: 1,
+            uid: UID_A,
+            ..Default::default()
+        }];
+        let tracks = vec![TrackInput {
+            title: "A".into(),
+            album: 0,
+            folder: 2,
+            disc_no: 1,
+            track_no: 1,
+            file_name: "01 - A.flac".into(),
+            uid: 1,
+            ..Default::default()
+        }];
+        let side_files = vec![
+            // Raw index 0: a non-image side. Its content_key (999) is the
+            // stamp the OLD buggy code (raw `side_file(album, index)`) would
+            // key off for `Scan { index: 0 }`.
+            SideFileInput {
+                album: 0,
+                name: "notes.txt".into(),
+                kind: SideKind::Info,
+                role: SideRole::Other,
+                disc: 0,
+                size: 10,
+                mtime_s: 100,
+                content_key: 999,
+                detail: SideDetail::Info(soul_audio_catalog::InfoKind::Txt),
+            },
+            // Raw index 1, but the ONLY image side -> image-index 0. Its
+            // content_key (123_456) is the stamp the FIXED code must key off
+            // for `Scan { index: 0 }`.
+            SideFileInput {
+                album: 0,
+                name: "Scans/Front.jpg".into(),
+                kind: SideKind::Image,
+                role: SideRole::Front,
+                disc: 0,
+                size: 20,
+                mtime_s: 200,
+                content_key: 123_456,
+                detail: SideDetail::Image {
+                    format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                    width: 3,
+                    height: 3,
+                },
+            },
+        ];
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    #[test]
+    fn scan_stamp_keys_by_image_side_index_not_raw_side_index() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let lib = Arc::new(build_library_with_interleaved_sides(root.path()));
+        let cfg = MediaConfig {
+            cache_dir: cache.path().to_path_buf(),
+            custom_dir: custom.path().to_path_buf(),
+            mem_budget: 8 * 1024 * 1024,
+            workers: 1,
+        };
+        let store = MediaStore::new(lib, Arc::new(FakeRemote), cfg);
+
+        let req = MediaRequest::Scan {
+            source_uid: SRC,
+            album_uid: UID_A,
+            index: 0,
+        };
+        let stamp = store.stamp_for(&req);
+
+        // The image-index-0 side (raw index 1, `Scans/Front.jpg`) has
+        // content_key 123_456; `retrieve::scan_local` is the one that SERVES
+        // this side for `Scan { index: 0 }` (it skips the non-image
+        // `notes.txt`). The stamp must match it, not the raw-index-0 sibling
+        // (`notes.txt`, content_key 999) the old buggy code read.
+        assert_eq!(
+            stamp,
+            Some(123_456),
+            "stamp_for(Scan) must key off the index-th IMAGE side (the one \
+             retrieve::scan_local actually serves), not raw side_file(album, index)"
+        );
+        assert_ne!(
+            stamp,
+            Some(999),
+            "must not key off the non-image sibling at raw index 0 -- this is the \
+             reachable stale-thumbnail bug: an in-place replace of Front.jpg would \
+             change ITS content_key but not notes.txt's, so a stamp keyed off \
+             notes.txt would recompute identically and try_disk would keep serving \
+             the old Front.jpg thumbnail forever"
         );
     }
 
