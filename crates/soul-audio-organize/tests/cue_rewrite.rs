@@ -208,7 +208,7 @@ fn a_legacy_cue_with_a_non_ascii_name_is_copied_unchanged_and_reported() {
     assert_eq!(entry(&p, &cue_src).rewritten, None);
     assert_eq!(
         p.cues_not_rewritten,
-        vec![(cue_src.clone(), CueNotRewritten::UnsupportedEncoding)]
+        vec![(cue_src, CueNotRewritten::UnsupportedEncoding)]
     );
     let s = apply(&p, |_| {}).unwrap();
     assert!(s.failed.is_empty(), "{:?}", s.failed);
@@ -236,7 +236,7 @@ fn an_existing_destination_cue_is_compared_against_the_rewritten_bytes() {
     );
 
     // Same length, different bytes: a different file — never overwritten.
-    let mut other = want.clone();
+    let mut other = want;
     other[0] = b'X';
     std::fs::write(&cue_dst, &other).unwrap();
     let p = plan_box(&src, &dest, "artist-album", Strategy::Copy);

@@ -347,7 +347,7 @@ impl CeltDecoder {
         // §4.3.1; the omission produced sustained divergence after a silent CELT
         // frame in the RFC 8251 vectors).
         if silence {
-            for e in self.old_ebands[..c * NUM_BANDS].iter_mut() {
+            for e in &mut self.old_ebands[..c * NUM_BANDS] {
                 *e = ENERGY_FLOOR;
             }
         }

@@ -410,7 +410,7 @@ impl SilkChannel {
             // Gain-adjustment factor + short-term state rescale.
             let gain_adj_q16 = if gain_q16 != self.prev_gain_q16 {
                 let g = div32_var_q(self.prev_gain_q16, gain_q16, 16);
-                for v in s_lpc_q14[..MAX_LPC_ORDER].iter_mut() {
+                for v in &mut s_lpc_q14[..MAX_LPC_ORDER] {
                     *v = smulww(g, *v);
                 }
                 g
@@ -750,7 +750,7 @@ impl SilkDecoder {
                     ch.update_out_buf(&xq[..frame_length], fs_khz as usize, frame_length);
                 } else {
                     // Mid-only: zero the (undecoded) side signal.
-                    for s in buf[1][2..2 + frame_length].iter_mut() {
+                    for s in &mut buf[1][2..2 + frame_length] {
                         *s = 0;
                     }
                 }

@@ -538,14 +538,12 @@ fn extract_raw(path: &Path) -> RawTrack {
         disc_subtitle: tags
             .disc_subtitle
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
+            .map_or("", str::trim)
             .to_owned(),
         mb_album_id: tags
             .musicbrainz_album_id
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
+            .map_or("", str::trim)
             .to_owned(),
         duration_ms: duration_ms(&facts),
         sample_rate: facts.sample_rate.unwrap_or(0),
@@ -692,8 +690,7 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     FileStamp {
         mtime_ns,
         size: meta.len(),

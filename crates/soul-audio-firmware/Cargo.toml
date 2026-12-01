@@ -33,4 +33,11 @@ embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "execu
 embassy-stm32 = { version = "0.6.0", features = ["stm32h743zi", "memory-x", "time-driver-any", "defmt"] }
 embedded-sdmmc = { version = "0.9.0", default-features = false }
 static_cell = "2"
+
+[package.metadata.cargo-machete]
+# cortex-m / cortex-m-rt provide the reset vector + intrinsics, and embassy-time
+# the time driver, for this no_std/no_main firmware. They are required to link
+# even though nothing `use`s them directly, so cargo-machete must ignore them
+# (removing them would break the thumbv7em cross-build the gate runs).
+ignored = ["cortex-m", "cortex-m-rt", "embassy-time"]
 # Embassy deps are added via `cargo add` (versions move fast) — see the plan.

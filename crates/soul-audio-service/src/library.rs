@@ -49,8 +49,7 @@ const MAX_DEPTH: usize = 64;
 fn is_supported(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| SUPPORTED.contains(&e.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+        .is_some_and(|e| SUPPORTED.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// A dotfile / dot-directory to skip during the scan. This excludes macOS

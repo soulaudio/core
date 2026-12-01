@@ -224,7 +224,7 @@ mod tests {
         );
 
         // An unknown unit kind is dropped on load (forward-compat).
-        let mut cfg2 = cfg.clone();
+        let mut cfg2 = cfg;
         cfg2.chain.push(DspUnitCfg {
             kind: "compressor".to_string(),
             name: None,

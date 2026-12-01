@@ -167,8 +167,7 @@ fn corpus_files(lib: &Path) -> Vec<PathBuf> {
         .filter(|p| {
             p.extension()
                 .and_then(|e| e.to_str())
-                .map(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
+                .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
         })
         .collect();
     files.sort();

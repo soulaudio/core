@@ -412,7 +412,7 @@ impl<P: AsRef<[f32]> + AsMut<[f32]>> Convolver<P> {
                 // y[n] = Σ h[k]·x[n−k], walking the ring back from the newest.
                 let mut acc = 0.0f32;
                 let mut idx = cursor;
-                for &h in ir.iter() {
+                for &h in ir {
                     acc += h * hist[idx];
                     idx = if idx == 0 { taps - 1 } else { idx - 1 };
                 }
@@ -565,7 +565,7 @@ impl<P: AsRef<[f32]> + AsMut<[f32]>> DspStage for Convolver<P> {
             Mode::Bypass => {}
             Mode::Direct { taps } => self.process_direct(buf, channels, taps),
             Mode::Partitioned { partitions, .. } => {
-                self.process_partitioned(buf, channels, partitions)
+                self.process_partitioned(buf, channels, partitions);
             }
         }
     }

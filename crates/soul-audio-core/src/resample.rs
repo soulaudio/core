@@ -260,7 +260,7 @@ impl Resampler {
         let inc = l as f64 * ratio_c;
         let half_f = half as f64;
         let ch = self.channels;
-        for a in acc[..ch].iter_mut() {
+        for a in &mut acc[..ch] {
             *a = 0.0;
         }
         // Left wing: input i0, i0-1, …; distances eta, eta+1, …
@@ -282,7 +282,7 @@ impl Resampler {
             di += 1;
         }
         let rc = ratio_c as f32;
-        for a in acc[..ch].iter_mut() {
+        for a in &mut acc[..ch] {
             *a *= rc;
         }
     }

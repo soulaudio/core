@@ -49,7 +49,7 @@ pub(crate) fn stereo_decode_pred(rd: &mut RangeDecoder) -> [i32; 2] {
     let n = rd.decode_icdf(&STEREO_PRED_JOINT_ICDF, 8) as i32;
     ix[0][2] = n / 5; // silk_DIV32_16 (truncating)
     ix[1][2] = n - 5 * ix[0][2];
-    for row in ix.iter_mut() {
+    for row in &mut ix {
         row[0] = rd.decode_icdf(&UNIFORM3_ICDF, 8) as i32;
         row[1] = rd.decode_icdf(&UNIFORM5_ICDF, 8) as i32;
     }

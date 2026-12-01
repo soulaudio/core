@@ -469,7 +469,7 @@ fn get_words_lossless<S: Source>(
         cs += 1;
     }
     // Any remaining samples (shouldn't happen for valid data) stay zero.
-    for s in buffer[cs..].iter_mut() {
+    for s in &mut buffer[cs..] {
         *s = 0;
     }
 }
@@ -1070,7 +1070,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
             skip(&mut self.src, body_remaining)?;
 
             // Decorrelation passes, in array order.
-            for p in passes[..num_terms].iter_mut() {
+            for p in &mut passes[..num_terms] {
                 if decode_mono {
                     p.run_mono(&mut self.pcm.as_mut()[..n_samples]);
                 } else {
@@ -1107,7 +1107,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
                     // `wrapping_shl` masks them to < 32 and the ±1 wraps, so a
                     // crafted value can't panic (the reference's int32 math wraps).
                     let (zeros, ones, dups) = (u32::from(zeros), u32::from(ones), u32::from(dups));
-                    for v in self.pcm.as_mut()[..n_samples].iter_mut() {
+                    for v in &mut self.pcm.as_mut()[..n_samples] {
                         if zeros != 0 {
                             *v = v.wrapping_shl(zeros);
                         } else if ones != 0 {
@@ -1125,7 +1125,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> WavpackDecoder<S, P> {
             }
             let shift = shift & 0x1f;
             if shift != 0 {
-                for v in self.pcm.as_mut()[..n_samples].iter_mut() {
+                for v in &mut self.pcm.as_mut()[..n_samples] {
                     *v = v.wrapping_shl(shift);
                 }
             }

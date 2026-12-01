@@ -799,7 +799,7 @@ impl<S: Source> Read for MatroskaVorbisOgg<S> {
             }
             if self.body_pos < self.body_len() {
                 let take = (self.body_len() - self.body_pos).min(buf.len() - w);
-                for b in buf[w..w + take].iter_mut() {
+                for b in &mut buf[w..w + take] {
                     *b = self.body_byte(self.body_pos);
                     self.body_pos += 1;
                 }

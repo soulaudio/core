@@ -1,0 +1,15 @@
+# Clippy tuning for the quality gate.
+#
+# `cognitive_complexity` is a nursery lint enabled at `warn` in
+# `[workspace.lints.clippy]`. The audio codec / DSP hot paths are inherently
+# complex (the worst existing function scores 46), so rather than refactor them
+# or spray #[allow]s we RATCHET the threshold just above today's worst: the gate
+# hard-fails only NEW functions that exceed it, while existing ones are
+# grandfathered. Lower this over time as the hot paths get simplified.
+cognitive-complexity-threshold = 50
+
+# Note: `too_many_lines` (clippy::pedantic, fixed 100-line threshold, NOT
+# configurable) is deliberately NOT enabled. It fired 34 times on inherently
+# long decode/DSP functions (up to 439 lines) with no way to ratchet, so it would
+# force either risky refactors or allow-spam. `cognitive_complexity` above is the
+# ratchetable proxy for "this function is too complex".

@@ -787,12 +787,7 @@ mod tests {
         std::fs::copy(testdata("tagged.flac"), &a).unwrap();
         std::fs::copy(testdata("arted.flac"), &b).unwrap();
 
-        let out = plan(
-            &[a.clone(), b.clone()],
-            &dest,
-            &artist_album(),
-            Strategy::Copy,
-        );
+        let out = plan(&[a, b], &dest, &artist_album(), Strategy::Copy);
 
         assert_eq!(out.dest_root, dest);
         assert_eq!(out.entries.len(), 2);
@@ -827,12 +822,7 @@ mod tests {
         let a = src.join("a.flac");
         std::fs::copy(testdata("tagged.flac"), &a).unwrap();
 
-        let out = plan(
-            &[a.clone(), a.clone()],
-            &dest,
-            &artist_album(),
-            Strategy::Copy,
-        );
+        let out = plan(&[a.clone(), a], &dest, &artist_album(), Strategy::Copy);
 
         assert_eq!(out.entries.len(), 2);
         assert_eq!(out.entries[0].action, Action::Copy);

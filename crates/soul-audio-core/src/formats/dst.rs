@@ -504,7 +504,7 @@ impl DstDecoder {
 
         build_filter(&mut self.filter, &self.fsets)?;
 
-        for st in self.status.iter_mut() {
+        for st in &mut self.status {
             *st = [0xAA; 16];
         }
         self.out[..fb].fill(0);

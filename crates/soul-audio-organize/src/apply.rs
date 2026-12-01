@@ -519,12 +519,7 @@ mod tests {
         std::fs::copy(testdata("tagged.flac"), &a).unwrap();
 
         // Same file twice → plan = [Copy, SkipDuplicate].
-        let p = plan(
-            &[a.clone(), a.clone()],
-            &dest,
-            &artist_album(),
-            Strategy::Copy,
-        );
+        let p = plan(&[a.clone(), a], &dest, &artist_album(), Strategy::Copy);
         let summary = apply(&p, |_| {}).unwrap();
 
         assert_eq!(summary.copied, 1);
