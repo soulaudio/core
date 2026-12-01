@@ -28,6 +28,7 @@ mod decode;
 mod disk;
 mod generated;
 mod mem;
+mod pool;
 mod remote;
 mod request;
 mod retrieve;
