@@ -2570,6 +2570,7 @@ dependencies = [
  "soul-audio-catalog",
  "soul-audio-library",
  "soul-audio-tags",
+ "tempfile",
  "thumbhash",
 ]
 
