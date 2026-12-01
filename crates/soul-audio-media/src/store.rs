@@ -178,6 +178,7 @@ impl MediaStore {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.cached_placeholder(&ck),
+                source: None,
             };
         }
         // The content stamp (size-INDEPENDENT, memoized) does double duty: the
@@ -209,6 +210,7 @@ impl MediaStore {
             return MediaFrame {
                 full: None,
                 placeholder: self.cached_placeholder(&ck),
+                source: None,
             };
         }
         if tier == Tier::Thumb {
@@ -224,6 +226,7 @@ impl MediaStore {
         MediaFrame {
             full: None,
             placeholder: self.cached_placeholder(&ck),
+            source: None,
         }
     }
 
@@ -242,6 +245,7 @@ impl MediaStore {
         Some(MediaFrame {
             full: Some(img),
             placeholder,
+            source: None,
         })
     }
 
@@ -456,6 +460,7 @@ impl MediaStore {
             return MediaFrame {
                 full: None,
                 placeholder: self.cached_placeholder(&ck),
+                source: None,
             };
         }
         match ready {
@@ -464,6 +469,7 @@ impl MediaStore {
                 MediaFrame {
                     full: None,
                     placeholder: self.cached_placeholder(&ck),
+                    source: None,
                 }
             }
             Ready::Image(img) => {
@@ -478,6 +484,7 @@ impl MediaStore {
                 MediaFrame {
                     full: Some(img),
                     placeholder,
+                    source: None,
                 }
             }
         }

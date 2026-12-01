@@ -28,6 +28,22 @@ pub enum Tier {
     Full,
 }
 
+/// Where a resolved image came from. The app reads this to tell REAL art
+/// (anything but `Generated`) from the deterministic generated fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArtSource {
+    /// A track's embedded front picture.
+    Embedded,
+    /// An external cover file next to the track / in an art subdir.
+    External,
+    /// A `RemoteMediaSource` fetch (cover or side).
+    Remote,
+    /// A user-set override from the `CustomStore`.
+    Custom,
+    /// A deterministic generated PNG — NOT real art.
+    Generated,
+}
+
 /// What a caller is asking `MediaStore` for. Each variant names a different
 /// resolution path (Task 12's `retrieve`): a track's embedded/external cover,
 /// an album cover addressed by its durable `(source_uid, album_uid)` pair, a
@@ -67,11 +83,28 @@ pub enum MediaEntity {
 
 /// A progressively-ready decode result: the placeholder is available near
 /// instantly (ThumbHash or a blur), `full` fills in once the real decode (or
-/// cache hit) completes.
+/// cache hit) completes. `source` carries `full`'s provenance once known.
 #[derive(Clone, Debug)]
 pub struct MediaFrame {
     pub full: Option<Image>,
     pub placeholder: Option<Image>,
+    /// `Some(..)` once `full`'s provenance is known (a fresh decode or a warm
+    /// mem hit). `None` on a cold disk hit (the provenance byte is not retained
+    /// on disk) and on placeholder-only frames — `is_real_art()` stays correct
+    /// regardless.
+    pub source: Option<ArtSource>,
+}
+
+impl MediaFrame {
+    /// Total real-vs-generated predicate, correct on EVERY path (fresh decode,
+    /// warm mem hit, cold disk hit). A present `full` whose source is not
+    /// `Generated` is real art; generated art ALWAYS carries `Some(Generated)`,
+    /// and generated art is never disk-cached, so a disk hit (source `None`)
+    /// is always real.
+    #[must_use]
+    pub fn is_real_art(&self) -> bool {
+        self.full.is_some() && self.source != Some(ArtSource::Generated)
+    }
 }
 
 /// Raw decoded RGBA pixels. Not `rune::Image`: this crate is headless and
@@ -207,8 +240,49 @@ mod tests {
         let frame = MediaFrame {
             full: Some(img.clone()),
             placeholder: None,
+            source: None,
         };
         assert!(frame.full.is_some());
         assert!(frame.placeholder.is_none());
+    }
+
+    #[test]
+    fn is_real_art_is_total_across_fresh_mem_and_disk_paths() {
+        let img = Image {
+            w: 1,
+            h: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        // Fresh/mem real art: full present, source a real variant.
+        let real = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: Some(ArtSource::Embedded),
+        };
+        assert!(real.is_real_art());
+        // Cold disk hit: full present, source None (provenance byte not on disk) -> still real.
+        let disk = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: None,
+        };
+        assert!(
+            disk.is_real_art(),
+            "a disk-served thumb is real even with no source byte"
+        );
+        // Generated fallback: full present but source Generated -> NOT real art.
+        let generated = MediaFrame {
+            full: Some(img.clone()),
+            placeholder: None,
+            source: Some(ArtSource::Generated),
+        };
+        assert!(!generated.is_real_art());
+        // Nothing decoded yet -> not real.
+        let empty = MediaFrame {
+            full: None,
+            placeholder: None,
+            source: None,
+        };
+        assert!(!empty.is_real_art());
     }
 }
