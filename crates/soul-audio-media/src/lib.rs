@@ -10,13 +10,12 @@
 //!
 //! This is the scaffold: the request model (`request.rs`), the decode path
 //! (`decode.rs`, Task 6), ThumbHash generation (`thumbhash.rs`, Task 7), the
-//! byte-budgeted RGBA memory cache (`mem.rs`, Task 8), and the content-addressed
-//! disk thumb cache (`disk.rs`, Task 9) are wired up. The modules below land
-//! task-by-task per
-//! `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
+//! byte-budgeted RGBA memory cache (`mem.rs`, Task 8), the content-addressed
+//! disk thumb cache (`disk.rs`, Task 9), and deterministic generated covers
+//! (`generated.rs`, Task 10) are wired up. The modules below land task-by-task
+//! per `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
 //!
 //! ```text
-//! mod generated; // Task 10 -- deterministic generated covers
 //! mod remote;    // Task 11 -- the RemoteMediaSource trait
 //! mod custom;    // Task 13 -- custom-art store
 //! mod retrieve;  // Task 12 -- per-request byte retrieval
@@ -26,8 +25,10 @@
 
 mod decode;
 mod disk;
+mod generated;
 mod mem;
 mod request;
 mod thumbhash;
 
+pub use generated::{album_seed, artist_seed};
 pub use request::*;
