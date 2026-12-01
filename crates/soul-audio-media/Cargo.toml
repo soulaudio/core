@@ -15,13 +15,14 @@ soul-audio-library = { path = "../soul-audio-library" }
 soul-audio-catalog = { path = "../soul-audio-catalog", features = ["std"] }
 soul-audio-tags = { path = "../soul-audio-tags", features = ["std"] }
 image = { version = "0.25", default-features = false, features = [
-    "jpeg",
     "png",
+    "jpeg",
     "webp",
     "gif",
+    "tiff",
     "bmp",
 ] }
-jxl-oxide = "0.12"
+jxl = "0.8"
 thumbhash = "0.1"
 dirs = "6"
 libm = "0.2"

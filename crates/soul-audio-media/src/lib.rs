@@ -8,12 +8,11 @@
 //!
 //! # Status
 //!
-//! This is the scaffold: only the request model (`request.rs`) is wired up.
-//! The modules below land task-by-task per
-//! `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
+//! This is the scaffold: the request model (`request.rs`) and the decode
+//! path (`decode.rs`, Task 6) are wired up. The modules below land
+//! task-by-task per `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
 //!
 //! ```text
-//! mod decode;    // Task 6  -- decode -> RGBA + downscale (image + jxl-oxide)
 //! mod thumbhash; // Task 7  -- ThumbHash gen + blur placeholder
 //! mod mem;       // Task 8  -- byte-budgeted RGBA memory cache
 //! mod disk;      // Task 9  -- content-addressed disk thumb cache
@@ -25,6 +24,7 @@
 //! // Task 15 adds the MediaStore facade (MediaConfig/MediaStore) to this file.
 //! ```
 
+mod decode;
 mod request;
 
 pub use request::*;
