@@ -90,6 +90,8 @@ fn absent_features_cost_no_sections() {
     }
     assert_eq!(r.track_uid(0), None);
     assert_eq!(r.id_for_uid(10), None);
+    // No ALBUM_UIDS section: the album-uid reverse lookup is a miss too.
+    assert_eq!(r.album_id_for_uid(10), None);
 }
 
 #[test]
@@ -110,6 +112,11 @@ fn uids_and_audio_keys_round_trip_and_index() {
     assert_eq!(r.audio_key(2), Some(AudioKey(0x8000_0000_0000_0007)));
     assert_eq!(r.audio_key(0), None);
     assert_eq!((r.album_uid(0), r.album_uid(1)), (None, Some(99)));
+    // The album-uid reverse lookup (linear scan of ALBUM_UIDS): uid 99 -> album
+    // 1; NO_UID and unknown uids are misses (album 0 stores 0, never matched).
+    assert_eq!(r.album_id_for_uid(99), Some(1));
+    assert_eq!(r.album_id_for_uid(0), None);
+    assert_eq!(r.album_id_for_uid(1234), None);
     let mut dup = base();
     dup.tracks[1].uid = 30;
     assert!(matches!(
