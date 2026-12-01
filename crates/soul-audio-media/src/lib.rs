@@ -30,6 +30,7 @@ mod generated;
 mod mem;
 mod remote;
 mod request;
+mod retrieve;
 mod thumbhash;
 
 pub use custom::{COVER_EXTS, COVER_MAX_BYTES, CustomStore};

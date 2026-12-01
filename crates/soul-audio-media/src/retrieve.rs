@@ -1,0 +1,834 @@
+//! Per-request byte retrieval: resolve ONE [`MediaRequest`] to the raw encoded
+//! bytes (or generated pixels, or [`Produced::Failed`]) the decode pool will
+//! turn into RGBA. This is the single catalog-aware resolver the design spec's
+//! "Per-request retrieval" table describes; all path/side/album resolution
+//! goes through [`soul_audio_library::Library`], never ad-hoc catalog access.
+//!
+//! Ports the app's `app/src/media/mod.rs` `produce*` orchestration and the
+//! backend's `soul-player-backend/src/art.rs` cover resolution
+//! (`cover_bytes`/`external_cover`/`embedded_cover`/`mime_from_ext`, the
+//! `COVER_STEMS`/`COVER_EXTS`/`ART_SUBDIRS`/`MAX_ART_BYTES` constants), adapted
+//! to resolve via `Library` instead of the app's `PlayerHandle`:
+//! - the external-cover directory scan gathers `(name, size)` candidates and
+//!   defers the name-priority + tiebreak to the shared
+//!   [`soul_audio_tags::side::best_cover`] (Task 2), with
+//!   [`Tiebreak::Smallest`](soul_audio_tags::side::Tiebreak::Smallest) — the
+//!   display path wants the smallest matching file (a front scan, not a large
+//!   insert), unlike the import baker's `Largest`;
+//! - embedded art is read with the tags crate directly (no `soul-audio-import`
+//!   dependency), mirroring that crate's private `embedded_cover`;
+//! - the non-local (remote) arms call [`RemoteMediaSource`] (Task 11);
+//! - `Generated` renders a PNG via [`crate::generated::render_png`] (Task 10);
+//! - `Custom` reads the custom-art store (Task 13).
+//!
+//! Consumed by the decode worker pool / `MediaStore` facade (Task 15); until
+//! that lands nothing in non-test code calls [`retrieve`], hence the
+//! module-level `allow(dead_code)` (consistent with `decode.rs`).
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+use soul_audio_catalog::{Catalog, SideKind};
+use soul_audio_tags::side::{Tiebreak, best_cover};
+
+use crate::decode::Produced;
+use crate::remote::{EncodedImage, RemoteMediaSource};
+use crate::request::{DisplaySize, MediaEntity, MediaRequest};
+
+/// Never load an external image / scan larger than this (40 MiB), matching the
+/// backend's `art::MAX_ART_BYTES`. Distinct from the custom store's 16 MiB cap
+/// and from `decode::MAX_DECODE_BYTES`.
+const MAX_ART_BYTES: u64 = 40 * 1024 * 1024;
+/// Image extensions accepted as a cover file (lower-cased), from
+/// `art::COVER_EXTS`.
+const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp"];
+/// Sibling subdirectories that commonly hold scans/art (lower-cased), from
+/// `art::ART_SUBDIRS`.
+const ART_SUBDIRS: &[&str] = &["scans", "scan", "artwork", "art", "covers", "cover"];
+
+/// Resolve `req` to the encoded bytes (or generated pixels, or `Failed`) a
+/// decode worker will turn into RGBA. `want` carries the display px/scale
+/// stamped onto an `Encoded` result; `max_px` bounds a generated render and the
+/// size requested from a remote host. Pure w.r.t. the catalog (reads only
+/// through `lib`); the only side effects are best-effort local `std::fs` reads
+/// of a track / cover / scan file.
+pub(crate) fn retrieve(
+    req: &MediaRequest,
+    want: DisplaySize,
+    max_px: u32,
+    lib: &soul_audio_library::Library,
+    remote: &dyn RemoteMediaSource,
+    custom: &crate::custom::CustomStore,
+) -> Produced {
+    match req {
+        // Deterministic generated cover: a pure in-core PNG synthesis (Task 10).
+        MediaRequest::Generated(seed) => encoded_png(*seed, max_px, want),
+
+        // A track's own cover: embedded front picture, else external file.
+        MediaRequest::TrackCover(track) => track_cover(lib, *track, want),
+
+        // A local album resolves via its representative track (as TrackCover);
+        // a non-local (remote) album is served by the remote host.
+        MediaRequest::AlbumCover {
+            source_uid,
+            album_uid,
+        } => match lib.album_id_for(*source_uid, *album_uid) {
+            Some(album) => match lib.read(|repo| repo.albums().track(album, 0)) {
+                Ok(rep) => track_cover(lib, rep, want),
+                Err(_) => Produced::Failed,
+            },
+            None => remote_encoded(remote.fetch_cover(*source_uid, *album_uid, max_px), want),
+        },
+
+        // The representative cover track's art, else the generated fallback for
+        // the carried seed. (The custom-store-first rung of the spec table is
+        // reached through a `Custom(Artist(..))` request, which carries the
+        // artist name this variant does not — see the task report.)
+        MediaRequest::ArtistAvatar { cover_id, seed } => match track_cover(lib, *cover_id, want) {
+            Produced::Failed => match seed {
+                Some(s) => encoded_png(*s, max_px, want),
+                None => Produced::Failed,
+            },
+            found => found,
+        },
+
+        // A local album's index-th scan image (local fs read), else the remote
+        // host's side image.
+        MediaRequest::Scan {
+            source_uid,
+            album_uid,
+            index,
+        } => match lib.album_id_for(*source_uid, *album_uid) {
+            Some(album) => scan_local(lib, album, *index, want),
+            None => remote_encoded(remote.fetch_side(*source_uid, *album_uid, *index), want),
+        },
+
+        // A user-set override, read from the custom-art store by entity slug.
+        MediaRequest::Custom(entity) => {
+            let path = match entity {
+                MediaEntity::Album {
+                    source_uid,
+                    album_uid,
+                } => custom.album_path(*source_uid, *album_uid),
+                MediaEntity::Artist(name) => custom.artist_path(name),
+            };
+            match path.and_then(|p| read_art_file(&p)) {
+                Some((bytes, mime)) => encoded(bytes, mime, want),
+                None => Produced::Failed,
+            }
+        }
+    }
+}
+
+/// Build an `Encoded` result, stamping the display px/scale.
+fn encoded(bytes: Vec<u8>, mime: String, want: DisplaySize) -> Produced {
+    Produced::Encoded {
+        bytes,
+        mime,
+        px: want.px,
+        scale: want.scale,
+    }
+}
+
+/// Render the generated cover for `seed` at `max_px` as a PNG `Encoded` result.
+fn encoded_png(seed: u64, max_px: u32, want: DisplaySize) -> Produced {
+    encoded(
+        crate::generated::render_png(seed, max_px),
+        "image/png".to_string(),
+        want,
+    )
+}
+
+/// Wrap a remote fetch result, refusing an oversize buffer up front (the host
+/// also caps, but do not rely on the decoder's own limit).
+fn remote_encoded(img: Option<EncodedImage>, want: DisplaySize) -> Produced {
+    match img {
+        Some(img) if img.bytes.len() as u64 <= crate::decode::MAX_DECODE_BYTES => {
+            encoded(img.bytes, img.mime, want)
+        }
+        _ => Produced::Failed,
+    }
+}
+
+/// A track's displayed cover: embedded front picture, else external file.
+fn track_cover(lib: &soul_audio_library::Library, track: u32, want: DisplaySize) -> Produced {
+    let Some(track_path) = lib.path_of(track) else {
+        return Produced::Failed;
+    };
+    match cover_bytes(&track_path) {
+        Some((bytes, mime)) => encoded(bytes, mime, want),
+        None => Produced::Failed,
+    }
+}
+
+/// A local album's `index`-th scan IMAGE: resolve the side file's root-relative
+/// name against the album root (the representative track's parent), then read
+/// the file. `None` / out-of-range / a read failure -> `Failed` (a local source
+/// has no remote to fall back to).
+fn scan_local(
+    lib: &soul_audio_library::Library,
+    album: u32,
+    index: u32,
+    want: DisplaySize,
+) -> Produced {
+    // One locked read: the representative track + the index-th image side
+    // file's resolved relative name. `path_of` re-locks, so it must run AFTER
+    // this closure releases the catalog lock (the mutex is not reentrant).
+    let resolved = lib.read(|repo| -> Option<(u32, String)> {
+        let albums = repo.albums();
+        let rep = albums.track(album, 0).ok()?;
+        let mut images_seen = 0u32;
+        for i in 0..albums.side_file_count(album) {
+            let Ok(side) = albums.side_file(album, i) else {
+                continue;
+            };
+            if side.kind != SideKind::Image {
+                continue;
+            }
+            if images_seen == index {
+                let mut buf = [0u8; 1024];
+                let n = repo.catalog().resolve_str(side.name, &mut buf).ok()?;
+                let name = core::str::from_utf8(&buf[..n]).ok()?.to_string();
+                return Some((rep, name));
+            }
+            images_seen += 1;
+        }
+        None
+    });
+    let Some((rep, name)) = resolved else {
+        return Produced::Failed;
+    };
+    let Some(track_path) = lib.path_of(rep) else {
+        return Produced::Failed;
+    };
+    let Some(album_root) = track_path.parent() else {
+        return Produced::Failed;
+    };
+    // `name` is '/'-separated relative to the album root; re-split into native
+    // components (robust across platforms).
+    let mut scan_path = album_root.to_path_buf();
+    for comp in name.split('/') {
+        scan_path.push(comp);
+    }
+    match read_art_file(&scan_path) {
+        Some((bytes, mime)) => encoded(bytes, mime, want),
+        None => Produced::Failed,
+    }
+}
+
+/// A track's cover bytes: embedded front picture if present, else an external
+/// cover file next to it. Ports `art::cover_bytes`.
+fn cover_bytes(track_path: &Path) -> Option<(Vec<u8>, String)> {
+    embedded_cover(track_path)
+        .or_else(|| external_cover(track_path).and_then(|p| read_art_file(&p)))
+}
+
+/// The track's embedded front-cover (or first picture) via `soul-audio-tags`,
+/// read straight from the file (no `soul-audio-import` dependency). Mirrors
+/// import's private `cover::embedded_cover`.
+fn embedded_cover(track_path: &Path) -> Option<(Vec<u8>, String)> {
+    use soul_audio_tags::{MimeType, PictureKind, read_owned, read_picture_bytes};
+
+    let file = std::fs::File::open(track_path).ok()?;
+    let mut src = embedded_io_adapters::std::FromStd::new(file);
+    let (tags, _facts) = read_owned(&mut src).ok()?;
+    let pic = tags
+        .pictures
+        .iter()
+        .find(|p| matches!(p.usage, PictureKind::FrontCover))
+        .or_else(|| tags.pictures.first())?;
+    if u64::from(pic.data_len) > MAX_ART_BYTES {
+        return None;
+    }
+    let mut src2 = embedded_io_adapters::std::FromStd::new(std::fs::File::open(track_path).ok()?);
+    let bytes = read_picture_bytes(&mut src2, pic).ok()?;
+    let mime = match pic.mime {
+        MimeType::Png => "image/png",
+        _ => "image/jpeg",
+    }
+    .to_string();
+    Some((bytes, mime))
+}
+
+/// Find an external cover-image file for a track: scan the track's own folder
+/// and any `ART_SUBDIRS` sibling, gather `(name, size)` candidates, and defer
+/// the name-priority + tiebreak to the shared [`best_cover`] with
+/// [`Tiebreak::Smallest`] (front scans beat large inserts for a fast thumb).
+/// Ports `art::external_cover`, replacing its inline stem ranking.
+fn external_cover(track_path: &Path) -> Option<PathBuf> {
+    let dir = track_path.parent()?;
+    let mut search_dirs = vec![dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| ART_SUBDIRS.contains(&n.to_ascii_lowercase().as_str()))
+            {
+                search_dirs.push(p);
+            }
+        }
+    }
+
+    // Gather candidates: (leaf name, size) for `best_cover`, with the full path
+    // kept in a parallel vec to map the winning index back.
+    let mut names: Vec<String> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for d in &search_dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue; // AppleDouble / hidden junk
+            }
+            let Some((_, ext)) = name.rsplit_once('.') else {
+                continue;
+            };
+            if !COVER_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+            if size > MAX_ART_BYTES {
+                continue;
+            }
+            names.push(name.to_string());
+            sizes.push(size);
+            paths.push(p);
+        }
+    }
+
+    let candidates: Vec<(&str, u64)> = names
+        .iter()
+        .zip(&sizes)
+        .map(|(n, &s)| (n.as_str(), s))
+        .collect();
+    let idx = best_cover(&candidates, Tiebreak::Smallest)?;
+    paths.into_iter().nth(idx)
+}
+
+/// Read an on-disk art file, capped at [`MAX_ART_BYTES`], returning its bytes
+/// and an ext-derived mime. Ports `art::read_external` + `art::mime_from_ext`.
+fn read_art_file(path: &Path) -> Option<(Vec<u8>, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ART_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some((bytes, mime_from_ext(path).to_string()))
+}
+
+/// A cover file's mime from its extension (ports `art::mime_from_ext`): png /
+/// webp / bmp named explicitly, everything else treated as jpeg.
+fn mime_from_ext(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/jpeg",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use soul_audio_catalog::{SideDetail, SideKind, SideRole};
+    use soul_audio_index::build::{
+        AlbumMeta, CatalogInput, FolderInput, SideFileInput, TrackInput, write_index,
+    };
+    use soul_audio_library::{IndexBlob, Library};
+
+    use super::*;
+    use crate::custom::CustomStore;
+    use crate::remote::EncodedImage;
+    use crate::request::{DisplaySize, MediaEntity, MediaRequest};
+
+    const SRC: u64 = 0xABCD_0000_0000_0001;
+    const UID_A: u32 = 42;
+    const UID_B: u32 = 77;
+
+    fn want() -> DisplaySize {
+        DisplaySize {
+            px: 256.0,
+            scale: 1.0,
+        }
+    }
+
+    /// A deterministic `RemoteMediaSource` double whose two arms each return a
+    /// preset (or nothing).
+    struct Remote {
+        cover: Option<EncodedImage>,
+        side: Option<EncodedImage>,
+    }
+    impl Remote {
+        fn empty() -> Self {
+            Self {
+                cover: None,
+                side: None,
+            }
+        }
+    }
+    impl RemoteMediaSource for Remote {
+        fn fetch_cover(&self, _s: u64, _a: u32, _px: u32) -> Option<EncodedImage> {
+            self.cover.clone()
+        }
+        fn fetch_side(&self, _s: u64, _a: u32, _i: u32) -> Option<EncodedImage> {
+            self.side.clone()
+        }
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([40, 80, 120]));
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Bytes decode as some raster image.
+    fn is_decodable(bytes: &[u8]) -> bool {
+        image::load_from_memory(bytes).is_ok()
+    }
+
+    /// Build a real one-source `Library` over `root` with two albums:
+    /// - Album A (uid 42): a junk `.flac` (no embedded art) + an external
+    ///   `cover.png` + a `Scans/Front.jpg` registered as an image side file.
+    /// - Album B (uid 77): a real `.opus` carrying an embedded front cover.
+    ///
+    /// The returned `Library` resolves `path_of`/`album_id_for`/`side_file`
+    /// against the files actually written under `root`.
+    fn build_library(root: &Path) -> Library {
+        // Real files on disk.
+        let dir_a = root.join("Artist").join("Album A");
+        let dir_b = root.join("Artist").join("Album B");
+        write(&dir_a.join("01 - A.flac"), b"not a real flac, just bytes");
+        write(&dir_a.join("cover.png"), &png_bytes(2, 2));
+        let scan = jpeg_bytes(3, 3);
+        write(&dir_a.join("Scans").join("Front.jpg"), &scan);
+        let opus = include_bytes!("../../soul-audio-tags/testdata/opus-cover.opus");
+        write(&dir_b.join("01 - B.opus"), opus);
+
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Artist".into(),
+                parent: 0,
+            },
+            FolderInput {
+                path: "Artist/Album A".into(),
+                parent: 1,
+            },
+            FolderInput {
+                path: "Artist/Album B".into(),
+                parent: 1,
+            },
+        ];
+        let albums = vec![
+            AlbumMeta {
+                title: "Album A".into(),
+                folder: 2,
+                disc_count: 1,
+                uid: UID_A,
+                ..Default::default()
+            },
+            AlbumMeta {
+                title: "Album B".into(),
+                folder: 3,
+                disc_count: 1,
+                uid: UID_B,
+                ..Default::default()
+            },
+        ];
+        let tracks = vec![
+            TrackInput {
+                title: "A".into(),
+                album: 0,
+                folder: 2,
+                disc_no: 1,
+                track_no: 1,
+                file_name: "01 - A.flac".into(),
+                uid: 1,
+                ..Default::default()
+            },
+            TrackInput {
+                title: "B".into(),
+                album: 1,
+                folder: 3,
+                disc_no: 1,
+                track_no: 1,
+                file_name: "01 - B.opus".into(),
+                uid: 2,
+                ..Default::default()
+            },
+        ];
+        let side_files = vec![SideFileInput {
+            album: 0,
+            name: "Scans/Front.jpg".into(),
+            kind: SideKind::Image,
+            role: SideRole::Front,
+            disc: 0,
+            size: scan.len() as u64,
+            mtime_s: 0,
+            content_key: 1,
+            detail: SideDetail::Image {
+                format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                width: 3,
+                height: 3,
+            },
+        }];
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    fn track_id(lib: &Library, album_uid: u32) -> u32 {
+        let album = lib.album_id_for(SRC, album_uid).unwrap();
+        lib.read(|repo| repo.albums().track(album, 0)).unwrap()
+    }
+
+    #[test]
+    fn generated_request_renders_a_decodable_png() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        let got = retrieve(
+            &MediaRequest::Generated(0xDEAD_BEEF),
+            want(),
+            128,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/png");
+                assert!(!bytes.is_empty());
+                assert!(is_decodable(&bytes), "generated PNG must decode");
+            }
+            _ => panic!("Generated must produce Encoded PNG bytes"),
+        }
+    }
+
+    #[test]
+    fn album_cover_resolves_the_external_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        let got = retrieve(
+            &MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: UID_A,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got {
+            Produced::Encoded { bytes, .. } => {
+                assert!(is_decodable(&bytes), "external cover must decode");
+                assert_eq!(
+                    bytes,
+                    std::fs::read(tmp.path().join("Artist/Album A/cover.png")).unwrap()
+                );
+            }
+            _ => panic!("local album with an external cover must resolve it"),
+        }
+    }
+
+    #[test]
+    fn track_cover_resolves_the_external_file_when_no_embedded_art() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+        let id = track_id(&lib, UID_A);
+
+        let got = retrieve(
+            &MediaRequest::TrackCover(id),
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/png");
+                assert!(is_decodable(&bytes));
+            }
+            _ => panic!("a no-embed track must fall back to the external cover"),
+        }
+    }
+
+    #[test]
+    fn track_cover_resolves_embedded_art() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+        let id = track_id(&lib, UID_B);
+
+        let got = retrieve(
+            &MediaRequest::TrackCover(id),
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert!(!bytes.is_empty(), "embedded picture bytes must be present");
+                assert!(
+                    mime == "image/jpeg" || mime == "image/png",
+                    "unexpected embedded mime {mime}"
+                );
+                // A real picture: either JPEG or PNG magic.
+                let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+                let png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+                assert!(jpeg || png, "embedded bytes must carry an image signature");
+            }
+            _ => panic!("the embedded-art track must resolve to its picture"),
+        }
+    }
+
+    #[test]
+    fn scan_returns_the_indexed_scan_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        let got = retrieve(
+            &MediaRequest::Scan {
+                source_uid: SRC,
+                album_uid: UID_A,
+                index: 0,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!(
+                    bytes,
+                    std::fs::read(tmp.path().join("Artist/Album A/Scans/Front.jpg")).unwrap()
+                );
+            }
+            _ => panic!("Scan index 0 must return the Scans/ image bytes"),
+        }
+    }
+
+    #[test]
+    fn unknown_or_missing_requests_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        // Unknown album uid, with a remote that has nothing.
+        assert!(matches!(
+            retrieve(
+                &MediaRequest::AlbumCover {
+                    source_uid: SRC,
+                    album_uid: 999
+                },
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            ),
+            Produced::Failed
+        ));
+        assert!(matches!(
+            retrieve(
+                &MediaRequest::Scan {
+                    source_uid: SRC,
+                    album_uid: 999,
+                    index: 0
+                },
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            ),
+            Produced::Failed
+        ));
+        // A track id that resolves to no path.
+        assert!(matches!(
+            retrieve(
+                &MediaRequest::TrackCover(99_999),
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            ),
+            Produced::Failed
+        ));
+        // Scan index past the album's scan count.
+        assert!(matches!(
+            retrieve(
+                &MediaRequest::Scan {
+                    source_uid: SRC,
+                    album_uid: UID_A,
+                    index: 9
+                },
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            ),
+            Produced::Failed
+        ));
+        // A custom entity with nothing set.
+        assert!(matches!(
+            retrieve(
+                &MediaRequest::Custom(MediaEntity::Artist("Nobody".into())),
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            ),
+            Produced::Failed
+        ));
+    }
+
+    #[test]
+    fn remote_arms_resolve_when_the_album_is_not_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote {
+            cover: Some(EncodedImage {
+                bytes: png_bytes(4, 4),
+                mime: "image/png".into(),
+            }),
+            side: Some(EncodedImage {
+                bytes: jpeg_bytes(4, 4),
+                mime: "image/jpeg".into(),
+            }),
+        };
+
+        match retrieve(
+            &MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: 999,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        ) {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(bytes, remote.cover.as_ref().unwrap().bytes);
+            }
+            _ => panic!("a non-local album must fall through to the remote cover"),
+        }
+        match retrieve(
+            &MediaRequest::Scan {
+                source_uid: SRC,
+                album_uid: 999,
+                index: 2,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        ) {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!(bytes, remote.side.as_ref().unwrap().bytes);
+            }
+            _ => panic!("a non-local scan must fall through to the remote side"),
+        }
+    }
+
+    #[test]
+    fn custom_override_returns_the_stored_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let mut custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        // A valid custom source file.
+        let src = tmp.path().join("picked.png");
+        std::fs::write(&src, png_bytes(5, 5)).unwrap();
+        assert!(custom.set_album(SRC, UID_A, &src));
+
+        match retrieve(
+            &MediaRequest::Custom(MediaEntity::Album {
+                source_uid: SRC,
+                album_uid: UID_A,
+            }),
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        ) {
+            Produced::Encoded { bytes, .. } => {
+                assert!(is_decodable(&bytes));
+                assert_eq!(bytes, std::fs::read(&src).unwrap());
+            }
+            _ => panic!("a set custom album cover must resolve to its stored bytes"),
+        }
+    }
+}

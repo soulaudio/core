@@ -29,6 +29,14 @@ libm = "0.2"
 anyhow = "1"
 png = "0.18"
 unicode-normalization = "0.1"
+# Embedded-art extraction: wrap a `std::fs::File` as a seekable source for
+# `soul_audio_tags::read_owned` / `read_picture_bytes` (mirrors the importer's
+# `cover.rs`). A `FromStd<File>` satisfies the core `SeekSource` blanket impl.
+embedded-io-adapters = { workspace = true, features = ["std"] }
+embedded-io = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Bake a real `.soulidx` fixture (the retrieve tests build a `Library` over a
+# temp album tree with side files).
+soul-audio-index = { path = "../soul-audio-index", features = ["build"] }
