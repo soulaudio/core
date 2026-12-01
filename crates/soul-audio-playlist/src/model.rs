@@ -65,6 +65,14 @@ pub struct PlaylistEntry {
 pub struct Playlist {
     pub id: PlaylistId,
     pub name: String,
+    /// A short, free-text description (Spotify-style). `None`/absent = no
+    /// description; skipped on write, so a playlist saved before this field
+    /// existed stays byte-identical until a description is set.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub description: Option<String>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -145,6 +153,7 @@ mod tests {
         Playlist {
             id: 1,
             name: "test".into(),
+            description: None,
             custom_cover: None,
             entries: titles
                 .iter()
@@ -205,6 +214,28 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let back: Playlist = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
+    }
+
+    // `description` is optional and migration-free: absent by default and
+    // skipped on write (a playlist saved before the field stays byte-identical),
+    // and it round-trips once set.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn playlist_description_is_optional_and_round_trips() {
+        let mut p = pl(&["a"]);
+        assert_eq!(p.description, None);
+        assert!(
+            !serde_json::to_string(&p).unwrap().contains("description"),
+            "an empty description is not written"
+        );
+        // A playlist file written before this field loads unchanged.
+        let old = r#"{"id":7,"name":"Old","entries":[]}"#;
+        let loaded: Playlist = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.description, None);
+        // Set, it round-trips.
+        p.description = Some("Late-night listening".into());
+        let back: Playlist = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.description.as_deref(), Some("Late-night listening"));
     }
 
     // A playlist written before v9 (no `track_ref` / `audio_key`) loads

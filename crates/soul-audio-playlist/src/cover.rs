@@ -226,6 +226,7 @@ mod tests {
         Playlist {
             id: 1,
             name: "test".into(),
+            description: None,
             custom_cover: None,
             entries,
         }
