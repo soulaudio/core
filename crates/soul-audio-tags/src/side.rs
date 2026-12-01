@@ -2,6 +2,8 @@
 //! rip logs, cue sheets, lyrics). One classifier for the importer (which
 //! indexes them) and the organizer (which moves them). `no_std`, no-alloc.
 
+use core::cmp::Ordering;
+
 use soul_audio_catalog::{InfoKind, LYRICS_SYNCED, LYRICS_WORD_SYNC, SideKind, SideRole};
 
 use crate::disc_folder;
@@ -416,24 +418,24 @@ pub enum Tiebreak {
 }
 
 /// `stem`'s [`COVER_STEMS`] rank (lower is better), or `None` if it matches
-/// none. A stem matches an entry by exact equality, case-insensitively,
-/// except `"front"`, which matches by case-insensitive prefix (so `Front`,
-/// `FrontCover` and `front-01` all match `front`, but `coverart-insert` does
-/// not match `cover`); entries are tried in priority order, so a stem
-/// matching more than one gets the better rank.
-fn cover_stem_rank(stem: &str) -> Option<usize> {
-    const FRONT: &str = "front";
-    let starts_with_ci = |entry: &str| {
-        stem.len() >= entry.len()
-            && stem.as_bytes()[..entry.len()].eq_ignore_ascii_case(entry.as_bytes())
-    };
-    COVER_STEMS.iter().position(|&entry| {
-        if entry.eq_ignore_ascii_case(FRONT) {
-            starts_with_ci(entry)
-        } else {
-            stem.eq_ignore_ascii_case(entry)
-        }
-    })
+/// none: an exact case-insensitive match gets that entry's index (`0..=5`);
+/// failing that, a stem that merely starts with `"front"` (case-insensitive —
+/// `front-01`, `frontinsert`) gets [`COVER_STEMS`]`.len()` (worse than every
+/// exact match, including `artwork`). Mirrors the canonical rule in
+/// `soul-player-backend::art::external_cover`.
+fn cover_stem_rank(stem: &str) -> Option<u32> {
+    if let Some(i) = COVER_STEMS
+        .iter()
+        .position(|s| stem.eq_ignore_ascii_case(s))
+    {
+        return Some(i as u32);
+    }
+    let starts_with_front = stem.len() >= "front".len()
+        && stem.as_bytes()[.."front".len()].eq_ignore_ascii_case(b"front");
+    if starts_with_front {
+        return Some(COVER_STEMS.len() as u32);
+    }
+    None
 }
 
 /// `a < b`, comparing both ASCII-upper-cased byte-by-byte. No allocation.
@@ -441,7 +443,7 @@ fn upper_lt(a: &str, b: &str) -> bool {
     a.bytes()
         .map(|c| c.to_ascii_uppercase())
         .cmp(b.bytes().map(|c| c.to_ascii_uppercase()))
-        == core::cmp::Ordering::Less
+        == Ordering::Less
 }
 
 /// Pick the best cover among `candidates` (file name, size): the highest
@@ -452,7 +454,7 @@ fn upper_lt(a: &str, b: &str) -> bool {
 /// linear scan over `candidates`: no allocation.
 pub fn best_cover(candidates: &[(&str, u64)], tiebreak: Tiebreak) -> Option<usize> {
     // (index, stem_rank, size, name) of the current best.
-    let mut best: Option<(usize, usize, u64, &str)> = None;
+    let mut best: Option<(usize, u32, u64, &str)> = None;
     for (i, &(name, size)) in candidates.iter().enumerate() {
         if kind_of(name) != SideKind::Image {
             continue;
@@ -463,12 +465,12 @@ pub fn best_cover(candidates: &[(&str, u64)], tiebreak: Tiebreak) -> Option<usiz
         let wins = match best {
             None => true,
             Some((_, best_rank, best_size, best_name)) => match rank.cmp(&best_rank) {
-                core::cmp::Ordering::Less => true,
-                core::cmp::Ordering::Greater => false,
-                core::cmp::Ordering::Equal => match size.cmp(&best_size) {
-                    core::cmp::Ordering::Equal => upper_lt(name, best_name),
-                    core::cmp::Ordering::Less => tiebreak == Tiebreak::Smallest,
-                    core::cmp::Ordering::Greater => tiebreak == Tiebreak::Largest,
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => match size.cmp(&best_size) {
+                    Ordering::Equal => upper_lt(name, best_name),
+                    Ordering::Less => tiebreak == Tiebreak::Smallest,
+                    Ordering::Greater => tiebreak == Tiebreak::Largest,
                 },
             },
         };
@@ -716,6 +718,14 @@ mod tests {
             best_cover(&[("coverart-insert.jpg", 9u64)], Tiebreak::Largest),
             None
         );
+    }
+
+    #[test]
+    fn best_cover_ranks_exact_matches_above_front_prefix_only() {
+        // exact `artwork` (rank 5) beats a front-prefix-only insert (rank 6), both tiebreaks.
+        let c = [("front-insert.jpg", 500u64), ("artwork.jpg", 50u64)];
+        assert_eq!(best_cover(&c, Tiebreak::Largest), Some(1));
+        assert_eq!(best_cover(&c, Tiebreak::Smallest), Some(1));
     }
 
     #[test]
