@@ -8,20 +8,15 @@
 //!
 //! # Status
 //!
-//! This is the scaffold: the request model (`request.rs`), the decode path
+//! Phase 1 is complete: the request model (`request.rs`), the decode path
 //! (`decode.rs`, Task 6), ThumbHash generation (`thumbhash.rs`, Task 7), the
 //! byte-budgeted RGBA memory cache (`mem.rs`, Task 8), the content-addressed
 //! disk thumb cache (`disk.rs`, Task 9), deterministic generated covers
-//! (`generated.rs`, Task 10), and the `RemoteMediaSource` seam (`remote.rs`,
-//! Task 11) are wired up. The modules below land task-by-task per
-//! `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
-//!
-//! ```text
-//! mod custom;    // Task 13 -- custom-art store
-//! mod retrieve;  // Task 12 -- per-request byte retrieval
-//! mod pool;      // Task 14 -- priority decode worker pool
-//! // Task 15 adds the MediaStore facade (MediaConfig/MediaStore) to this file.
-//! ```
+//! (`generated.rs`, Task 10), the `RemoteMediaSource` seam (`remote.rs`, Task
+//! 11), per-request retrieval (`retrieve.rs`, Task 12), the custom-art store
+//! (`custom.rs`, Task 13) and the priority decode pool (`pool.rs`, Task 14) are
+//! all wired together behind the public `MediaStore` facade (`store.rs`, Task
+//! 15 -- [`MediaStore`]/[`MediaConfig`]), the crate's primary API.
 
 mod custom;
 mod decode;
@@ -32,9 +27,11 @@ mod pool;
 mod remote;
 mod request;
 mod retrieve;
+mod store;
 mod thumbhash;
 
 pub use custom::{COVER_EXTS, COVER_MAX_BYTES, CustomStore};
 pub use generated::{album_seed, artist_seed};
 pub use remote::{EncodedImage, RemoteMediaSource};
 pub use request::*;
+pub use store::{MediaConfig, MediaStore};
