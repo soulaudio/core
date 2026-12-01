@@ -399,7 +399,7 @@ fn corrupted_output_fails_the_metric() {
 
     // Corrupt the decode: overwrite a contiguous middle span with a loud tone.
     let good = decode_bit(v.bit, 1);
-    let mut bad = good.clone();
+    let mut bad = good;
     let start = bad.len() / 4;
     let end = (bad.len() * 3 / 4).min(bad.len());
     for (i, s) in bad[start..end].iter_mut().enumerate() {

@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn is_a_permutation() {
         let order = balanced_shuffle(20, 123, |i| (i % 4) as u64);
-        let mut sorted = order.clone();
+        let mut sorted = order;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..20).collect::<Vec<_>>());
     }

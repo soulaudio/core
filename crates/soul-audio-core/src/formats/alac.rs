@@ -533,7 +533,7 @@ fn decode_channel_element<P: AsRef<[i32]> + AsMut<[i32]>>(
             let hb = r.read(8);
             pbfactors[e] = hb >> 5;
             nums[e] = (hb & 0x1F) as usize;
-            for slot in coefs[e][..nums[e]].iter_mut() {
+            for slot in &mut coefs[e][..nums[e]] {
                 *slot = i32::from(r.read(16) as u16 as i16);
             }
         }
@@ -566,7 +566,7 @@ fn decode_channel_element<P: AsRef<[i32]> + AsMut<[i32]>>(
         if bytes_shifted != 0 {
             let save = r.bit_pos();
             r.set_bit_pos(shift_pos);
-            for slot in s.shift_mut()[..num * elem_ch].iter_mut() {
+            for slot in &mut s.shift_mut()[..num * elem_ch] {
                 *slot = r.read(shift) as i32;
             }
             r.set_bit_pos(save);

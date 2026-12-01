@@ -550,9 +550,9 @@ fn run_case(layout: Layout, preset_name: &str, strategy: Strategy) {
             before.contains(&("Suite".to_owned(), 2)),
             "{tag}: {before:?}"
         );
-        with_disc_count(before.clone(), "Suite", 1)
+        with_disc_count(before, "Suite", 1)
     } else {
-        before.clone()
+        before
     };
     assert_eq!(after, want, "{tag}: re-import");
 

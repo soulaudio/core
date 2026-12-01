@@ -323,10 +323,7 @@ fn loose_tracks_in_the_source_root_never_sweep_it() {
         &opts(&src),
     );
     assert!(dsts(&p, &dest, EntryKind::SideFile).is_empty());
-    assert_eq!(
-        left(&p),
-        vec![(src.clone(), SideFilesLeft::AtSourceRoot, 1)]
-    );
+    assert_eq!(left(&p), vec![(src, SideFilesLeft::AtSourceRoot, 1)]);
 }
 
 #[test]

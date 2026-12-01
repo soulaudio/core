@@ -58,6 +58,27 @@ embedded-io-adapters = "0.6"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+# Curated complexity / smell / antipattern lints at `warn`, matching `all`. The
+# gate's `cargo clippy -- -D warnings` promotes them to hard errors at
+# precommit/verify/ci; plain builds and rust-analyzer keep them as warnings.
+cognitive_complexity = "warn"   # ratcheted via clippy.toml (threshold 50)
+too_many_arguments = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"
+# This set is exactly the lints `cargo clippy --fix` can auto-apply, so the gate
+# stays hard-fail with zero manual churn. Dropped deliberately:
+#  - `needless_pass_by_value`, `unnecessary_wraps`: change function signatures /
+#    return types and their callers (API churn out of scope for a lint rollout).
+#  - `match_same_arms`, `manual_let_else`: NOT machine-fixable; they would need
+#    hand-edits in the sensitive decode crate (manual_let_else merges `let/else`,
+#    match_same_arms merges arms that are often intentionally distinct).
+#  - `too_many_lines`: not configurable, fires on inherent codec funcs (see
+#    clippy.toml). `cognitive_complexity` above is the ratchetable complexity proxy.
 
 [profile.release]
 opt-level = "s"

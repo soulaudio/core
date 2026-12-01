@@ -3691,7 +3691,7 @@ mod matroska_cue_seek {
     /// Opus decoder carries large CELT/SILK state by value.
     fn cue_seek(bytes: &'static [u8], target: u64) -> (usize, Vec<i32>) {
         let counter = Arc::new(AtomicUsize::new(0));
-        let c = counter.clone();
+        let c = counter;
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
@@ -3723,7 +3723,7 @@ mod matroska_cue_seek {
     /// seek did). The cue seek must touch the source far fewer times than this.
     fn linear_reads_to(bytes: &'static [u8], target: u64, channels: usize) -> usize {
         let counter = Arc::new(AtomicUsize::new(0));
-        let c = counter.clone();
+        let c = counter;
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)

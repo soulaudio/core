@@ -88,8 +88,7 @@ pub(crate) fn group(
             let mb = tags
                 .musicbrainz_album_id
                 .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
+                .map_or("", str::trim)
                 .to_owned();
             Read {
                 tags,

@@ -119,8 +119,7 @@ pub(super) fn decode_ltp(
     p.scale_q14 = LTP_SCALES_Q14
         .get(ltp_scale_index.max(0) as usize)
         .copied()
-        .map(i32::from)
-        .unwrap_or_else(|| i32::from(LTP_SCALES_Q14[0]));
+        .map_or_else(|| i32::from(LTP_SCALES_Q14[0]), i32::from);
     p
 }
 

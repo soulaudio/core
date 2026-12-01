@@ -613,7 +613,7 @@ impl<S: Source, P: AsRef<[i32]> + AsMut<[i32]>> FlacDecoder<S, P> {
         }
 
         if wasted > 0 {
-            for slot in self.plane_mut(ci)[..block].iter_mut() {
+            for slot in &mut self.plane_mut(ci)[..block] {
                 *slot <<= wasted;
             }
         }

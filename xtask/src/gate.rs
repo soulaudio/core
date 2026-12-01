@@ -164,10 +164,43 @@ fn scoped_clippy_and_test(pkgs: &[String]) -> Result<(), String> {
     run(&test)
 }
 
+/// Invoke an external cargo subcommand's binary DIRECTLY (e.g. `cargo-machete`),
+/// bypassing cargo's subcommand dispatch. `run` uses `env!("CARGO")` (the
+/// concrete toolchain cargo), which mangles external-subcommand args: it passes
+/// the subcommand name through so `cargo-machete` sees "machete" as a path to
+/// scan. Calling the `cargo-<name>` binary on PATH sidesteps that entirely.
+fn run_tool(bin: &str, args: &[&str]) -> Result<(), String> {
+    println!("+ {bin} {}", args.join(" "));
+    let status = Command::new(bin)
+        .args(args)
+        .status()
+        .map_err(|e| format!("spawning {bin}: {e} (is it installed?)"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{bin} {}` failed ({status})", args.join(" ")))
+    }
+}
+
+/// Unused-dependency scan (sub-second); runs unconditionally in both gates.
+/// Install with `cargo install cargo-machete --locked`.
+fn machete() -> Result<(), String> {
+    run_tool("cargo-machete", &[])
+}
+
+/// Offline supply-chain gate for pre-push: bans + licenses + sources only, so a
+/// push never hits the network. Advisories stay in CI (ci-security.yml).
+fn deny_offline() -> Result<(), String> {
+    run_tool("cargo-deny", &["check", "bans", "licenses", "sources"])
+}
+
 /// `cargo xtask verify` — the scoped gate (pre-push hook, `dev` PRs).
 pub fn verify_scoped(args: &[String]) -> Result<(), String> {
     // Formatting is global and cheap — always enforce it tree-wide.
     run(&["fmt", "--all", "--", "--check"])?;
+    // Unused-dependency + offline supply-chain checks, both cheap and global.
+    machete()?;
+    deny_offline()?;
 
     let Some(base) = base_ref(args) else {
         println!("verify: no origin/dev or origin/main to diff against -> full gate");
@@ -199,6 +232,7 @@ pub fn verify_scoped(args: &[String]) -> Result<(), String> {
 /// `cargo xtask precommit` — fmt + clippy scoped to the STAGED crates.
 pub fn precommit() -> Result<(), String> {
     run(&["fmt", "--all", "--", "--check"])?;
+    machete()?;
     let staged = git(&["diff", "--cached", "--name-only"])?;
     let files: Vec<String> = staged
         .lines()

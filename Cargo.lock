@@ -2288,10 +2288,8 @@ dependencies = [
 name = "soul-audio-catalog"
 version = "0.1.0"
 dependencies = [
- "embedded-io 0.6.1",
  "serde",
  "serde_json",
- "soul-audio-core",
 ]
 
 [[package]]
@@ -2335,7 +2333,6 @@ dependencies = [
  "anyhow",
  "coreaudio-rs",
  "cpal",
- "embedded-io 0.6.1",
  "embedded-io-adapters",
  "ringbuf",
  "serde_json",

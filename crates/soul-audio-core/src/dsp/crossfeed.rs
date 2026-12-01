@@ -663,7 +663,7 @@ mod tests {
         s.process(&mut again, 2, SR);
         assert_ne!(first, again, "state carries across blocks (as it must)");
         s.reset();
-        let mut third = input.clone();
+        let mut third = input;
         s.process(&mut third, 2, SR);
         assert_eq!(first, third, "reset must restore the initial state");
     }
