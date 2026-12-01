@@ -64,6 +64,19 @@ fn resolved(produced: Produced, source: ArtSource) -> Resolved {
     Resolved { produced, source }
 }
 
+/// Pair `produced` with `source`, but collapse to the `Generated` sentinel
+/// when the wrapped call produced nothing (keeps `Resolved`'s invariant: a
+/// `Failed` result carries no real source). Use this instead of `resolved`
+/// whenever `source` is a non-`Generated` attribution for a call that MAY
+/// return `Produced::Failed` (remote fetches, local scans).
+fn tag(produced: Produced, source: ArtSource) -> Resolved {
+    if matches!(produced, Produced::Failed) {
+        resolved(produced, ArtSource::Generated)
+    } else {
+        resolved(produced, source)
+    }
+}
+
 /// Resolve `req` to the encoded bytes (or generated pixels, or `Failed`) a
 /// decode worker will turn into RGBA, tagged with WHERE those bytes came from.
 /// `want` carries the display px/scale stamped onto an `Encoded` result;
@@ -98,7 +111,7 @@ pub(crate) fn retrieve(
                 Ok(rep) => track_cover(lib, rep, want),
                 Err(_) => resolved(Produced::Failed, ArtSource::Generated),
             },
-            None => resolved(
+            None => tag(
                 remote_encoded(remote.fetch_cover(*source_uid, *album_uid, max_px), want),
                 ArtSource::Remote,
             ),
@@ -126,8 +139,8 @@ pub(crate) fn retrieve(
             album_uid,
             index,
         } => match lib.album_id_for(*source_uid, *album_uid) {
-            Some(album) => resolved(scan_local(lib, album, *index, want), ArtSource::External),
-            None => resolved(
+            Some(album) => tag(scan_local(lib, album, *index, want), ArtSource::External),
+            None => tag(
                 remote_encoded(remote.fetch_side(*source_uid, *album_uid, *index), want),
                 ArtSource::Remote,
             ),
@@ -732,37 +745,41 @@ mod tests {
         let remote = Remote::empty();
 
         // Unknown album uid, with a remote that has nothing.
-        assert!(matches!(
-            retrieve(
-                &MediaRequest::AlbumCover {
-                    source_uid: SRC,
-                    album_uid: 999
-                },
-                want(),
-                256,
-                &lib,
-                &remote,
-                &custom
-            )
-            .produced,
-            Produced::Failed
-        ));
-        assert!(matches!(
-            retrieve(
-                &MediaRequest::Scan {
-                    source_uid: SRC,
-                    album_uid: 999,
-                    index: 0
-                },
-                want(),
-                256,
-                &lib,
-                &remote,
-                &custom
-            )
-            .produced,
-            Produced::Failed
-        ));
+        let got = retrieve(
+            &MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: 999,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        assert!(matches!(got.produced, Produced::Failed));
+        assert_eq!(
+            got.source,
+            ArtSource::Generated,
+            "a Failed AlbumCover must not leak the Remote attribution"
+        );
+        let got = retrieve(
+            &MediaRequest::Scan {
+                source_uid: SRC,
+                album_uid: 999,
+                index: 0,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        assert!(matches!(got.produced, Produced::Failed));
+        assert_eq!(
+            got.source,
+            ArtSource::Generated,
+            "a Failed remote Scan must not leak the Remote attribution"
+        );
         // A track id that resolves to no path.
         assert!(matches!(
             retrieve(
@@ -777,22 +794,24 @@ mod tests {
             Produced::Failed
         ));
         // Scan index past the album's scan count.
-        assert!(matches!(
-            retrieve(
-                &MediaRequest::Scan {
-                    source_uid: SRC,
-                    album_uid: UID_A,
-                    index: 9
-                },
-                want(),
-                256,
-                &lib,
-                &remote,
-                &custom
-            )
-            .produced,
-            Produced::Failed
-        ));
+        let got = retrieve(
+            &MediaRequest::Scan {
+                source_uid: SRC,
+                album_uid: UID_A,
+                index: 9,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        assert!(matches!(got.produced, Produced::Failed));
+        assert_eq!(
+            got.source,
+            ArtSource::Generated,
+            "a Failed local Scan must not leak the External attribution"
+        );
         // A custom entity with nothing set.
         assert!(matches!(
             retrieve(
