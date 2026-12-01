@@ -395,7 +395,7 @@ impl MediaStore {
             let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
                 let produced = {
                     let guard = lock(&custom);
-                    retrieve(&req, size, max_px, &lib, &*remote, &guard)
+                    retrieve(&req, size, max_px, &lib, &*remote, &guard).produced
                 };
                 match decode_to_rgba(produced, max_px) {
                     Some((w, h, rgba)) => {

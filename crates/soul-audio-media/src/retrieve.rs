@@ -36,7 +36,7 @@ use soul_audio_tags::side::{Tiebreak, best_cover};
 
 use crate::decode::Produced;
 use crate::remote::{EncodedImage, RemoteMediaSource};
-use crate::request::{DisplaySize, MediaEntity, MediaRequest};
+use crate::request::{ArtSource, DisplaySize, MediaEntity, MediaRequest};
 
 /// Never load an external image / scan larger than this (40 MiB), matching the
 /// backend's `art::MAX_ART_BYTES`. Distinct from the custom store's 16 MiB cap
@@ -49,12 +49,28 @@ const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp"];
 /// `art::ART_SUBDIRS`.
 const ART_SUBDIRS: &[&str] = &["scans", "scan", "artwork", "art", "covers", "cover"];
 
+/// A [`retrieve`] result plus WHERE the image came from. `source` is meaningful
+/// whenever `produced` is not `Failed`; on `Failed` it carries the inert
+/// `ArtSource::Generated` default (store.rs never reads it for a failure).
+pub(crate) struct Resolved {
+    pub produced: Produced,
+    // Read by store.rs's `schedule` in Task 4.
+    #[allow(dead_code)]
+    pub source: ArtSource,
+}
+
+/// Pair a `Produced` with its resolved source.
+fn resolved(produced: Produced, source: ArtSource) -> Resolved {
+    Resolved { produced, source }
+}
+
 /// Resolve `req` to the encoded bytes (or generated pixels, or `Failed`) a
-/// decode worker will turn into RGBA. `want` carries the display px/scale
-/// stamped onto an `Encoded` result; `max_px` bounds a generated render and the
-/// size requested from a remote host. Pure w.r.t. the catalog (reads only
-/// through `lib`); the only side effects are best-effort local `std::fs` reads
-/// of a track / cover / scan file.
+/// decode worker will turn into RGBA, tagged with WHERE those bytes came from.
+/// `want` carries the display px/scale stamped onto an `Encoded` result;
+/// `max_px` bounds a generated render and the size requested from a remote
+/// host. Pure w.r.t. the catalog (reads only through `lib`); the only side
+/// effects are best-effort local `std::fs` reads of a track / cover / scan
+/// file.
 pub(crate) fn retrieve(
     req: &MediaRequest,
     want: DisplaySize,
@@ -62,10 +78,12 @@ pub(crate) fn retrieve(
     lib: &soul_audio_library::Library,
     remote: &dyn RemoteMediaSource,
     custom: &crate::custom::CustomStore,
-) -> Produced {
+) -> Resolved {
     match req {
         // Deterministic generated cover: a pure in-core PNG synthesis (Task 10).
-        MediaRequest::Generated(seed) => encoded_png(*seed, max_px, want),
+        MediaRequest::Generated(seed) => {
+            resolved(encoded_png(*seed, max_px, want), ArtSource::Generated)
+        }
 
         // A track's own cover: embedded front picture, else external file.
         MediaRequest::TrackCover(track) => track_cover(lib, *track, want),
@@ -78,22 +96,28 @@ pub(crate) fn retrieve(
         } => match lib.album_id_for(*source_uid, *album_uid) {
             Some(album) => match lib.read(|repo| repo.albums().track(album, 0)) {
                 Ok(rep) => track_cover(lib, rep, want),
-                Err(_) => Produced::Failed,
+                Err(_) => resolved(Produced::Failed, ArtSource::Generated),
             },
-            None => remote_encoded(remote.fetch_cover(*source_uid, *album_uid, max_px), want),
+            None => resolved(
+                remote_encoded(remote.fetch_cover(*source_uid, *album_uid, max_px), want),
+                ArtSource::Remote,
+            ),
         },
 
         // The representative cover track's art, else the generated fallback for
         // the carried seed. (The custom-store-first rung of the spec table is
         // reached through a `Custom(Artist(..))` request, which carries the
         // artist name this variant does not — see the task report.)
-        MediaRequest::ArtistAvatar { cover_id, seed } => match track_cover(lib, *cover_id, want) {
-            Produced::Failed => match seed {
-                Some(s) => encoded_png(*s, max_px, want),
-                None => Produced::Failed,
-            },
-            found => found,
-        },
+        MediaRequest::ArtistAvatar { cover_id, seed } => {
+            let found = track_cover(lib, *cover_id, want);
+            match found.produced {
+                Produced::Failed => match seed {
+                    Some(s) => resolved(encoded_png(*s, max_px, want), ArtSource::Generated),
+                    None => resolved(Produced::Failed, ArtSource::Generated),
+                },
+                _ => found,
+            }
+        }
 
         // A local album's index-th scan image (local fs read), else the remote
         // host's side image.
@@ -102,8 +126,11 @@ pub(crate) fn retrieve(
             album_uid,
             index,
         } => match lib.album_id_for(*source_uid, *album_uid) {
-            Some(album) => scan_local(lib, album, *index, want),
-            None => remote_encoded(remote.fetch_side(*source_uid, *album_uid, *index), want),
+            Some(album) => resolved(scan_local(lib, album, *index, want), ArtSource::External),
+            None => resolved(
+                remote_encoded(remote.fetch_side(*source_uid, *album_uid, *index), want),
+                ArtSource::Remote,
+            ),
         },
 
         // A user-set override, read from the custom-art store by entity slug.
@@ -116,8 +143,8 @@ pub(crate) fn retrieve(
                 MediaEntity::Artist(name) => custom.artist_path(name),
             };
             match path.and_then(|p| read_art_file(&p)) {
-                Some((bytes, mime)) => encoded(bytes, mime, want),
-                None => Produced::Failed,
+                Some((bytes, mime)) => resolved(encoded(bytes, mime, want), ArtSource::Custom),
+                None => resolved(Produced::Failed, ArtSource::Generated),
             }
         }
     }
@@ -153,14 +180,15 @@ fn remote_encoded(img: Option<EncodedImage>, want: DisplaySize) -> Produced {
     }
 }
 
-/// A track's displayed cover: embedded front picture, else external file.
-fn track_cover(lib: &soul_audio_library::Library, track: u32, want: DisplaySize) -> Produced {
+/// A track's displayed cover as a [`Resolved`]: embedded front picture
+/// (`Embedded`), else an external cover file (`External`), else `Failed`.
+fn track_cover(lib: &soul_audio_library::Library, track: u32, want: DisplaySize) -> Resolved {
     let Some(track_path) = lib.path_of(track) else {
-        return Produced::Failed;
+        return resolved(Produced::Failed, ArtSource::Generated);
     };
     match cover_bytes(&track_path) {
-        Some((bytes, mime)) => encoded(bytes, mime, want),
-        None => Produced::Failed,
+        Some((bytes, mime, source)) => resolved(encoded(bytes, mime, want), source),
+        None => resolved(Produced::Failed, ArtSource::Generated),
     }
 }
 
@@ -233,11 +261,16 @@ fn scan_local(
     }
 }
 
-/// A track's cover bytes: embedded front picture if present, else an external
-/// cover file next to it. Ports `art::cover_bytes`.
-fn cover_bytes(track_path: &Path) -> Option<(Vec<u8>, String)> {
-    embedded_cover(track_path)
-        .or_else(|| external_cover(track_path).and_then(|p| read_art_file(&p)))
+/// A track's cover bytes AND which source won: embedded front picture
+/// (`Embedded`) if present, else an external cover file (`External`). Ports
+/// `art::cover_bytes`.
+fn cover_bytes(track_path: &Path) -> Option<(Vec<u8>, String, ArtSource)> {
+    if let Some((bytes, mime)) = embedded_cover(track_path) {
+        return Some((bytes, mime, ArtSource::Embedded));
+    }
+    let p = external_cover(track_path)?;
+    let (bytes, mime) = read_art_file(&p)?;
+    Some((bytes, mime, ArtSource::External))
 }
 
 /// The track's embedded front-cover (or first picture) via `soul-audio-tags`,
@@ -374,7 +407,7 @@ mod tests {
     use super::*;
     use crate::custom::CustomStore;
     use crate::remote::EncodedImage;
-    use crate::request::{DisplaySize, MediaEntity, MediaRequest};
+    use crate::request::{ArtSource, DisplaySize, MediaEntity, MediaRequest};
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
     const UID_A: u32 = 42;
@@ -558,7 +591,8 @@ mod tests {
             &remote,
             &custom,
         );
-        match got {
+        assert_eq!(got.source, ArtSource::Generated);
+        match got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert_eq!(mime, "image/png");
                 assert!(!bytes.is_empty());
@@ -586,7 +620,8 @@ mod tests {
             &remote,
             &custom,
         );
-        match got {
+        assert_eq!(got.source, ArtSource::External);
+        match got.produced {
             Produced::Encoded { bytes, .. } => {
                 assert!(is_decodable(&bytes), "external cover must decode");
                 assert_eq!(
@@ -614,7 +649,8 @@ mod tests {
             &remote,
             &custom,
         );
-        match got {
+        assert_eq!(got.source, ArtSource::External);
+        match got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert_eq!(mime, "image/png");
                 assert!(is_decodable(&bytes));
@@ -639,7 +675,8 @@ mod tests {
             &remote,
             &custom,
         );
-        match got {
+        assert_eq!(got.source, ArtSource::Embedded);
+        match got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert!(!bytes.is_empty(), "embedded picture bytes must be present");
                 assert!(
@@ -674,7 +711,8 @@ mod tests {
             &remote,
             &custom,
         );
-        match got {
+        assert_eq!(got.source, ArtSource::External);
+        match got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert_eq!(mime, "image/jpeg");
                 assert_eq!(
@@ -705,7 +743,8 @@ mod tests {
                 &lib,
                 &remote,
                 &custom
-            ),
+            )
+            .produced,
             Produced::Failed
         ));
         assert!(matches!(
@@ -720,7 +759,8 @@ mod tests {
                 &lib,
                 &remote,
                 &custom
-            ),
+            )
+            .produced,
             Produced::Failed
         ));
         // A track id that resolves to no path.
@@ -732,7 +772,8 @@ mod tests {
                 &lib,
                 &remote,
                 &custom
-            ),
+            )
+            .produced,
             Produced::Failed
         ));
         // Scan index past the album's scan count.
@@ -748,7 +789,8 @@ mod tests {
                 &lib,
                 &remote,
                 &custom
-            ),
+            )
+            .produced,
             Produced::Failed
         ));
         // A custom entity with nothing set.
@@ -760,7 +802,8 @@ mod tests {
                 &lib,
                 &remote,
                 &custom
-            ),
+            )
+            .produced,
             Produced::Failed
         ));
     }
@@ -781,7 +824,7 @@ mod tests {
             }),
         };
 
-        match retrieve(
+        let cover_got = retrieve(
             &MediaRequest::AlbumCover {
                 source_uid: SRC,
                 album_uid: 999,
@@ -791,14 +834,16 @@ mod tests {
             &lib,
             &remote,
             &custom,
-        ) {
+        );
+        assert_eq!(cover_got.source, ArtSource::Remote);
+        match cover_got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert_eq!(mime, "image/png");
                 assert_eq!(bytes, remote.cover.as_ref().unwrap().bytes);
             }
             _ => panic!("a non-local album must fall through to the remote cover"),
         }
-        match retrieve(
+        let side_got = retrieve(
             &MediaRequest::Scan {
                 source_uid: SRC,
                 album_uid: 999,
@@ -809,7 +854,9 @@ mod tests {
             &lib,
             &remote,
             &custom,
-        ) {
+        );
+        assert_eq!(side_got.source, ArtSource::Remote);
+        match side_got.produced {
             Produced::Encoded { bytes, mime, .. } => {
                 assert_eq!(mime, "image/jpeg");
                 assert_eq!(bytes, remote.side.as_ref().unwrap().bytes);
@@ -830,7 +877,7 @@ mod tests {
         std::fs::write(&src, png_bytes(5, 5)).unwrap();
         assert!(custom.set_album(SRC, UID_A, &src));
 
-        match retrieve(
+        let got = retrieve(
             &MediaRequest::Custom(MediaEntity::Album {
                 source_uid: SRC,
                 album_uid: UID_A,
@@ -840,12 +887,64 @@ mod tests {
             &lib,
             &remote,
             &custom,
-        ) {
+        );
+        assert_eq!(got.source, ArtSource::Custom);
+        match got.produced {
             Produced::Encoded { bytes, .. } => {
                 assert!(is_decodable(&bytes));
                 assert_eq!(bytes, std::fs::read(&src).unwrap());
             }
             _ => panic!("a set custom album cover must resolve to its stored bytes"),
         }
+    }
+
+    #[test]
+    fn retrieve_reports_the_art_source_per_arm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        // Generated -> Generated.
+        assert_eq!(
+            retrieve(
+                &MediaRequest::Generated(1),
+                want(),
+                128,
+                &lib,
+                &remote,
+                &custom
+            )
+            .source,
+            ArtSource::Generated
+        );
+        // Album A's track has no embedded art -> external cover.png -> External.
+        let ext_id = track_id(&lib, UID_A);
+        assert_eq!(
+            retrieve(
+                &MediaRequest::TrackCover(ext_id),
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            )
+            .source,
+            ArtSource::External
+        );
+        // Album B's track carries an embedded picture -> Embedded.
+        let emb_id = track_id(&lib, UID_B);
+        assert_eq!(
+            retrieve(
+                &MediaRequest::TrackCover(emb_id),
+                want(),
+                256,
+                &lib,
+                &remote,
+                &custom
+            )
+            .source,
+            ArtSource::Embedded
+        );
     }
 }
