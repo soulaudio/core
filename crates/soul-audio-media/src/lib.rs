@@ -8,12 +8,12 @@
 //!
 //! # Status
 //!
-//! This is the scaffold: the request model (`request.rs`) and the decode
-//! path (`decode.rs`, Task 6) are wired up. The modules below land
-//! task-by-task per `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
+//! This is the scaffold: the request model (`request.rs`), the decode path
+//! (`decode.rs`, Task 6), and ThumbHash generation (`thumbhash.rs`, Task 7)
+//! are wired up. The modules below land task-by-task per
+//! `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
 //!
 //! ```text
-//! mod thumbhash; // Task 7  -- ThumbHash gen + blur placeholder
 //! mod mem;       // Task 8  -- byte-budgeted RGBA memory cache
 //! mod disk;      // Task 9  -- content-addressed disk thumb cache
 //! mod generated; // Task 10 -- deterministic generated covers
@@ -26,5 +26,6 @@
 
 mod decode;
 mod request;
+mod thumbhash;
 
 pub use request::*;
