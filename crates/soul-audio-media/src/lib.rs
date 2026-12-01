@@ -9,12 +9,12 @@
 //! # Status
 //!
 //! This is the scaffold: the request model (`request.rs`), the decode path
-//! (`decode.rs`, Task 6), and ThumbHash generation (`thumbhash.rs`, Task 7)
-//! are wired up. The modules below land task-by-task per
+//! (`decode.rs`, Task 6), ThumbHash generation (`thumbhash.rs`, Task 7), and
+//! the byte-budgeted RGBA memory cache (`mem.rs`, Task 8) are wired up. The
+//! modules below land task-by-task per
 //! `docs/superpowers/plans/2026-12-01-soul-audio-media-phase1.md`:
 //!
 //! ```text
-//! mod mem;       // Task 8  -- byte-budgeted RGBA memory cache
 //! mod disk;      // Task 9  -- content-addressed disk thumb cache
 //! mod generated; // Task 10 -- deterministic generated covers
 //! mod remote;    // Task 11 -- the RemoteMediaSource trait
@@ -25,6 +25,7 @@
 //! ```
 
 mod decode;
+mod mem;
 mod request;
 mod thumbhash;
 
