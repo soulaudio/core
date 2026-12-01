@@ -13,10 +13,9 @@
 //! total decoded bytes exceed `budget`, because a 256px thumb and a 2048px viewer
 //! page differ ~64x in bytes.
 //!
-//! Ported ahead of its consumers: nothing in this crate calls into this module yet
-//! (Tasks 14/15 wire it into the pool / `MediaStore`). Until then each public item
-//! is reachable only from `#[cfg(test)]`, so each carries its own
-//! `#[allow(dead_code)]` rather than a module-wide allow.
+//! Wired into [`crate::store::MediaStore`] since Task 15 (`get`/`insert`/`remove` back
+//! the caller-thread `mem` field); every public item below is now reachable from
+//! production code, so no item needs its own `#[allow(dead_code)]` any more.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -24,7 +23,6 @@ use std::hash::Hash;
 
 use crate::request::{ArtSource, Image};
 
-#[allow(dead_code)]
 pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
     map: HashMap<K, (Image, Option<ArtSource>, usize)>,
     order: VecDeque<K>, // front = least recently used
@@ -33,7 +31,6 @@ pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
 }
 
 impl<K: Eq + Hash + Clone> ByteLru<K> {
-    #[allow(dead_code)]
     pub(crate) fn new(budget_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -43,7 +40,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get(&mut self, k: &K) -> Option<(Image, Option<ArtSource>)> {
         if let Some((img, source, _)) = self.map.get(k) {
             let img = img.clone();
@@ -55,7 +51,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn insert(
         &mut self,
         k: K,
@@ -80,7 +75,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     }
 
     /// Drop one entry (if present), reclaiming its bytes.
-    #[allow(dead_code)]
     pub(crate) fn remove(&mut self, k: &K) {
         if let Some((_, _, b)) = self.map.remove(k) {
             self.bytes -= b;

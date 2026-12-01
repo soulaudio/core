@@ -1316,4 +1316,93 @@ mod tests {
         assert_eq!((img.w, img.h), (5, 5));
         assert_eq!(frame.source, Some(ArtSource::Custom));
     }
+
+    #[test]
+    fn copy_custom_duplicates_to_the_new_entity_and_both_resolve() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let from = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let to = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(from.clone(), &custom_file)
+            .expect("png accepted");
+
+        assert!(
+            store
+                .copy_custom(from.clone(), to.clone())
+                .expect("copy ok"),
+            "the cover was copied"
+        );
+
+        // BOTH entities now resolve to an existing decoded image.
+        let from_req = MediaRequest::Custom(from);
+        let _ = store.get(from_req.clone(), big());
+        let from_frame = drive(&store, &from_req);
+        assert!(
+            from_frame.full.is_some(),
+            "the source entity still resolves after a copy"
+        );
+
+        let to_req = MediaRequest::Custom(to);
+        let _ = store.get(to_req.clone(), big());
+        let to_frame = drive(&store, &to_req);
+        assert!(
+            to_frame.full.is_some(),
+            "the destination entity resolves to the copied file"
+        );
+    }
+
+    #[test]
+    fn rekey_custom_forgets_both_so_a_stale_cached_image_is_not_served() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        let old = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let new = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: SRC,
+            album_uid: UID_B,
+        });
+        store
+            .set_custom(old.clone(), &custom_file)
+            .expect("png accepted");
+
+        // Warm the cache for `old`: get + pump a real image so it sits in mem.
+        let old_req = MediaRequest::Custom(old.clone());
+        let _ = store.get(old_req.clone(), big());
+        let warmed = drive(&store, &old_req);
+        assert!(warmed.full.is_some(), "old is warm in mem before the rekey");
+
+        assert!(
+            store.rekey_custom(old.clone(), new).expect("rekey ok"),
+            "the cover moved"
+        );
+
+        // A subsequent get(Custom(old)) must NOT serve the stale cached image:
+        // forget(old) cleared mem/stamps, so this resolves cold (no full yet).
+        let after = store.get(old_req, big());
+        assert!(
+            after.full.is_none(),
+            "rekey's forget(old) must drop the stale mem entry, not keep serving it"
+        );
+    }
 }

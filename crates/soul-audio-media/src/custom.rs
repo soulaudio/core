@@ -13,7 +13,7 @@
 //! -- a truly-legacy title file is re-linked app-side (not here). An artist stays keyed by its
 //! name, slugified, exactly as the app.
 //!
-//! Task 7 lands the identity-move half of the app's re-attach machinery as
+//! The identity-move half of the app's re-attach machinery is exposed as
 //! [`CustomStore::rekey_album`]/[`rekey_artist`](CustomStore::rekey_artist) (an
 //! in-dir rename, the core equivalent of the app's `rekey_album_cover`) and
 //! [`copy_album`](CustomStore::copy_album)/[`copy_artist`](CustomStore::copy_artist)
@@ -218,8 +218,9 @@ fn load(root: &Path) -> HashMap<String, PathBuf> {
     known
 }
 
-/// Remove any leftover `<name>.partial` file in `dir` (a crash mid-copy; never referenced by
-/// `index.tsv`, since that is only rewritten after a successful copy). Best-effort.
+/// Remove any leftover `<name>.partial` file in `dir` (an orphan from a crash mid-copy or
+/// mid-`set_cover`; the destination it was headed for never existed, so there is nothing else
+/// to reconcile). Best-effort.
 fn sweep_partials(dir: &Path) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
@@ -333,11 +334,10 @@ impl CustomStore {
         if self.known.contains_key(new_stem) {
             return Ok(false);
         }
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("jpg")
-            .to_string();
+        // Lowercased via `accepted_ext` (not the raw `src.extension()`), so an
+        // uppercase in-place extension (an app-written file, not one of ours)
+        // never carries an uppercase extension forward through a rekey.
+        let ext = accepted_ext(&src).unwrap_or_else(|| "jpg".to_string());
         let dst = self.root.join(format!("{new_stem}.{ext}"));
         if dst.exists() {
             return Ok(false);
@@ -362,11 +362,8 @@ impl CustomStore {
         if self.known.contains_key(new_stem) {
             return Ok(false);
         }
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("jpg")
-            .to_string();
+        // Lowercased via `accepted_ext`, same reasoning as `rekey`.
+        let ext = accepted_ext(&src).unwrap_or_else(|| "jpg".to_string());
         let dst = self.root.join(format!("{new_stem}.{ext}"));
         if dst.exists() {
             return Ok(false);
@@ -666,6 +663,107 @@ mod tests {
             store.album_path(&new).is_some(),
             "the new cover is left intact"
         );
+    }
+
+    #[test]
+    fn migration_recognizes_all_app_identity_kinds_and_ignores_legacy() {
+        let root = tempfile::tempdir().unwrap();
+
+        // (1) app uid cover.
+        let uid = AlbumKey::Uid {
+            source_uid: 7,
+            album_uid: 3,
+        };
+        fs::write(root.path().join(format!("{}.jpg", album_stem(&uid))), b"u").unwrap();
+        // (2) app path-identity cover.
+        let path = AlbumKey::Path("ephemeral/key".into());
+        fs::write(root.path().join(format!("{}.png", album_stem(&path))), b"p").unwrap();
+        // (3) app artist cover.
+        fs::write(
+            root.path().join(format!("{}.png", artist_stem("Boris"))),
+            b"a",
+        )
+        .unwrap();
+        // Residual legacy title-keyed file in the root — core must NOT surface it as
+        // any queried identity (its stem is `album-<slug>`, which core never queries).
+        fs::write(root.path().join("album-some-old-title.jpg"), b"legacy").unwrap();
+        // A legacy backup subdir — must be ignored (the scan never recurses).
+        fs::create_dir_all(root.path().join("legacy-title-keyed")).unwrap();
+        fs::write(root.path().join("legacy-title-keyed/album-x.jpg"), b"inert").unwrap();
+        // A stray app index.tsv — must be ignored.
+        fs::write(root.path().join("index.tsv"), b"albumuid-stem\tpath_key\n").unwrap();
+
+        let store = CustomStore::open(root.path().to_path_buf());
+        assert!(
+            store.album_path(&uid).is_some(),
+            "uid cover recognized in place"
+        );
+        assert!(
+            store.album_path(&path).is_some(),
+            "path-identity cover recognized in place"
+        );
+        assert!(
+            store.artist_path("Boris").is_some(),
+            "artist cover recognized in place"
+        );
+        // The legacy title file is not returned for any live identity we query.
+        assert!(
+            store
+                .album_path(&AlbumKey::Path("some-old-title".into()))
+                .is_none(),
+            "a legacy album-<slug> title file is inert, not a path identity"
+        );
+    }
+
+    /// Scan tolerance: a root that ALSO has a `legacy-albumid/` subdir, a stray
+    /// non-cover file, and a malformed/garbage stem file must not error or panic,
+    /// and must still recognize a valid pre-placed cover alongside them.
+    #[test]
+    fn open_tolerates_legacy_subdir_and_stray_and_garbage_files() {
+        let root = tempfile::tempdir().unwrap();
+
+        // A legacy-albumid subdir (never recursed into).
+        fs::create_dir_all(root.path().join("legacy-albumid")).unwrap();
+        fs::write(
+            root.path()
+                .join("legacy-albumid/albumuid-deadbeefdeadbeef-00000001.jpg"),
+            b"inert",
+        )
+        .unwrap();
+        // A stray non-cover file.
+        fs::write(root.path().join("notes.txt"), b"not a cover").unwrap();
+        // A malformed/garbage stem file sharing the `albumuid-` prefix but not a
+        // valid uid-pair stem — still just a file the scan maps by its literal
+        // stem, which never collides with a real queried identity.
+        fs::write(root.path().join("albumuid-garbage.jpg"), b"garbage").unwrap();
+
+        // A valid pre-placed cover in the SAME root.
+        let uid = AlbumKey::Uid {
+            source_uid: 9,
+            album_uid: 4,
+        };
+        fs::write(
+            root.path().join(format!("{}.jpg", album_stem(&uid))),
+            b"valid",
+        )
+        .unwrap();
+
+        let store = CustomStore::open(root.path().to_path_buf());
+        let hit = store
+            .album_path(&uid)
+            .expect("the valid cover is found despite the legacy/stray/garbage noise");
+        assert!(hit.exists());
+    }
+
+    /// Permanent reference vectors for the FNV-1a64 hash, pinned to hardcoded
+    /// canonical literals (not self-referential against the implementation),
+    /// so a byte-exact regression is caught even if the implementation and a
+    /// bad test drifted together.
+    #[test]
+    fn fnv1a64_matches_reference_vectors() {
+        assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64("foobar"), 0x8594_4171_f739_67e8);
     }
 
     #[test]

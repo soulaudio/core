@@ -1,11 +1,19 @@
 //! The media request model: what a caller asks for (`MediaRequest`), what
 //! identifies a settable custom-art entity (`MediaEntity`), the decode result
-//! shape (`Image`/`MediaFrame`), and the internal cache key the later tasks
-//! (mem/disk cache) index by.
+//! shape (`Image`/`MediaFrame`), and the internal cache key the mem/disk
+//! caches index by.
 //!
 //! Mirrors the app's `media/key.rs`/`media/mod.rs` request model, but `Image`
 //! here is raw RGBA (`Vec<u8>`), not `rune::Image` — this crate stays
 //! headless/GPU-free so it is testable without a windowing system.
+//!
+//! `MediaEntity::Album` is keyed by [`AlbumKey`] — a durable `.soulidx` uid
+//! pair for a cataloged album, or an app-supplied path identity for an
+//! ephemeral source that has no minted uid yet — not by a bare title or uid,
+//! so a custom cover survives a rescan and a multi-source uid collision.
+//! [`MediaFrame::source`] carries the [`ArtSource`] `MediaStore` resolved for
+//! `full` (embedded/external/remote/custom/generated), so a caller can tell
+//! real art from the deterministic fallback without re-deriving it.
 
 /// Raw decoded pixels, row-major, 4 bytes (RGBA8) per pixel.
 pub type Rgba = Vec<u8>;
