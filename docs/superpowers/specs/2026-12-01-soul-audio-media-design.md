@@ -91,14 +91,24 @@ All path/side/album resolution goes through `Library`. No ad-hoc catalog access.
 
 ### The one cover-selection heuristic -- placed in `soul-audio-tags`
 
-The pick-the-cover logic (cover-name-stem priority -> `Scans/`-style sibling dirs -> size tiebreak) becomes one function in `soul-audio-tags`, next to its existing `side` classifier. Both consumers call it:
+The duplicated *logic* (cover-name-stem priority -> size tiebreak) converges into one pure function in `soul-audio-tags::side`, next to its existing `classify`. `soul-audio-tags` is `#![cfg_attr(not(test), no_std)]`, so the shared function must be **pure and no-alloc** -- it does **not** touch the filesystem. It takes an already-gathered candidate list and returns the winner's index:
 
-- `soul-audio-media` at display time (live directory scan),
-- `soul-audio-import` baker at bake time (walked file list, for the `.soulidx` `art.blob`).
+```rust
+// in soul-audio-tags/src/side.rs (no_std, no-alloc)
+pub enum Tiebreak { Smallest, Largest }
+pub fn best_cover(candidates: &[(&str, u64)], tiebreak: Tiebreak) -> Option<usize>;
+```
 
-**Tiebreak policy is a parameter, not a baked-in choice.** The two callers deliberately differ on which file wins when names tie: the import baker prefers the **largest** (best-quality cover for the `art.blob`), while the display path prefers the **smallest** (a front scan, not a large booklet insert). The shared function takes a `Tiebreak { Smallest, Largest }` argument; everything else -- the stem list, the `Scans/`-style directory search, the name-priority ordering (the actual duplicated bulk) -- is shared. So the convergence eliminates the duplication without flattening the two intentional behaviors.
+Each caller gathers candidates its own (inherently different) way and calls it:
+- `soul-audio-media` at display time -- `std::fs::read_dir` of the album folder + `Scans/`-style siblings,
+- `soul-audio-import` baker at bake time -- the already-walked file list (`DirFiles`).
 
-It lives in `soul-audio-tags` (not `soul-audio-media`) so the baker does not depend on the display crate (wrong direction: `import` is lower than `media`); both already depend on `soul-audio-tags`. This collapses the three duplicate heuristics (backend `cover_bytes`, baker `cover.rs`, dead service) to one.
+So the fs-gathering and `Scans/`-subdir search stay in the (std) callers; only the name-priority + tiebreak heuristic -- the actual duplicated bulk -- is shared and lives in `side` next to the classifier that already knows cover/scan roles.
+
+**Tiebreak is a parameter, not a baked-in choice.** The two callers deliberately differ on a name tie: the import baker prefers the **largest** (best-quality cover for the `art.blob`), the display path prefers the **smallest** (a front scan, not a large booklet insert). `Tiebreak` carries that; everything else is shared. This collapses the three duplicate heuristics (backend `cover_bytes`, baker `cover.rs`, dead service) to one.
+
+### New core resolution primitive: album-uid -> AlbumId
+Core today resolves only **track** uids (`Catalog::id_for_uid`); the app maps `(source_uid, album_uid) -> AlbumId` itself. `MediaStore`'s `AlbumCover`/`Scan` requests carry `(source_uid, album_uid)`, so Phase 1 **adds** an album-uid resolver to the catalog/library layer (e.g. `Catalog::album_id_for_uid(uid) -> Option<AlbumId>`, and a `Library`/`Repository` path that selects the source by `source_uid` then resolves the album), mirroring the existing track-uid machinery over the `ALBUM_UIDS` index section. This is the one genuinely new core primitive (not a lift).
 
 ### The remote seam
 
