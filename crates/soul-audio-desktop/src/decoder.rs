@@ -515,7 +515,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/tone-vorbis.mka");
         // 64 MiB: building `VorbisDecoder<MatroskaVorbisOgg<Src>>` (~712 KiB by
         // value) multiplies through many debug-build move frames, like the
-        // runtime pump/loader threads (`soul-audio-service`/CLI) carry.
+        // runtime pump/loader threads (`soul-audio-desktop`/CLI) carry.
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {

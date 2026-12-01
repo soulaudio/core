@@ -487,7 +487,9 @@ fn jpeg_len(w: u16, h: u16, len: usize) -> Vec<u8> {
 #[test]
 fn an_in_place_rewrite_in_an_artwork_folder_updates_the_row_and_the_cover() {
     let r = tree("in-place");
-    // `Box` has no root cover: its `Scans/Front*` decides, largest wins.
+    // `Box` has no root cover: its `Scans/Front*` decides, tiered by
+    // cover-stem priority (exact `front` beats a numbered `front-N`),
+    // unified with the display path.
     put(&r, "Artist/Box/Scans/Front.jpg", &jpeg_len(300, 300, 100));
     put(&r, "Artist/Box/Scans/Front-2.jpg", &jpeg_len(500, 500, 200));
     let box_cover = |o: &soul_audio_import::ScanOutcome| {
@@ -510,7 +512,7 @@ fn an_in_place_rewrite_in_an_artwork_folder_updates_the_row_and_the_cover() {
     let cold = scan_incremental(&r, &ScanCache::default(), 2, &mut |_| {}).unwrap();
     assert_eq!(
         box_cover(&cold),
-        Some(CoverChoice::File(r.join("Artist/Box/Scans/Front-2.jpg")))
+        Some(CoverChoice::File(r.join("Artist/Box/Scans/Front.jpg")))
     );
     let warm = scan_incremental(&r, &cold.cache, 2, &mut |_| {}).unwrap();
     // Rewritten in place (same name, new bytes): the folder's mtime is unchanged.

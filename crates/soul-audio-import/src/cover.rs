@@ -25,11 +25,19 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use soul_audio_tags::side::{self, Tiebreak};
 use soul_audio_tags::{PictureKind, read_owned, read_picture_bytes};
 
-/// Sidecar stems we recognize (lower-cased, exact match only).
+/// Sidecar stems the pre-v9 `legacy` oracle still ranks by (lower-cased,
+/// exact match only). Live discovery no longer ranks locally — it delegates
+/// stem priority to [`side::best_cover`]'s canonical list, which also
+/// matches `"albumart"` (this list doesn't), so this stays test-only.
+#[cfg(test)]
 const COVER_STEMS: &[&str] = &["cover", "folder", "front", "album", "artwork"];
-/// Image extensions we accept as cover art (lower-cased comparison).
+/// Image extensions we accept as cover art (lower-cased comparison). Still
+/// used live, as the narrower extension set the baker has always accepted —
+/// `side`'s own image-extension set is broader (adds
+/// `tif`/`tiff`/`jxl`/`avif`/`heic`), which isn't this crate's call to widen.
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 /// One cover candidate of an album; bytes are read only by
@@ -92,41 +100,36 @@ impl FromIterator<(PathBuf, Vec<(String, u64)>)> for DirFiles {
     }
 }
 
-/// The largest file in `dir` whose lower-cased `(stem, ext)` pass `ok`.
-/// Sizes are the walk's stamps, which follow symlinks: a symlinked image is
-/// sized by its target. Equal sizes go to the name that sorts first
-/// upper-cased (ASCII), then by bytes — the order NTFS lists a folder in,
-/// which the scan-time discovery this replaces followed. Hidden `.`-prefixed
-/// names never qualify.
+/// The best file in `dir` whose lower-cased `(stem, ext)` pass `ok`, chosen
+/// by [`side::best_cover`]'s canonical stem-priority rule: the highest
+/// cover-stem priority wins outright; on a priority tie, [`Tiebreak::Largest`]
+/// decides by size (the best-looking cover, not the smallest front scan),
+/// then the name that sorts first upper-cased. Sizes are the walk's stamps,
+/// which follow symlinks: a symlinked image is sized by its target. Hidden
+/// `.`-prefixed names never qualify.
 fn best(files: &DirFiles, dir: &Path, ok: impl Fn(&str, &str) -> bool) -> Option<PathBuf> {
-    let mut best: Option<(u64, String, &String)> = None;
-    for (name, size) in files.files.get(dir)? {
-        if name.starts_with('.') {
-            continue; // macOS `._*` AppleDouble sidecars
-        }
-        let lower = name.to_ascii_lowercase();
-        let Some((stem, ext)) = lower.rsplit_once('.') else {
-            continue;
-        };
-        if !ok(stem, ext) {
-            continue;
-        }
-        let upper = name.to_ascii_uppercase();
-        let wins = |(b, bu, bn): &(u64, String, &String)| {
-            *size > *b || (*size == *b && (&upper, name) < (bu, *bn))
-        };
-        if best.as_ref().is_none_or(wins) {
-            best = Some((*size, upper, name));
-        }
-    }
-    best.map(|(_, _, n)| dir.join(n))
+    let candidates: Vec<(&str, u64)> = files
+        .files
+        .get(dir)?
+        .iter()
+        .filter_map(|(name, size)| {
+            if name.starts_with('.') {
+                return None; // macOS `._*` AppleDouble sidecars
+            }
+            let lower = name.to_ascii_lowercase();
+            let (stem, ext) = lower.rsplit_once('.')?;
+            ok(stem, ext).then_some((name.as_str(), *size))
+        })
+        .collect();
+    let i = side::best_cover(&candidates, Tiebreak::Largest)?;
+    Some(dir.join(candidates[i].0))
 }
 
-/// The largest cover-named image directly inside `dir`.
+/// The best cover-named image directly inside `dir`, by [`side::best_cover`]'s
+/// canonical stem list — which also recognizes `"albumart"`, not part of this
+/// baker's pre-v9 stem set (see `legacy::best_in_dir`).
 fn cover_named(files: &DirFiles, dir: &Path) -> Option<PathBuf> {
-    best(files, dir, |s, e| {
-        COVER_STEMS.contains(&s) && COVER_EXTS.contains(&e)
-    })
+    best(files, dir, |_, e| COVER_EXTS.contains(&e))
 }
 
 /// The largest `Front*` image inside `dir`'s `Scans/` subfolder. Only
@@ -532,7 +535,10 @@ mod tests {
             all,
             [
                 CoverChoice::Embedded(PathBuf::from("r/Box/CD1/1.flac")),
-                CoverChoice::File(PathBuf::from("r/Box/front.png")),
+                // The baker tiers by cover-stem priority (via `side::best_cover`),
+                // unified with the display path: `cover.jpg` (stem rank 0) beats
+                // `front.png` (stem rank 2) regardless of size (2 vs 9).
+                CoverChoice::File(PathBuf::from("r/Box/cover.jpg")),
                 CoverChoice::File(PathBuf::from("r/Box/Scans/Front.jpg")),
                 CoverChoice::File(PathBuf::from("r/Box/CD1/folder.jpg")),
                 CoverChoice::File(PathBuf::from("r/Box/CD1/Scans/Front.jpg")),

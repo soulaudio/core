@@ -342,8 +342,8 @@ mod tests {
     #[test]
     fn docs_alongside_a_leaf_change_keep_the_leaf() {
         assert_eq!(
-            scope(&["README.md", "crates/soul-audio-service/src/library.rs",]).unwrap(),
-            vec!["soul-audio-service".to_string()]
+            scope(&["README.md", "crates/soul-audio-cli/src/main.rs",]).unwrap(),
+            vec!["soul-audio-cli".to_string()]
         );
     }
 }

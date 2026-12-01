@@ -1,0 +1,1122 @@
+//! The public `MediaStore` facade: the single entry point every caller uses to
+//! ask for an image and to pump finished decodes back. Ports the app's
+//! `app/src/media/mod.rs` `MediaCache` ORCHESTRATION (`image`/`resolve`/
+//! `try_disk`/`build_placeholder`/`content_stamp`/`stamp_for`/`schedule`/
+//! `pump`/`finish`, and the `mem`/`disk`/`inflight`/`failed`/`done`/
+//! `placeholders`/`stamps` fields), adapted to be GPU-free (this crate's raw
+//! RGBA [`Image`], no `rune`, no `ImageCache`).
+//!
+//! # What was dropped from the app port
+//!
+//! - **The GPU/`rune` texture indirection.** The app threaded every decode
+//!   through an `ImageCache` (`cache.rgba(w, h, rgba) -> rune::Image`), a
+//!   texture upload. Core has no GPU: [`Image`] (`{ w, h, rgba }`) *is* the
+//!   pixel payload, so `mem` stores [`Image`] directly and [`MediaStore::get`]
+//!   / [`MediaStore::pump`] hand the caller the raw RGBA to upload itself
+//!   (Phase 2). The per-hit `Image` clone the app avoided (it cloned a cheap
+//!   texture handle) is accepted for Phase 1.
+//! - **The `scan_formats` stash.** The app stashed each scan side's catalog
+//!   format because its hashed `MediaKey::Scan` could not carry identity; core's
+//!   [`MediaRequest::Scan`] carries `(source_uid, album_uid, index)` un-hashed,
+//!   so `retrieve` (Task 12) reads the format from the catalog itself.
+//! - **`art_present`, `art_confirmed`, `generation`, the `app_handle`/`Waker`
+//!   wakeup.** The UI-thread wakeup is now a plain [`MediaStore::on_ready`]
+//!   callback the worker fires after pushing a completion; playlist-cover
+//!   classification (art-presence) is a caller concern, out of this layer.
+//!
+//! # Thread model (why it is sound without `unsafe`)
+//!
+//! `MediaStore` is shared between ONE caller thread (the UI) and the decode
+//! worker pool. The split is deliberate:
+//!
+//! - **Caller-thread-only state** — `mem`, `inflight`, `failed`,
+//!   `placeholders`, `stamps` — lives behind `RefCell`. Every method that
+//!   touches it ([`get`](MediaStore::get), [`pump`](MediaStore::pump),
+//!   [`forget`](MediaStore::forget), `set_custom`/`clear_custom`) is documented
+//!   as single-caller-thread, and the workers never reach it: a decode job
+//!   captures only the `Arc`-shared pieces below, never `&self`. Because the
+//!   `RefCell`s make `MediaStore: !Sync`, the compiler statically guarantees no
+//!   `&MediaStore` crosses a thread boundary, so those cells can never be
+//!   touched concurrently. This is the minimal-sharing option the task brief
+//!   prefers, and it keeps the hot `get` path off atomics.
+//! - **Shared state** — `done` (the completed-decode mailbox), `on_ready` (the
+//!   wakeup callback), `custom` (read by `retrieve` on a worker, mutated by
+//!   `set_custom` on the caller), `lib`/`remote`/`disk` (read on workers) — is
+//!   `Arc` (plus a `Mutex` where a worker and the caller both write). A worker
+//!   pushes its [`Completion`] through the shared `done` mailbox and calls
+//!   `on_ready`; the caller later drains it via `pump`. Lock poisoning is
+//!   recovered with `unwrap_or_else(|e| e.into_inner())` (never `.unwrap()`),
+//!   matching `pool.rs`.
+//!
+//! The net effect is the app's single-threaded `RefCell` orchestration kept
+//! verbatim on the caller thread, with only the mailbox + wakeup + custom store
+//! promoted to thread-safe sharing for the pool.
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use soul_audio_library::Library;
+
+use crate::custom::CustomStore;
+use crate::decode::{Produced, decode_any_rgba, downscale_rgba};
+use crate::disk::DiskThumbCache;
+use crate::mem::ByteLru;
+use crate::pool::{PoolHandle, Priority};
+use crate::remote::RemoteMediaSource;
+use crate::request::{CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier};
+use crate::retrieve::{nth_image_side, retrieve};
+use crate::thumbhash::{placeholder_rgba, thumbhash_of};
+
+/// The canonical set of resolution buckets, for enumerating a request's slots
+/// in [`MediaStore::forget`] (the same buckets `size_bucket` folds a target to).
+const BUCKETS: [u32; 3] = [128, 256, 512];
+
+/// How a caller configures a [`MediaStore`]: where the two on-disk stores live,
+/// the decoded-image memory budget, and the decode-pool width. The two dirs are
+/// passed in explicitly (not resolved here) so the app owns its paths and tests
+/// inject tempdirs.
+#[derive(Clone, Debug)]
+pub struct MediaConfig {
+    /// Root for the persistent content-addressed disk thumb cache (Task 9).
+    pub cache_dir: PathBuf,
+    /// Root for the user's custom-art store (Task 13).
+    pub custom_dir: PathBuf,
+    /// Byte budget for decoded images held in memory (Task 8 `ByteLru`).
+    pub mem_budget: usize,
+    /// Decode-pool worker count (`0` is clamped up to `1`).
+    pub workers: usize,
+}
+
+/// The wakeup callback a worker fires after a completion lands, held in an `Arc`
+/// so the worker and `on_ready` share it. Stored as an `Arc<dyn Fn>` (not a
+/// `Box`) so the worker can clone it out from under the lock and invoke it
+/// unlocked — a user callback must never run while this `Mutex` is held.
+type OnReady = Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>;
+
+/// A decode that finished on the pool, waiting to be pumped into the cache on
+/// the caller thread. Unlike the app (which carried the still-`Encoded`
+/// `Produced` and did the final GPU upload in `finish`), core decodes all the
+/// way to raw RGBA on the worker, so this carries a ready [`Image`]. The
+/// `Option<Vec<u8>>` is the ThumbHash sidecar the worker produced (so `finish`
+/// builds the placeholder without re-hashing), and the trailing `Option<u64>`
+/// is the content stamp the decode was scheduled for, so `finish` can DROP a
+/// completion whose source was `forget`-ten under it (the staleness guard).
+type Completion = (CacheKey, Ready, Option<Vec<u8>>, Option<u64>);
+
+/// The decoded outcome a worker hands back: real pixels, or a permanent failure
+/// to negatively cache.
+enum Ready {
+    Image(Image),
+    Failed,
+}
+
+/// The sanctioned public media API: request an image, pump finished decodes,
+/// manage custom art. See the module docs for the thread model.
+pub struct MediaStore {
+    // --- shared with the decode workers (Arc, + Mutex where both sides write) ---
+    lib: Arc<Library>,
+    remote: Arc<dyn RemoteMediaSource>,
+    disk: Arc<DiskThumbCache>,
+    custom: Arc<Mutex<CustomStore>>,
+    done: Arc<Mutex<VecDeque<Completion>>>,
+    on_ready: Arc<OnReady>,
+    // --- caller-thread only (RefCell; `MediaStore: !Sync` keeps it sound) ---
+    pool: PoolHandle,
+    mem: RefCell<ByteLru<CacheKey>>,
+    inflight: RefCell<HashSet<CacheKey>>,
+    failed: RefCell<HashSet<CacheKey>>,
+    placeholders: RefCell<HashMap<CacheKey, Image>>,
+    stamps: RefCell<HashMap<MediaRequest, Option<u64>>>,
+}
+
+impl MediaStore {
+    /// Build a store over a real [`Library`], a remote source (Task 11), and a
+    /// [`MediaConfig`]. Opens the disk + custom stores at the configured dirs
+    /// and spins up the decode pool; `on_ready` starts unset.
+    #[must_use]
+    pub fn new(lib: Arc<Library>, remote: Arc<dyn RemoteMediaSource>, cfg: MediaConfig) -> Self {
+        Self {
+            lib,
+            remote,
+            disk: Arc::new(DiskThumbCache::open(cfg.cache_dir)),
+            custom: Arc::new(Mutex::new(CustomStore::open(cfg.custom_dir))),
+            done: Arc::new(Mutex::new(VecDeque::new())),
+            on_ready: Arc::new(Mutex::new(None)),
+            pool: PoolHandle::new(cfg.workers.max(1)),
+            mem: RefCell::new(ByteLru::new(cfg.mem_budget.max(1))),
+            inflight: RefCell::new(HashSet::new()),
+            failed: RefCell::new(HashSet::new()),
+            placeholders: RefCell::new(HashMap::new()),
+            stamps: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Register the UI-wakeup callback: a worker fires it once after pushing a
+    /// finished decode, so the caller knows to call [`pump`](Self::pump). Takes
+    /// a `Box` (the ergonomic caller shape) and stores it as an `Arc<dyn Fn>`.
+    pub fn on_ready(&mut self, cb: Box<dyn Fn() + Send + Sync + 'static>) {
+        let cb: Arc<dyn Fn() + Send + Sync + 'static> = Arc::from(cb);
+        *lock(&self.on_ready) = Some(cb);
+    }
+
+    /// Resolve `req` at `size` to the best frame available right now. A memory
+    /// hit returns the decoded [`Image`] immediately; otherwise it returns a
+    /// placeholder (if one is cached) and schedules the decode, which lands via
+    /// [`pump`](Self::pump). Caller-thread only.
+    pub fn get(&self, req: MediaRequest, size: DisplaySize) -> MediaFrame {
+        let tier = tier_for(size);
+        let bucket = cache_bucket(tier, size);
+        let ck = (req.clone(), tier, bucket);
+        if let Some(img) = self.mem.borrow_mut().get(&ck) {
+            return MediaFrame {
+                full: Some(img),
+                placeholder: self.cached_placeholder(&ck),
+            };
+        }
+        // The content stamp (size-INDEPENDENT, memoized) does double duty: the
+        // disk key folds it with the thumb-size bucket, and `finish` compares it
+        // to detect a stale completion. Cheap + in-memory on this thread.
+        let content = self.content_stamp(&req);
+        // Only the Thumb tier is disk-cached.
+        let disk_key = if tier == Tier::Thumb {
+            content.map(|s| disk_stamp(s, target_px(tier, size)))
+        } else {
+            None
+        };
+        self.resolve(ck, size, content, disk_key)
+    }
+
+    /// Resolve a request whose image is not already in memory: a disk hit (Thumb
+    /// only), else schedule a decode. Returns the best frame available now.
+    fn resolve(
+        &self,
+        ck: CacheKey,
+        size: DisplaySize,
+        content: Option<u64>,
+        disk_key: Option<u64>,
+    ) -> MediaFrame {
+        let tier = ck.1;
+        // Already scheduled: the disk was checked the frame it was first
+        // scheduled; just show the placeholder while the decode runs.
+        if self.inflight.borrow().contains(&ck) {
+            return MediaFrame {
+                full: None,
+                placeholder: self.cached_placeholder(&ck),
+            };
+        }
+        if tier == Tier::Thumb {
+            if let Some(disk_key) = disk_key {
+                if let Some(frame) = self.try_disk(&ck, disk_key) {
+                    return frame;
+                }
+            }
+        }
+        if !self.failed.borrow().contains(&ck) && self.inflight.borrow_mut().insert(ck.clone()) {
+            self.schedule(ck.clone(), size, content, disk_key);
+        }
+        MediaFrame {
+            full: None,
+            placeholder: self.cached_placeholder(&ck),
+        }
+    }
+
+    /// A disk hit (Thumb only): build the stored thumb's [`Image`] and decode
+    /// its ThumbHash sidecar to a placeholder, both without touching the source.
+    /// The one bit of caller-thread disk work (a small `fs::read` + JPEG
+    /// decode), done once per key+size on a hit, then memory-served.
+    fn try_disk(&self, ck: &CacheKey, disk_key: u64) -> Option<MediaFrame> {
+        let (w, h, rgba, hash) = self.disk.get(disk_key)?;
+        let size_bytes = (w as usize * h as usize * 4).max(4);
+        let img = Image { w, h, rgba };
+        self.mem
+            .borrow_mut()
+            .insert(ck.clone(), img.clone(), size_bytes);
+        let placeholder = self.build_placeholder(ck, &hash);
+        Some(MediaFrame {
+            full: Some(img),
+            placeholder,
+        })
+    }
+
+    /// Return the cached placeholder [`Image`] for a slot, building and caching
+    /// it from `hash` on the first request. `None` only if the hash cannot be
+    /// decoded.
+    fn build_placeholder(&self, ck: &CacheKey, hash: &[u8]) -> Option<Image> {
+        if let Some(img) = self.placeholders.borrow().get(ck).cloned() {
+            return Some(img);
+        }
+        let (pw, ph, prgba) = placeholder_rgba(hash)?;
+        let img = Image {
+            w: pw,
+            h: ph,
+            rgba: prgba,
+        };
+        self.placeholders
+            .borrow_mut()
+            .insert(ck.clone(), img.clone());
+        Some(img)
+    }
+
+    fn cached_placeholder(&self, ck: &CacheKey) -> Option<Image> {
+        self.placeholders.borrow().get(ck).cloned()
+    }
+
+    /// Memoized [`stamp_for`](Self::stamp_for): compute the content stamp once
+    /// per request and cache it (`None` included), so a pending cover does not
+    /// re-stat its file every frame.
+    fn content_stamp(&self, req: &MediaRequest) -> Option<u64> {
+        if let Some(s) = self.stamps.borrow().get(req).copied() {
+            return s;
+        }
+        let s = self.stamp_for(req);
+        self.stamps.borrow_mut().insert(req.clone(), s);
+        s
+    }
+
+    /// The content stamp that keys the disk cache per request variant. The rule
+    /// is cheap and in-memory ON THE CALLER THREAD: an in-memory id, an
+    /// already-computed catalog content hash, or a cheap `fs::metadata` stat —
+    /// never an art-byte read or a decode. `None` for sources that are not
+    /// disk-cached (generated covers) or whose stamp is not yet computed.
+    fn stamp_for(&self, req: &MediaRequest) -> Option<u64> {
+        match req {
+            // Keyed by the track id (like the app's `TrackEmbedded`): stable
+            // within a bake, no UI-thread art read.
+            MediaRequest::TrackCover(id) => Some(u64::from(*id)),
+            // An artist avatar keys by its cover-track id, same reasoning.
+            MediaRequest::ArtistAvatar { cover_id, .. } => Some(u64::from(*cover_id)),
+            // A scan keys by the `index`-th IMAGE side's already-computed
+            // XXH3-64 content key (in-memory, from the catalog), via the SAME
+            // `nth_image_side` helper `retrieve::scan_local` resolves the
+            // served bytes through — so this can never key off a sibling
+            // non-image side (a stamp keyed off the wrong side would survive
+            // an in-place replacement of the actual served image and keep
+            // `try_disk` serving a stale cached thumbnail forever). `0` = not
+            // computed -> degrade to a (size, mtime) mix, matching how the
+            // other stamp_for arms (e.g. `Custom`) degrade.
+            MediaRequest::Scan {
+                source_uid,
+                album_uid,
+                index,
+            } => {
+                let album = self.lib.album_id_for(*source_uid, *album_uid)?;
+                let side = self
+                    .lib
+                    .read(|repo| nth_image_side(repo.catalog(), album, *index))?;
+                Some(mix_stamp(side.content_key, side.size, side.mtime_s))
+            }
+            // A LOCAL album keys by its representative track id (stable per bake,
+            // consistent with the embedded-cover keying, and no UI-thread file
+            // read). A REMOTE album (absent from `lib`) yields `None`, so it is
+            // not disk-cached — acceptable for Phase 1.
+            MediaRequest::AlbumCover {
+                source_uid,
+                album_uid,
+            } => {
+                let album = self.lib.album_id_for(*source_uid, *album_uid)?;
+                let track = self.lib.read(|repo| repo.albums().track(album, 0)).ok()?;
+                Some(u64::from(track))
+            }
+            // A custom file keys by a cheap (size, mtime) stat, so an in-place
+            // replacement re-keys (and `forget` drops the memoized stamp so this
+            // recomputes).
+            MediaRequest::Custom(entity) => {
+                let path = self.custom_path(entity)?;
+                let m = std::fs::metadata(&path).ok()?;
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as u32);
+                Some(mix_stamp(0, m.len(), mtime))
+            }
+            // A generated cover is a deterministic PNG, not disk-cached.
+            MediaRequest::Generated(_) => None,
+        }
+    }
+
+    /// The custom-art file path for an entity, if one is set (a single locked
+    /// map lookup, no I/O beyond the stat the caller does after).
+    fn custom_path(&self, entity: &MediaEntity) -> Option<PathBuf> {
+        let custom = lock(&self.custom);
+        match entity {
+            MediaEntity::Album {
+                source_uid,
+                album_uid,
+            } => custom.album_path(*source_uid, *album_uid),
+            MediaEntity::Artist(name) => custom.artist_path(name),
+        }
+    }
+
+    /// Schedule the retrieval + decode of `ck` on the pool. The job runs
+    /// `retrieve` (Task 12), decodes to RGBA, and persists the Thumb to disk
+    /// with its ThumbHash sidecar, pushes the [`Completion`] to `done`, and
+    /// fires `on_ready`. The ENTIRE body (retrieve + decode + persist_thumb +
+    /// completion build) runs inside ONE `catch_unwind`: a panic ANYWHERE in
+    /// it is recovered to a `Failed` completion for `ck`, so a completion is
+    /// ALWAYS pushed and `ck` can never be left zombied in `inflight` (the
+    /// pool's own per-job `catch_unwind` keeps the worker thread alive either
+    /// way; this one guarantees the mailbox write happens).
+    fn schedule(
+        &self,
+        ck: CacheKey,
+        size: DisplaySize,
+        content: Option<u64>,
+        disk_key: Option<u64>,
+    ) {
+        let tier = ck.1;
+        let max_px = target_px(tier, size);
+        let tok = token(&ck);
+        let req = ck.0.clone();
+
+        let lib = self.lib.clone();
+        let remote = self.remote.clone();
+        let custom = self.custom.clone();
+        let disk = self.disk.clone();
+        let done = self.done.clone();
+        let on_ready = self.on_ready.clone();
+
+        let job = move || {
+            // A separate owned copy for the unwind fallback below: the success
+            // path moves `ck` into the inner closure, so the panic path needs
+            // its own copy to still build a completion for the right key.
+            let ck_for_panic = ck.clone();
+            let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                let produced = {
+                    let guard = lock(&custom);
+                    retrieve(&req, size, max_px, &lib, &*remote, &guard)
+                };
+                match decode_to_rgba(produced, max_px) {
+                    Some((w, h, rgba)) => {
+                        let hash = persist_thumb(&disk, tier, w, h, &rgba, disk_key);
+                        (ck, Ready::Image(Image { w, h, rgba }), hash, content)
+                    }
+                    None => (ck, Ready::Failed, None, content),
+                }
+            }))
+            .unwrap_or((ck_for_panic, Ready::Failed, None, content));
+
+            lock(&done).push_back(completion);
+
+            // Wake the caller OUTSIDE the lock (clone the Arc out, then call).
+            let cb = lock(&on_ready).clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        };
+        self.pool.submit(tok, Priority::Visible, Box::new(job));
+    }
+
+    /// Drain every decode that finished on the pool, landing each into
+    /// `mem`/`failed` and returning the `(request, frame)` for it so the caller
+    /// can upload the new [`Image`]s. Caller-thread only.
+    pub fn pump(&self) -> Vec<(MediaRequest, MediaFrame)> {
+        let mut out = Vec::new();
+        loop {
+            let next = lock(&self.done).pop_front();
+            match next {
+                Some((ck, ready, hash, content)) => {
+                    let req = ck.0.clone();
+                    let frame = self.finish(ck, ready, hash, content);
+                    out.push((req, frame));
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Land one finished decode on the caller thread: drop it from `inflight`,
+    /// apply the staleness guard, then insert the [`Image`] into `mem` (building
+    /// the ThumbHash placeholder from the sidecar) or negatively cache a
+    /// failure. Returns the resulting frame.
+    ///
+    /// Staleness guard: a [`forget`](Self::forget) (e.g. a custom cover replaced
+    /// in place) may have run while this decode was on the pool, dropping the
+    /// key's memoized stamp. The result is kept ONLY if the request's CURRENT
+    /// memoized stamp still equals the one the decode was scheduled for; else it
+    /// is dropped (never cached), and the next `get` re-resolves.
+    fn finish(
+        &self,
+        ck: CacheKey,
+        ready: Ready,
+        hash: Option<Vec<u8>>,
+        content: Option<u64>,
+    ) -> MediaFrame {
+        self.inflight.borrow_mut().remove(&ck);
+        let fresh = self.stamps.borrow().get(&ck.0).copied() == Some(content);
+        if !fresh {
+            return MediaFrame {
+                full: None,
+                placeholder: self.cached_placeholder(&ck),
+            };
+        }
+        match ready {
+            Ready::Failed => {
+                self.failed.borrow_mut().insert(ck.clone());
+                MediaFrame {
+                    full: None,
+                    placeholder: self.cached_placeholder(&ck),
+                }
+            }
+            Ready::Image(img) => {
+                let size_bytes = (img.w as usize * img.h as usize * 4).max(4);
+                if let Some(hash) = &hash {
+                    self.build_placeholder(&ck, hash);
+                }
+                self.mem
+                    .borrow_mut()
+                    .insert(ck.clone(), img.clone(), size_bytes);
+                let placeholder = self.cached_placeholder(&ck);
+                MediaFrame {
+                    full: Some(img),
+                    placeholder,
+                }
+            }
+        }
+    }
+
+    /// Set the custom art for `entity` from the image file `source`. Returns
+    /// `Err` if the custom store rejects the file (wrong extension, missing, or
+    /// over the size cap). On success, `forget`s the entity's `Custom` request
+    /// so the next `get` re-resolves to the new file. Caller-thread only.
+    pub fn set_custom(&self, entity: MediaEntity, source: &Path) -> anyhow::Result<()> {
+        let ok = {
+            let mut custom = lock(&self.custom);
+            match &entity {
+                MediaEntity::Album {
+                    source_uid,
+                    album_uid,
+                } => custom.set_album(*source_uid, *album_uid, source),
+                MediaEntity::Artist(name) => custom.set_artist(name, source),
+            }
+        };
+        if !ok {
+            anyhow::bail!(
+                "custom store rejected the source file: {}",
+                source.display()
+            );
+        }
+        self.forget(&MediaRequest::Custom(entity));
+        Ok(())
+    }
+
+    /// Clear any custom art for `entity` (best-effort) and `forget` its `Custom`
+    /// request so the next `get` falls back to derived art. Caller-thread only.
+    pub fn clear_custom(&self, entity: MediaEntity) -> anyhow::Result<()> {
+        {
+            let mut custom = lock(&self.custom);
+            match &entity {
+                MediaEntity::Album {
+                    source_uid,
+                    album_uid,
+                } => custom.clear_album(*source_uid, *album_uid),
+                MediaEntity::Artist(name) => custom.clear_artist(name),
+            }
+        }
+        self.forget(&MediaRequest::Custom(entity));
+        Ok(())
+    }
+
+    /// Drop every cached tier/bucket of `req` from `mem`/`placeholders`/
+    /// `stamps`/`failed`/`inflight` (and cancel any still-queued decode) so the
+    /// next `get` re-resolves it from scratch. Caller-thread only.
+    pub fn forget(&self, req: &MediaRequest) {
+        self.stamps.borrow_mut().remove(req);
+        for tier in [Tier::Placeholder, Tier::Thumb, Tier::Full] {
+            for &bucket in &BUCKETS {
+                let ck = (req.clone(), tier, bucket);
+                self.mem.borrow_mut().remove(&ck);
+                self.failed.borrow_mut().remove(&ck);
+                self.placeholders.borrow_mut().remove(&ck);
+                // Cancel a still-queued decode (a running one is backstopped by
+                // the staleness guard, since the stamp was just dropped above).
+                if self.inflight.borrow_mut().remove(&ck) {
+                    self.pool.cancel(token(&ck));
+                }
+            }
+        }
+    }
+}
+
+/// Lock a `Mutex`, recovering from poisoning (a worker panic) instead of
+/// propagating it — matches `pool.rs`/`disk.rs` and keeps `.unwrap()` out of
+/// production code.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stable 64-bit token for a cache slot, so a scheduled decode can be
+/// cancelled by `forget`.
+fn token(key: &CacheKey) -> u64 {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// Decode a `retrieve` result the rest of the way to raw RGBA on the worker.
+/// `Encoded` bytes go through [`decode_any_rgba`]; an already-`Rgba` result
+/// (e.g. a JXL path) passes through; `Failed` (or an undecodable `Encoded`)
+/// yields `None`.
+fn decode_to_rgba(produced: Produced, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    match produced {
+        Produced::Rgba { w, h, rgba } => Some((w, h, rgba)),
+        Produced::Encoded { bytes, mime, .. } => match decode_any_rgba(&bytes, &mime, max_px) {
+            Produced::Rgba { w, h, rgba } => Some((w, h, rgba)),
+            _ => None,
+        },
+        Produced::Failed => None,
+    }
+}
+
+/// Worker-side: for a Thumb with a disk key, compute the ThumbHash sidecar (from
+/// a <=100px copy, which the crate requires) and write the disk entry; return
+/// the sidecar so `finish` builds the placeholder without re-hashing. A no-op
+/// (`None`) for a non-Thumb tier or a keyless source.
+fn persist_thumb(
+    disk: &DiskThumbCache,
+    tier: Tier,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    disk_key: Option<u64>,
+) -> Option<Vec<u8>> {
+    let stamp = disk_key?;
+    if tier != Tier::Thumb {
+        return None;
+    }
+    let hash = if w.max(h) <= 100 {
+        thumbhash_of(rgba, w, h)
+    } else {
+        let (tw, th, trgba) = downscale_rgba(w, h, rgba.to_vec(), 100);
+        thumbhash_of(&trgba, tw, th)
+    };
+    disk.put(stamp, w, h, rgba, &hash);
+    Some(hash)
+}
+
+// ---- size/tier/stamp helpers (ported from the app's `media/key.rs`) ----
+
+/// The display-size to tier rule: a grid/tile (<= 512 device px) draws Thumb; a
+/// larger request draws Full. Placeholder is never *requested*, only served.
+fn tier_for(want: DisplaySize) -> Tier {
+    if (want.px * want.scale).round() <= 512.0 {
+        Tier::Thumb
+    } else {
+        Tier::Full
+    }
+}
+
+/// Target longest-side pixels for a tier (device px), clamped to grid / viewer.
+fn target_px(tier: Tier, want: DisplaySize) -> u32 {
+    let dev = (want.px * want.scale).round();
+    match tier {
+        Tier::Placeholder => 32,
+        Tier::Thumb => dev.clamp(64.0, 512.0) as u32,
+        Tier::Full => 8192u32.min((dev as u32).max(1024)),
+    }
+}
+
+/// Fold a Thumb target (a continuous 64..512) to one of a few canonical buckets,
+/// so the disk key is size-aware without a distinct file per pixel size.
+fn size_bucket(target: u32) -> u32 {
+    match target {
+        0..=128 => 128,
+        129..=256 => 256,
+        _ => 512,
+    }
+}
+
+/// The bucket a request folds to (shared by the memory key and the disk key).
+fn cache_bucket(tier: Tier, want: DisplaySize) -> u32 {
+    size_bucket(target_px(tier, want))
+}
+
+/// The disk-cache key: fold the content stamp with the thumb-size bucket, so the
+/// same cover at two display sizes keys to two on-disk entries.
+fn disk_stamp(content_stamp: u64, target: u32) -> u64 {
+    content_stamp ^ u64::from(size_bucket(target)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Invalidation stamp (ported from `key::mix_stamp`): core's content hash when
+/// present, else a cheap (size, mtime) mix.
+fn mix_stamp(content_key: u64, size: u64, mtime_s: u32) -> u64 {
+    if content_key != 0 {
+        content_key
+    } else {
+        size.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (u64::from(mtime_s).rotate_left(32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use soul_audio_catalog::{SideDetail, SideKind, SideRole};
+    use soul_audio_index::build::{
+        AlbumMeta, CatalogInput, FolderInput, SideFileInput, TrackInput, write_index,
+    };
+    use soul_audio_library::{IndexBlob, Library};
+
+    use super::*;
+    use crate::remote::EncodedImage;
+
+    const SRC: u64 = 0xABCD_0000_0000_0001;
+    const UID_A: u32 = 42;
+    const UID_B: u32 = 77;
+
+    /// A Full-tier request size (> 512 device px), so decodes are NOT disk-cached
+    /// — the cleanest way to observe the progressive mem path and `forget`.
+    fn big() -> DisplaySize {
+        DisplaySize {
+            px: 1024.0,
+            scale: 1.0,
+        }
+    }
+
+    /// A deterministic `RemoteMediaSource` double returning nothing (every album
+    /// in these tests is local).
+    struct FakeRemote;
+    impl RemoteMediaSource for FakeRemote {
+        fn fetch_cover(&self, _s: u64, _a: u32, _px: u32) -> Option<EncodedImage> {
+            None
+        }
+        fn fetch_side(&self, _s: u64, _a: u32, _i: u32) -> Option<EncodedImage> {
+            None
+        }
+    }
+
+    /// A solid-colour RGBA PNG at `w`x`h` (distinct, verifiable pixels).
+    fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Build a real one-source `Library` over `root`:
+    /// - Album A (uid 42): a junk `.flac` (no embedded art) + an external
+    ///   `cover.png` (6x6, colour A) + a `Scans/Front.jpg` image side file.
+    /// - Album B (uid 77): a real `.opus` carrying an embedded front cover.
+    fn build_library(root: &Path) -> Library {
+        let dir_a = root.join("Artist").join("Album A");
+        let dir_b = root.join("Artist").join("Album B");
+        write(&dir_a.join("01 - A.flac"), b"not a real flac, just bytes");
+        write(
+            &dir_a.join("cover.png"),
+            &solid_png(6, 6, [10, 20, 30, 255]),
+        );
+        let scan = solid_png(3, 3, [1, 2, 3, 255]);
+        write(&dir_a.join("Scans").join("Front.jpg"), &scan);
+        let opus = include_bytes!("../../soul-audio-tags/testdata/opus-cover.opus");
+        write(&dir_b.join("01 - B.opus"), opus);
+
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Artist".into(),
+                parent: 0,
+            },
+            FolderInput {
+                path: "Artist/Album A".into(),
+                parent: 1,
+            },
+            FolderInput {
+                path: "Artist/Album B".into(),
+                parent: 1,
+            },
+        ];
+        let albums = vec![
+            AlbumMeta {
+                title: "Album A".into(),
+                folder: 2,
+                disc_count: 1,
+                uid: UID_A,
+                ..Default::default()
+            },
+            AlbumMeta {
+                title: "Album B".into(),
+                folder: 3,
+                disc_count: 1,
+                uid: UID_B,
+                ..Default::default()
+            },
+        ];
+        let tracks = vec![
+            TrackInput {
+                title: "A".into(),
+                album: 0,
+                folder: 2,
+                disc_no: 1,
+                track_no: 1,
+                file_name: "01 - A.flac".into(),
+                uid: 1,
+                ..Default::default()
+            },
+            TrackInput {
+                title: "B".into(),
+                album: 1,
+                folder: 3,
+                disc_no: 1,
+                track_no: 1,
+                file_name: "01 - B.opus".into(),
+                uid: 2,
+                ..Default::default()
+            },
+        ];
+        let side_files = vec![SideFileInput {
+            album: 0,
+            name: "Scans/Front.jpg".into(),
+            kind: SideKind::Image,
+            role: SideRole::Front,
+            disc: 0,
+            size: scan.len() as u64,
+            mtime_s: 0,
+            content_key: 1,
+            detail: SideDetail::Image {
+                format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                width: 3,
+                height: 3,
+            },
+        }];
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    fn track_id(lib: &Library, album_uid: u32) -> u32 {
+        let album = lib.album_id_for(SRC, album_uid).unwrap();
+        lib.read(|repo| repo.albums().track(album, 0)).unwrap()
+    }
+
+    fn store_over(root: &Path, cache: &Path, custom: &Path) -> MediaStore {
+        let lib = Arc::new(build_library(root));
+        let cfg = MediaConfig {
+            cache_dir: cache.to_path_buf(),
+            custom_dir: custom.to_path_buf(),
+            mem_budget: 8 * 1024 * 1024,
+            workers: 1,
+        };
+        MediaStore::new(lib, Arc::new(FakeRemote), cfg)
+    }
+
+    /// Drive the (single) worker to completion for `req`: pump in a bounded loop
+    /// until `req`'s frame reports a `full`, or fail after a generous timeout
+    /// (so a hang FAILS rather than blocks). No unbounded sleep.
+    fn drive(store: &MediaStore, req: &MediaRequest) -> MediaFrame {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for (r, frame) in store.pump() {
+                if &r == req && frame.full.is_some() {
+                    return frame;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {req:?} to decode"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_cold_get_has_no_full_then_upgrades_after_pump() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+
+        // Cold: the first get schedules the decode and has no full yet.
+        let cold = store.get(req.clone(), big());
+        assert!(
+            cold.full.is_none(),
+            "a cold get is progressive (no full yet)"
+        );
+
+        // Driving the pool to completion lands the decoded image.
+        let via_pump = drive(&store, &req);
+        assert!(via_pump.full.is_some(), "pump yields the finished frame");
+
+        // A second get is now a memory hit with the decoded image at the
+        // expected dims (the external cover.png is 6x6, Full tier does not
+        // downscale it).
+        let hit = store.get(req, big());
+        let img = hit.full.expect("a decoded image is now cached");
+        assert_eq!((img.w, img.h), (6, 6), "decoded at the source dims");
+        assert_eq!(img.rgba.len(), (6 * 6 * 4) as usize);
+        assert_eq!(&img.rgba[0..4], &[10, 20, 30, 255], "the cover's pixels");
+    }
+
+    #[test]
+    fn an_embedded_cover_decodes_to_real_pixels() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_B));
+
+        // A frame is returned immediately (cold), and the embedded picture
+        // decodes to a real, non-empty image once pumped.
+        let cold = store.get(req.clone(), big());
+        assert!(cold.full.is_none());
+        let frame = drive(&store, &req);
+        let img = frame.full.expect("embedded cover decoded");
+        assert!(img.w > 0 && img.h > 0, "real dimensions");
+        assert_eq!(img.rgba.len(), (img.w as usize * img.h as usize * 4));
+    }
+
+    #[test]
+    fn set_custom_album_art_is_reflected_and_differs_from_the_derived_cover() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        // A distinct custom file (5x5 magenta), set for album A.
+        let custom_file = src_dir.path().join("picked.png");
+        std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
+        store
+            .set_custom(
+                MediaEntity::Album {
+                    source_uid: SRC,
+                    album_uid: UID_A,
+                },
+                &custom_file,
+            )
+            .expect("a valid png is accepted");
+
+        // The Custom request reflects the uploaded art (its own dims + colour).
+        let custom_req = MediaRequest::Custom(MediaEntity::Album {
+            source_uid: SRC,
+            album_uid: UID_A,
+        });
+        let _ = store.get(custom_req.clone(), big());
+        let custom_frame = drive(&store, &custom_req);
+        let custom_img = custom_frame.full.expect("custom art decoded");
+        assert_eq!(
+            (custom_img.w, custom_img.h),
+            (5, 5),
+            "the custom file's dims"
+        );
+        assert_eq!(
+            &custom_img.rgba[0..4],
+            &[200, 100, 50, 255],
+            "the custom file's pixels"
+        );
+
+        // The derived AlbumCover (the external cover.png, 6x6) is distinct.
+        let album_req = MediaRequest::AlbumCover {
+            source_uid: SRC,
+            album_uid: UID_A,
+        };
+        let _ = store.get(album_req.clone(), big());
+        let album_frame = drive(&store, &album_req);
+        let album_img = album_frame.full.expect("derived cover decoded");
+        assert_eq!((album_img.w, album_img.h), (6, 6), "the derived cover dims");
+        assert_ne!(
+            custom_img.rgba, album_img.rgba,
+            "custom art is distinct from the derived cover"
+        );
+    }
+
+    #[test]
+    fn forget_drops_the_cached_full_so_the_next_get_re_resolves() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+
+        let _ = store.get(req.clone(), big());
+        let _ = drive(&store, &req);
+        assert!(
+            store.get(req.clone(), big()).full.is_some(),
+            "the full is cached after pump"
+        );
+
+        store.forget(&req);
+        assert!(
+            store.get(req, big()).full.is_none(),
+            "forget drops the cached full; the next get re-resolves (cold)"
+        );
+    }
+
+    /// A `Library` fixture for ONE album whose side files are interleaved:
+    /// raw index 0 is a non-image `Info` side (`notes.txt`), raw index 1 is
+    /// the album's ONLY image side (`Scans/Front.jpg`). Used to prove
+    /// `stamp_for`'s `Scan` arm keys the disk stamp off the index-th IMAGE
+    /// side (via the shared `nth_image_side` helper `retrieve::scan_local`
+    /// also resolves through), never off `side_file(album, index)` by raw
+    /// index — the Task 15 review's reachable-stale-thumbnail bug.
+    fn build_library_with_interleaved_sides(root: &Path) -> Library {
+        let dir = root.join("Artist").join("Interleaved");
+        write(&dir.join("01 - A.flac"), b"not a real flac, just bytes");
+
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Artist".into(),
+                parent: 0,
+            },
+            FolderInput {
+                path: "Artist/Interleaved".into(),
+                parent: 1,
+            },
+        ];
+        let albums = vec![AlbumMeta {
+            title: "Interleaved".into(),
+            folder: 2,
+            disc_count: 1,
+            uid: UID_A,
+            ..Default::default()
+        }];
+        let tracks = vec![TrackInput {
+            title: "A".into(),
+            album: 0,
+            folder: 2,
+            disc_no: 1,
+            track_no: 1,
+            file_name: "01 - A.flac".into(),
+            uid: 1,
+            ..Default::default()
+        }];
+        let side_files = vec![
+            // Raw index 0: a non-image side. Its content_key (999) is the
+            // stamp the OLD buggy code (raw `side_file(album, index)`) would
+            // key off for `Scan { index: 0 }`.
+            SideFileInput {
+                album: 0,
+                name: "notes.txt".into(),
+                kind: SideKind::Info,
+                role: SideRole::Other,
+                disc: 0,
+                size: 10,
+                mtime_s: 100,
+                content_key: 999,
+                detail: SideDetail::Info(soul_audio_catalog::InfoKind::Txt),
+            },
+            // Raw index 1, but the ONLY image side -> image-index 0. Its
+            // content_key (123_456) is the stamp the FIXED code must key off
+            // for `Scan { index: 0 }`.
+            SideFileInput {
+                album: 0,
+                name: "Scans/Front.jpg".into(),
+                kind: SideKind::Image,
+                role: SideRole::Front,
+                disc: 0,
+                size: 20,
+                mtime_s: 200,
+                content_key: 123_456,
+                detail: SideDetail::Image {
+                    format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                    width: 3,
+                    height: 3,
+                },
+            },
+        ];
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    #[test]
+    fn scan_stamp_keys_by_image_side_index_not_raw_side_index() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let lib = Arc::new(build_library_with_interleaved_sides(root.path()));
+        let cfg = MediaConfig {
+            cache_dir: cache.path().to_path_buf(),
+            custom_dir: custom.path().to_path_buf(),
+            mem_budget: 8 * 1024 * 1024,
+            workers: 1,
+        };
+        let store = MediaStore::new(lib, Arc::new(FakeRemote), cfg);
+
+        let req = MediaRequest::Scan {
+            source_uid: SRC,
+            album_uid: UID_A,
+            index: 0,
+        };
+        let stamp = store.stamp_for(&req);
+
+        // The image-index-0 side (raw index 1, `Scans/Front.jpg`) has
+        // content_key 123_456; `retrieve::scan_local` is the one that SERVES
+        // this side for `Scan { index: 0 }` (it skips the non-image
+        // `notes.txt`). The stamp must match it, not the raw-index-0 sibling
+        // (`notes.txt`, content_key 999) the old buggy code read.
+        assert_eq!(
+            stamp,
+            Some(123_456),
+            "stamp_for(Scan) must key off the index-th IMAGE side (the one \
+             retrieve::scan_local actually serves), not raw side_file(album, index)"
+        );
+        assert_ne!(
+            stamp,
+            Some(999),
+            "must not key off the non-image sibling at raw index 0 -- this is the \
+             reachable stale-thumbnail bug: an in-place replace of Front.jpg would \
+             change ITS content_key but not notes.txt's, so a stamp keyed off \
+             notes.txt would recompute identically and try_disk would keep serving \
+             the old Front.jpg thumbnail forever"
+        );
+    }
+
+    #[test]
+    fn on_ready_fires_from_the_worker_after_a_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let mut store = store_over(root.path(), cache.path(), custom.path());
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        store.on_ready(Box::new(move || {
+            hits2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+        let _ = store.get(req.clone(), big());
+        let _ = drive(&store, &req);
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "the worker fired on_ready after pushing the completion"
+        );
+    }
+}

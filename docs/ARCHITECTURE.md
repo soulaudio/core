@@ -95,6 +95,15 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
 12. **Multi-user / server write-sync is deferred but seam-reserved**: the op-log
     is multi-writer by construction; content upload + auth + permissions are a
     server-phase adapter, not a core change.
+13. **Two entry points, enforced.** A consumer (app head, server, headless
+    tool) is handed exactly two things and may use **only** these: `Library` /
+    `Repository` (`soul-audio-library`) for all catalog **data**
+    (tracks/albums/artists/side-file metadata), and `MediaStore`
+    (`soul-audio-media`) for all visual **media** (cover/scan/avatar/generated/
+    custom pixels). Nothing else reads a track/image/side file off disk or runs
+    an image decoder — want data, go through `Library`; want a picture, go
+    through `MediaStore`. Enforced by `sealed_reader.rs` (data) and
+    `sealed_media.rs` (media), §7.
 
 Full design discussion lives in the specs (§8). Deviating from any of the above
 requires editing this section first.
@@ -111,7 +120,7 @@ build.
 | **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-repository` (sanctioned caching read layer over the index), `soul-audio-loudness` |
 | **T1 — no_std + alloc** | `no_std`; may use `alloc`; no `std`-only dep; deps ⊆ {`embedded-io`, `libm`} ∪ T0 ∪ T1 (+ `serde` behind an **optional** feature, off by default — keeps the no-default surface within the set) | `soul-audio-queue`, `soul-audio-engine`, `soul-audio-control`, `soul-audio-eq` (RBJ EQ design; no-alloc + `libm`), `soul-audio-dsp` (DSP-chain + audio-profile model; optional serde exchange format), `soul-audio-playlist` (editable playlist model + durable track locators + cover selection; DAP-reusable) |
 | **Firmware** | `no_std` binary; may depend on T0/T1 + embedded HAL; **never** a std-adapter | `soul-audio-firmware` |
-| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-service`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`, `soul-audio-library`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
+| **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`, `soul-audio-library`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
 | **Tests** | may depend on anything; nothing depends on it | `architecture-tests` |
 
 > `soul-audio-index`'s **`build` feature is `std`** (the baker); its default
@@ -165,6 +174,7 @@ gate. Adding a crate or a dep that violates these fails CI.
 | Core/catalog/index stay lean (exact allowlists) | `layering.rs` |
 | The card index is reached only through the repository or internal bakers (no direct-dep bypass) | `layering.rs` (`index_is_only_reached_through_the_repository_or_internal_bakers`) |
 | Raw reader construction (`IndexReader::new`/`CachedSource::new`) is sealed to repository/library/index — closes the symbol-level escape hatch the dep-edge tests above can't see (e.g. via `soul-audio-repository`'s public re-export) | `sealed_reader.rs` |
+| Image decode (`image::load_from_memory`/`image::ImageReader`, `jxl::api::JxlDecoder`) is sealed to `soul-audio-media`/`soul-audio-artbake`; cover-selection ranking (`COVER_STEMS`) is sealed to `soul-audio-tags` + its two sanctioned callers — the second (media) entry point of decision 13 | `sealed_media.rs` |
 | `.soulidx` round-trips (bake → read) | `soul-audio-index/tests/roundtrip.rs` |
 | `.soulidx` v9 optional sections, segments and limits round-trip | `soul-audio-index/tests/{roundtrip,v9_sections,segments,bake_stream}.rs` |
 | Desktop pipeline (scan → bake → read) | `soul-audio-import/tests/` |

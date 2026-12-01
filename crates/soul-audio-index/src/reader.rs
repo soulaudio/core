@@ -1030,6 +1030,21 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         self.opt_u32(self.sec.album_uids, album)
     }
 
+    /// Linear scan of `ALBUM_UIDS` (one `u32` per album, in album order): the
+    /// first album whose stored uid equals `uid`. There is no sorted album
+    /// uid-index — the track `id_for_uid` binary-searches `UID_INDEX`, but
+    /// albums have no such section — so this is O(album_count). Album counts
+    /// are small (hundreds to low thousands), so a scan is fine. A `0`/`NO_UID`
+    /// query, or a source without an `ALBUM_UIDS` section, is `None`; stored
+    /// `0`s never match a non-zero query ([`album_uid`](Self::album_uid) filters
+    /// them), so they read as no-match.
+    fn album_id_for_uid(&self, uid: Uid) -> Option<AlbumId> {
+        if !self.sec.album_uids.present() || uid == 0 {
+            return None;
+        }
+        (0..self.h.album_count).find(|&album| self.album_uid(album) == Some(uid))
+    }
+
     fn mbid(&self, id: TrackId) -> Option<Mbid> {
         self.sparse_mbid(self.sec.track_mbids, id)
     }
