@@ -54,8 +54,7 @@ const ART_SUBDIRS: &[&str] = &["scans", "scan", "artwork", "art", "covers", "cov
 /// `ArtSource::Generated` default (store.rs never reads it for a failure).
 pub(crate) struct Resolved {
     pub produced: Produced,
-    // Read by store.rs's `schedule` in Task 4.
-    #[allow(dead_code)]
+    /// Read by store.rs's `schedule` to tag the completion.
     pub source: ArtSource,
 }
 

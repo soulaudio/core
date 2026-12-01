@@ -70,7 +70,9 @@ use crate::disk::DiskThumbCache;
 use crate::mem::ByteLru;
 use crate::pool::{PoolHandle, Priority};
 use crate::remote::RemoteMediaSource;
-use crate::request::{CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier};
+use crate::request::{
+    ArtSource, CacheKey, DisplaySize, Image, MediaEntity, MediaFrame, MediaRequest, Tier,
+};
 use crate::retrieve::{nth_image_side, retrieve};
 use crate::thumbhash::{placeholder_rgba, thumbhash_of};
 
@@ -105,10 +107,14 @@ type OnReady = Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>;
 /// `Produced` and did the final GPU upload in `finish`), core decodes all the
 /// way to raw RGBA on the worker, so this carries a ready [`Image`]. The
 /// `Option<Vec<u8>>` is the ThumbHash sidecar the worker produced (so `finish`
-/// builds the placeholder without re-hashing), and the trailing `Option<u64>`
-/// is the content stamp the decode was scheduled for, so `finish` can DROP a
+/// builds the placeholder without re-hashing), and the `Option<u64>` is the
+/// content stamp the decode was scheduled for, so `finish` can DROP a
 /// completion whose source was `forget`-ten under it (the staleness guard).
-type Completion = (CacheKey, Ready, Option<Vec<u8>>, Option<u64>);
+/// The trailing [`ArtSource`] is the provenance `retrieve` resolved for this
+/// request, stored beside the image in `mem` and set on the returned
+/// `MediaFrame`. On a `Ready::Failed` completion it is the inert
+/// `ArtSource::Generated` default and is never read.
+type Completion = (CacheKey, Ready, Option<Vec<u8>>, Option<u64>, ArtSource);
 
 /// The decoded outcome a worker hands back: real pixels, or a permanent failure
 /// to negatively cache.
@@ -174,11 +180,11 @@ impl MediaStore {
         let tier = tier_for(size);
         let bucket = cache_bucket(tier, size);
         let ck = (req.clone(), tier, bucket);
-        if let Some((img, _source)) = self.mem.borrow_mut().get(&ck) {
+        if let Some((img, source)) = self.mem.borrow_mut().get(&ck) {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.cached_placeholder(&ck),
-                source: None,
+                source,
             };
         }
         // The content stamp (size-INDEPENDENT, memoized) does double duty: the
@@ -393,19 +399,32 @@ impl MediaStore {
             // its own copy to still build a completion for the right key.
             let ck_for_panic = ck.clone();
             let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                let produced = {
+                let resolved = {
                     let guard = lock(&custom);
-                    retrieve(&req, size, max_px, &lib, &*remote, &guard).produced
+                    retrieve(&req, size, max_px, &lib, &*remote, &guard)
                 };
-                match decode_to_rgba(produced, max_px) {
+                let source = resolved.source;
+                match decode_to_rgba(resolved.produced, max_px) {
                     Some((w, h, rgba)) => {
                         let hash = persist_thumb(&disk, tier, w, h, &rgba, disk_key);
-                        (ck, Ready::Image(Image { w, h, rgba }), hash, content)
+                        (
+                            ck,
+                            Ready::Image(Image { w, h, rgba }),
+                            hash,
+                            content,
+                            source,
+                        )
                     }
-                    None => (ck, Ready::Failed, None, content),
+                    None => (ck, Ready::Failed, None, content, source),
                 }
             }))
-            .unwrap_or((ck_for_panic, Ready::Failed, None, content));
+            .unwrap_or((
+                ck_for_panic,
+                Ready::Failed,
+                None,
+                content,
+                ArtSource::Generated,
+            ));
 
             lock(&done).push_back(completion);
 
@@ -426,9 +445,9 @@ impl MediaStore {
         loop {
             let next = lock(&self.done).pop_front();
             match next {
-                Some((ck, ready, hash, content)) => {
+                Some((ck, ready, hash, content, source)) => {
                     let req = ck.0.clone();
-                    let frame = self.finish(ck, ready, hash, content);
+                    let frame = self.finish(ck, ready, hash, content, source);
                     out.push((req, frame));
                 }
                 None => break,
@@ -453,6 +472,7 @@ impl MediaStore {
         ready: Ready,
         hash: Option<Vec<u8>>,
         content: Option<u64>,
+        source: ArtSource,
     ) -> MediaFrame {
         self.inflight.borrow_mut().remove(&ck);
         let fresh = self.stamps.borrow().get(&ck.0).copied() == Some(content);
@@ -479,12 +499,12 @@ impl MediaStore {
                 }
                 self.mem
                     .borrow_mut()
-                    .insert(ck.clone(), img.clone(), None, size_bytes);
+                    .insert(ck.clone(), img.clone(), Some(source), size_bytes);
                 let placeholder = self.cached_placeholder(&ck);
                 MediaFrame {
                     full: Some(img),
                     placeholder,
-                    source: None,
+                    source: Some(source),
                 }
             }
         }
@@ -1124,6 +1144,109 @@ mod tests {
         assert!(
             hits.load(Ordering::SeqCst) >= 1,
             "the worker fired on_ready after pushing the completion"
+        );
+    }
+
+    /// A Thumb-tier request size (<= 512 device px) so the decode IS disk-cached.
+    fn thumb() -> DisplaySize {
+        DisplaySize {
+            px: 128.0,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn fresh_decode_and_warm_mem_hit_carry_the_resolved_source() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        // Album A: no embedded art -> external cover.png -> External.
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+
+        let _ = store.get(req.clone(), big());
+        let fresh = drive(&store, &req);
+        assert_eq!(
+            fresh.source,
+            Some(ArtSource::External),
+            "fresh decode carries the source"
+        );
+        assert!(fresh.is_real_art());
+
+        let hit = store.get(req, big());
+        assert!(hit.full.is_some(), "second get is a warm mem hit");
+        assert_eq!(
+            hit.source,
+            Some(ArtSource::External),
+            "source survives in mem"
+        );
+        assert!(hit.is_real_art());
+    }
+
+    #[test]
+    fn an_embedded_cover_reports_source_embedded() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_B));
+        let _ = store.get(req.clone(), big());
+        let frame = drive(&store, &req);
+        assert_eq!(frame.source, Some(ArtSource::Embedded));
+        assert!(frame.is_real_art());
+    }
+
+    #[test]
+    fn a_cached_generated_cover_stays_not_real_art_on_a_mem_hit() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::Generated(0xA5A5_1234);
+
+        let _ = store.get(req.clone(), big());
+        let fresh = drive(&store, &req);
+        assert_eq!(fresh.source, Some(ArtSource::Generated));
+        assert!(!fresh.is_real_art());
+
+        let hit = store.get(req, big());
+        assert!(hit.full.is_some());
+        assert_eq!(
+            hit.source,
+            Some(ArtSource::Generated),
+            "a cached generated cover keeps Some(Generated)"
+        );
+        assert!(!hit.is_real_art(), "it must NOT flip to real art from mem");
+    }
+
+    #[test]
+    fn cold_disk_hit_reports_real_art_with_unknown_source() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        // Store 1 persists a Thumb to the shared disk cache, then is dropped.
+        let req = {
+            let store = store_over(root.path(), cache.path(), custom.path());
+            let r = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+            let _ = store.get(r.clone(), thumb());
+            let _ = drive(&store, &r);
+            r
+        };
+        // A fresh store over the SAME cache dir: the first get is a cold DISK hit.
+        let store2 = store_over(root.path(), cache.path(), custom.path());
+        let frame = store2.get(req, thumb());
+        let img = frame
+            .full
+            .clone()
+            .expect("a disk hit serves the thumb immediately");
+        assert!(img.w > 0 && img.h > 0);
+        assert_eq!(
+            frame.source, None,
+            "a disk-served thumb drops the provenance byte"
+        );
+        assert!(
+            frame.is_real_art(),
+            "but a disk-served thumb is still real art"
         );
     }
 }
