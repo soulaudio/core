@@ -11,18 +11,14 @@
 //! app's `DiskThumbCache` methods never call those two functions either, despite them living in
 //! the same source file upstream).
 //!
-//! Adaptation: `default_root()` points at `dirs::cache_dir()/soul-audio/thumbs` (core-owned path)
-//! instead of the app's `.../soul-player/thumbs`; the app will instead pass its own dir
-//! explicitly via `MediaConfig` once that lands (Task 15). Also, the app guards `default_root`
-//! behind `#[cfg(not(test))]` (its test suite always injects a tempdir via a different path); core
-//! instead gives it its own `#[allow(dead_code)]`, consistent with how every other
-//! not-yet-wired-up `pub(crate)` item in this module is handled (see below) -- simpler than
-//! carrying over the app's cfg split for a function nothing calls yet either way.
+//! Adaptation: the cache root is always supplied explicitly via `MediaConfig.cache_dir`
+//! (`DiskThumbCache::open(root)`); core does NOT derive a default directory itself (the app owns
+//! that choice), which also keeps the `dirs` crate -- and its copyleft `option-ext` transitive --
+//! out of the dependency graph.
 //!
-//! Ported ahead of its consumers: nothing in this crate calls into this module yet (Tasks
-//! 12/14/15 wire it into retrieval/the pool/`MediaStore`). Until then each public item is
-//! reachable only from `#[cfg(test)]`, so each carries its own `#[allow(dead_code)]` rather than
-//! a module-wide allow, consistent with Tasks 7/8.
+//! `MediaStore` (Task 15) drives this module from the decode worker pool. Some `pub(crate)` items
+//! remain reachable only from `#[cfg(test)]`, so each carries its own `#[allow(dead_code)]` rather
+//! than a module-wide allow, consistent with Tasks 7/8.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -66,17 +62,6 @@ impl DiskThumbCache {
             puts_since_prune: AtomicU64::new(0),
             prune_every: AtomicU64::new(PRUNE_EVERY_PUTS),
         }
-    }
-
-    /// Core-owned default cache dir: `dirs::cache_dir()/soul-audio/thumbs` (never the shared
-    /// freedesktop thumbnail dir). The app will pass its own dir explicitly via `MediaConfig`
-    /// instead of relying on this; tests always inject a tempdir via `open` directly.
-    #[allow(dead_code)]
-    pub(crate) fn default_root() -> PathBuf {
-        dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("soul-audio")
-            .join("thumbs")
     }
 
     fn path_for(&self, stamp: u64) -> PathBuf {

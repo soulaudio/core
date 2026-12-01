@@ -24,7 +24,6 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 jxl = "0.8"
 thumbhash = "0.1"
-dirs = "6"
 libm = "0.2"
 anyhow = "1"
 png = "0.18"
