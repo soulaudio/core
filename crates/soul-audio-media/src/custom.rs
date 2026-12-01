@@ -18,7 +18,9 @@
 //! in-dir rename, the core equivalent of the app's `rekey_album_cover`) and
 //! [`copy_album`](CustomStore::copy_album)/[`copy_artist`](CustomStore::copy_artist)
 //! (a crash-safe copy, the app's `copy_album_cover`) -- both NEVER overwriting an
-//! occupied destination.
+//! occupied destination. Both also NORMALIZE the destination's extension to lowercase
+//! (via `accepted_ext`, not the source's raw extension), so an in-place app cover named
+//! e.g. `cover.JPG` is given a `.jpg` destination on rekey/copy.
 //!
 //! Still deferred (YAGNI for Phase 1, once the legacy-adoption rewire lands in
 //! core): the app's `adopt_identity_covers`, `LegacyCoverAdoption`, the
@@ -795,6 +797,81 @@ mod tests {
         assert!(
             store.album_path(&new).is_some(),
             "copy creates the destination cover"
+        );
+    }
+
+    /// Regression for the review finding on the `rekey`/`copy` extension-resolution change:
+    /// both now resolve the destination extension via `accepted_ext(&src)` (force-lowercased),
+    /// not the raw `src.extension()` (case-preserving). Simulates an app-written cover with an
+    /// UPPERCASE extension placed directly in the store root (no `set_album`, which always
+    /// lowercases at write time -- an uppercase on-disk extension only arises from an external
+    /// writer like the app), then proves `rekey_album` and `copy_album` both normalize it to
+    /// lowercase on their destination path. Reverting the production line back to
+    /// `src.extension()` makes this test fail.
+    #[test]
+    fn rekey_normalizes_an_uppercase_extension_to_lowercase() {
+        let root = tempfile::tempdir().unwrap();
+
+        let rekey_old = AlbumKey::Uid {
+            source_uid: 3,
+            album_uid: 11,
+        };
+        let rekey_new = AlbumKey::Uid {
+            source_uid: 3,
+            album_uid: 12,
+        };
+        let copy_old = AlbumKey::Uid {
+            source_uid: 3,
+            album_uid: 21,
+        };
+        let copy_new = AlbumKey::Uid {
+            source_uid: 3,
+            album_uid: 22,
+        };
+
+        fs::write(
+            root.path().join(format!("{}.JPG", album_stem(&rekey_old))),
+            b"app cover",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(format!("{}.JPG", album_stem(&copy_old))),
+            b"app cover",
+        )
+        .unwrap();
+
+        let mut store = CustomStore::open(root.path().to_path_buf());
+        let before = store
+            .album_path(&rekey_old)
+            .expect("the uppercase-ext cover is recognized in place");
+        assert_eq!(
+            before.extension().and_then(|e| e.to_str()),
+            Some("JPG"),
+            "sanity: the on-disk file really is uppercase before any rekey/copy"
+        );
+
+        assert!(
+            store.rekey_album(&rekey_old, &rekey_new).unwrap(),
+            "rekey applies"
+        );
+        let moved = store.album_path(&rekey_new).expect("the new stem resolves");
+        assert!(
+            moved.to_str().unwrap().ends_with(".jpg"),
+            "rekey_album normalizes an uppercase source extension to lowercase \
+             via accepted_ext, not src.extension(): {moved:?}"
+        );
+
+        assert!(
+            store.copy_album(&copy_old, &copy_new).unwrap(),
+            "copy applies"
+        );
+        let copied = store
+            .album_path(&copy_new)
+            .expect("the copy destination resolves");
+        assert!(
+            copied.to_str().unwrap().ends_with(".jpg"),
+            "copy_album normalizes an uppercase source extension to lowercase \
+             via accepted_ext, not src.extension(): {copied:?}"
         );
     }
 }
