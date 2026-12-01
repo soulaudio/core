@@ -38,6 +38,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::request::AlbumKey;
+
 /// Accepted custom-cover image extensions, lowercased and without the dot.
 pub const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
@@ -87,13 +89,19 @@ fn artist_stem(name: &str) -> String {
     format!("artist-{}", slug(name))
 }
 
-/// The file stem an album's cover is stored under: the compound `(source_uid, album_uid)` pair,
-/// each fixed-width hex (16 / 8 digits). Fixed-width fields make the encoding injective -- two
-/// distinct pairs always produce two distinct stems, so two sources' album `#N` never collide --
-/// and the format is deterministic and stable across reloads (no hashing, no ambiguity in where
-/// one field ends and the next begins).
-fn album_stem(source_uid: u64, album_uid: u32) -> String {
-    format!("album-{source_uid:016x}-{album_uid:08x}")
+/// The file stem an album's cover is stored under.
+///
+/// NOTE (provisional): the `Uid` prefix and the `Path` encoding are finalized to
+/// the app's on-disk scheme (`albumuid-…` / `albumid-<fnv1a64>`) in Task 6. This
+/// task only reshapes the key TYPE; the bytes-on-disk scheme change is Task 6.
+fn album_stem(key: &AlbumKey) -> String {
+    match key {
+        AlbumKey::Uid {
+            source_uid,
+            album_uid,
+        } => format!("album-{source_uid:016x}-{album_uid:08x}"),
+        AlbumKey::Path(k) => format!("albumpath-{}", slug(k)),
+    }
 }
 
 /// Copy `src` to `dst` crash-safely: into `<dst>.partial` first, then renamed over `dst`, so
@@ -242,10 +250,10 @@ impl CustomStore {
         self.set_cover(artist_stem(name), src)
     }
 
-    /// Set the album identified by `(source_uid, album_uid)`'s custom cover from the image file
+    /// Set the album identified by `key`'s custom cover from the image file
     /// `src`. Returns `true` iff applied.
-    pub fn set_album(&mut self, source_uid: u64, album_uid: u32, src: &Path) -> bool {
-        self.set_cover(album_stem(source_uid, album_uid), src)
+    pub fn set_album(&mut self, key: &AlbumKey, src: &Path) -> bool {
+        self.set_cover(album_stem(key), src)
     }
 
     /// The absolute path to the stored cover for `stem`, if one was recorded. A single map
@@ -260,10 +268,9 @@ impl CustomStore {
         self.cover_path(&artist_stem(name))
     }
 
-    /// The album identified by `(source_uid, album_uid)`'s custom cover path, or `None` if
-    /// unset.
-    pub fn album_path(&self, source_uid: u64, album_uid: u32) -> Option<PathBuf> {
-        self.cover_path(&album_stem(source_uid, album_uid))
+    /// The album identified by `key`'s custom cover path, or `None` if unset.
+    pub fn album_path(&self, key: &AlbumKey) -> Option<PathBuf> {
+        self.cover_path(&album_stem(key))
     }
 
     /// Delete the stored cover for `stem` (best-effort) and forget it.
@@ -279,9 +286,9 @@ impl CustomStore {
         self.clear_cover(&artist_stem(name));
     }
 
-    /// Clear the album identified by `(source_uid, album_uid)`'s custom cover.
-    pub fn clear_album(&mut self, source_uid: u64, album_uid: u32) {
-        self.clear_cover(&album_stem(source_uid, album_uid));
+    /// Clear the album identified by `key`'s custom cover.
+    pub fn clear_album(&mut self, key: &AlbumKey) {
+        self.clear_cover(&album_stem(key));
     }
 }
 
@@ -303,11 +310,33 @@ mod tests {
         let src_dir = tempfile::tempdir().unwrap();
         let mut store = CustomStore::open(root.path().to_path_buf());
 
-        assert!(store.album_path(1, 5).is_none(), "nothing set yet");
+        assert!(
+            store
+                .album_path(&AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                })
+                .is_none(),
+            "nothing set yet"
+        );
         let src = write_src(src_dir.path(), "src.jpg");
-        assert!(store.set_album(1, 5, &src), "a valid jpg applies");
+        assert!(
+            store.set_album(
+                &AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                },
+                &src
+            ),
+            "a valid jpg applies"
+        );
 
-        let path = store.album_path(1, 5).expect("album cover path resolves");
+        let path = store
+            .album_path(&AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 5,
+            })
+            .expect("album cover path resolves");
         assert!(path.exists(), "the stored file exists under the store root");
         assert!(path.starts_with(root.path()));
     }
@@ -318,11 +347,28 @@ mod tests {
         let src_dir = tempfile::tempdir().unwrap();
         let mut store = CustomStore::open(root.path().to_path_buf());
         let src = write_src(src_dir.path(), "src.jpg");
-        assert!(store.set_album(1, 5, &src));
+        assert!(store.set_album(
+            &AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 5
+            },
+            &src
+        ));
 
-        store.clear_album(1, 5);
+        store.clear_album(&AlbumKey::Uid {
+            source_uid: 1,
+            album_uid: 5,
+        });
 
-        assert!(store.album_path(1, 5).is_none(), "cleared");
+        assert!(
+            store
+                .album_path(&AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                })
+                .is_none(),
+            "cleared"
+        );
     }
 
     #[test]
@@ -332,12 +378,21 @@ mod tests {
         {
             let mut store = CustomStore::open(root.path().to_path_buf());
             let src = write_src(src_dir.path(), "src.jpg");
-            assert!(store.set_album(1, 5, &src));
+            assert!(store.set_album(
+                &AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                },
+                &src
+            ));
         } // store dropped
 
         let reloaded = CustomStore::open(root.path().to_path_buf());
         let path = reloaded
-            .album_path(1, 5)
+            .album_path(&AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 5,
+            })
             .expect("index.tsv was persisted and reloaded");
         assert!(path.exists());
     }
@@ -350,11 +405,33 @@ mod tests {
         let a = write_src(src_dir.path(), "a.jpg");
         let b = write_src(src_dir.path(), "b.png");
 
-        assert!(store.set_album(1, 5, &a));
-        assert!(store.set_album(2, 5, &b));
+        assert!(store.set_album(
+            &AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 5
+            },
+            &a
+        ));
+        assert!(store.set_album(
+            &AlbumKey::Uid {
+                source_uid: 2,
+                album_uid: 5
+            },
+            &b
+        ));
 
-        let path_a = store.album_path(1, 5).expect("source 1's album 5");
-        let path_b = store.album_path(2, 5).expect("source 2's album 5");
+        let path_a = store
+            .album_path(&AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 5,
+            })
+            .expect("source 1's album 5");
+        let path_b = store
+            .album_path(&AlbumKey::Uid {
+                source_uid: 2,
+                album_uid: 5,
+            })
+            .expect("source 2's album 5");
         assert_ne!(
             path_a, path_b,
             "distinct sources' same album uid don't collide"
@@ -390,7 +467,23 @@ mod tests {
         let mut store = CustomStore::open(root.path().to_path_buf());
         let src = write_src(src_dir.path(), "notes.txt");
 
-        assert!(!store.set_album(1, 5, &src), "wrong extension is refused");
-        assert!(store.album_path(1, 5).is_none());
+        assert!(
+            !store.set_album(
+                &AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                },
+                &src
+            ),
+            "wrong extension is refused"
+        );
+        assert!(
+            store
+                .album_path(&AlbumKey::Uid {
+                    source_uid: 1,
+                    album_uid: 5
+                })
+                .is_none()
+        );
     }
 }

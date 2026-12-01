@@ -74,10 +74,21 @@ pub enum MediaRequest {
     Custom(MediaEntity),
 }
 
+/// How an album is identified for custom-art storage. Mirrors the app's
+/// `AlbumIdentity`: a durable `.soulidx` uid pair, OR an app-supplied path key
+/// for an ephemeral source (`source_uid == 0`, no minted uid). Core never
+/// COMPUTES a `Path` key (that needs catalog/path knowledge it must not pull
+/// in) — the app passes the string.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlbumKey {
+    Uid { source_uid: u64, album_uid: u32 },
+    Path(String),
+}
+
 /// An entity the custom-art store (Task 13) can hold a user-set override for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MediaEntity {
-    Album { source_uid: u64, album_uid: u32 },
+    Album(AlbumKey),
     Artist(String),
 }
 
@@ -199,19 +210,40 @@ mod tests {
 
     #[test]
     fn media_entity_distinguishes_album_and_artist() {
-        let album = MediaEntity::Album {
+        let album = MediaEntity::Album(AlbumKey::Uid {
             source_uid: 1,
             album_uid: 2,
-        };
+        });
         let artist = MediaEntity::Artist("Boris".into());
         assert_ne!(album, artist);
         assert_eq!(
             album.clone(),
-            MediaEntity::Album {
+            MediaEntity::Album(AlbumKey::Uid {
                 source_uid: 1,
                 album_uid: 2,
-            }
+            })
         );
+    }
+
+    #[test]
+    fn album_key_distinguishes_uid_from_path_identity() {
+        let uid = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: 1,
+            album_uid: 2,
+        });
+        let path = MediaEntity::Album(AlbumKey::Path("src/Artist/Album".into()));
+        assert_ne!(
+            uid, path,
+            "a uid album and a path-identity album are distinct"
+        );
+        assert_eq!(
+            uid.clone(),
+            MediaEntity::Album(AlbumKey::Uid {
+                source_uid: 1,
+                album_uid: 2,
+            })
+        );
+        assert_ne!(uid, MediaEntity::Artist("x".into()));
     }
 
     #[test]

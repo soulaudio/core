@@ -357,10 +357,7 @@ impl MediaStore {
     fn custom_path(&self, entity: &MediaEntity) -> Option<PathBuf> {
         let custom = lock(&self.custom);
         match entity {
-            MediaEntity::Album {
-                source_uid,
-                album_uid,
-            } => custom.album_path(*source_uid, *album_uid),
+            MediaEntity::Album(key) => custom.album_path(key),
             MediaEntity::Artist(name) => custom.artist_path(name),
         }
     }
@@ -518,10 +515,7 @@ impl MediaStore {
         let ok = {
             let mut custom = lock(&self.custom);
             match &entity {
-                MediaEntity::Album {
-                    source_uid,
-                    album_uid,
-                } => custom.set_album(*source_uid, *album_uid, source),
+                MediaEntity::Album(key) => custom.set_album(key, source),
                 MediaEntity::Artist(name) => custom.set_artist(name, source),
             }
         };
@@ -541,10 +535,7 @@ impl MediaStore {
         {
             let mut custom = lock(&self.custom);
             match &entity {
-                MediaEntity::Album {
-                    source_uid,
-                    album_uid,
-                } => custom.clear_album(*source_uid, *album_uid),
+                MediaEntity::Album(key) => custom.clear_album(key),
                 MediaEntity::Artist(name) => custom.clear_artist(name),
             }
         }
@@ -696,6 +687,7 @@ mod tests {
 
     use super::*;
     use crate::remote::EncodedImage;
+    use crate::request::AlbumKey;
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
     const UID_A: u32 = 42;
@@ -931,19 +923,19 @@ mod tests {
         std::fs::write(&custom_file, solid_png(5, 5, [200, 100, 50, 255])).unwrap();
         store
             .set_custom(
-                MediaEntity::Album {
+                MediaEntity::Album(AlbumKey::Uid {
                     source_uid: SRC,
                     album_uid: UID_A,
-                },
+                }),
                 &custom_file,
             )
             .expect("a valid png is accepted");
 
         // The Custom request reflects the uploaded art (its own dims + colour).
-        let custom_req = MediaRequest::Custom(MediaEntity::Album {
+        let custom_req = MediaRequest::Custom(MediaEntity::Album(AlbumKey::Uid {
             source_uid: SRC,
             album_uid: UID_A,
-        });
+        }));
         let _ = store.get(custom_req.clone(), big());
         let custom_frame = drive(&store, &custom_req);
         let custom_img = custom_frame.full.expect("custom art decoded");

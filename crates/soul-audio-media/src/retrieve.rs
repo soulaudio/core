@@ -148,10 +148,7 @@ pub(crate) fn retrieve(
         // A user-set override, read from the custom-art store by entity slug.
         MediaRequest::Custom(entity) => {
             let path = match entity {
-                MediaEntity::Album {
-                    source_uid,
-                    album_uid,
-                } => custom.album_path(*source_uid, *album_uid),
+                MediaEntity::Album(key) => custom.album_path(key),
                 MediaEntity::Artist(name) => custom.artist_path(name),
             };
             match path.and_then(|p| read_art_file(&p)) {
@@ -419,7 +416,7 @@ mod tests {
     use super::*;
     use crate::custom::CustomStore;
     use crate::remote::EncodedImage;
-    use crate::request::{ArtSource, DisplaySize, MediaEntity, MediaRequest};
+    use crate::request::{AlbumKey, ArtSource, DisplaySize, MediaEntity, MediaRequest};
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
     const UID_A: u32 = 42;
@@ -893,13 +890,19 @@ mod tests {
         // A valid custom source file.
         let src = tmp.path().join("picked.png");
         std::fs::write(&src, png_bytes(5, 5)).unwrap();
-        assert!(custom.set_album(SRC, UID_A, &src));
+        assert!(custom.set_album(
+            &AlbumKey::Uid {
+                source_uid: SRC,
+                album_uid: UID_A
+            },
+            &src
+        ));
 
         let got = retrieve(
-            &MediaRequest::Custom(MediaEntity::Album {
+            &MediaRequest::Custom(MediaEntity::Album(AlbumKey::Uid {
                 source_uid: SRC,
                 album_uid: UID_A,
-            }),
+            })),
             want(),
             256,
             &lib,
