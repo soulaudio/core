@@ -404,6 +404,72 @@ pub fn classify(rel: &str) -> SideClass {
     }
 }
 
+/// Cover-art stems (lower-case), highest priority first. The union of what
+/// the importer baker and the backend classifier each look for.
+const COVER_STEMS: &[&str] = &["cover", "folder", "front", "albumart", "album", "artwork"];
+
+/// [`best_cover`]'s choice when two candidates tie on cover-stem priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tiebreak {
+    Smallest,
+    Largest,
+}
+
+/// `stem`'s [`COVER_STEMS`] rank (lower is better), or `None` if it matches
+/// none. A stem matches an entry by starting with it, case-insensitively, so
+/// `cover-a`, `FrontCover` and `albumart_small` all match; entries are tried
+/// in priority order, so a stem matching more than one gets the better rank.
+fn cover_stem_rank(stem: &str) -> Option<usize> {
+    let starts_with_ci = |entry: &str| {
+        stem.len() >= entry.len()
+            && stem.as_bytes()[..entry.len()].eq_ignore_ascii_case(entry.as_bytes())
+    };
+    COVER_STEMS.iter().position(|&entry| starts_with_ci(entry))
+}
+
+/// `a < b`, comparing both ASCII-upper-cased byte-by-byte. No allocation.
+fn upper_lt(a: &str, b: &str) -> bool {
+    a.bytes()
+        .map(|c| c.to_ascii_uppercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_uppercase()))
+        == core::cmp::Ordering::Less
+}
+
+/// Pick the best cover among `candidates` (file name, size): the highest
+/// [`COVER_STEMS`] priority wins; on a stem-rank tie, `tiebreak` decides by
+/// size; on a further tie, the name that sorts first upper-cased wins.
+/// Non-image files, and stems matching no [`COVER_STEMS`] entry, are
+/// ignored. Returns the winner's index, or `None` if none match. A single
+/// linear scan over `candidates`: no allocation.
+pub fn best_cover(candidates: &[(&str, u64)], tiebreak: Tiebreak) -> Option<usize> {
+    // (index, stem_rank, size, name) of the current best.
+    let mut best: Option<(usize, usize, u64, &str)> = None;
+    for (i, &(name, size)) in candidates.iter().enumerate() {
+        if kind_of(name) != SideKind::Image {
+            continue;
+        }
+        let Some(rank) = cover_stem_rank(stem_of(name)) else {
+            continue;
+        };
+        let wins = match best {
+            None => true,
+            Some((_, best_rank, best_size, best_name)) => match rank.cmp(&best_rank) {
+                core::cmp::Ordering::Less => true,
+                core::cmp::Ordering::Greater => false,
+                core::cmp::Ordering::Equal => match size.cmp(&best_size) {
+                    core::cmp::Ordering::Equal => upper_lt(name, best_name),
+                    core::cmp::Ordering::Less => tiebreak == Tiebreak::Smallest,
+                    core::cmp::Ordering::Greater => tiebreak == Tiebreak::Largest,
+                },
+            },
+        };
+        if wins {
+            best = Some((i, rank, size, name));
+        }
+    }
+    best.map(|(i, ..)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +682,26 @@ mod tests {
         // (whole album), never a truncated/clamped 255.
         assert_eq!(disc_of("CD500.jpg"), 0);
         assert_eq!(disc_of("Disc 300 - Bonus.jpg"), 0);
+    }
+
+    #[test]
+    fn best_cover_prefers_stem_priority_then_tiebreak() {
+        // cover.jpg (stem 0) beats folder.png (stem 1) regardless of size.
+        let c = [
+            ("folder.png", 10u64),
+            ("cover.jpg", 1u64),
+            ("back.jpg", 99u64),
+        ];
+        assert_eq!(best_cover(&c, Tiebreak::Smallest), Some(1));
+        // same stem, Smallest vs Largest flip.
+        let t = [("cover-a.jpg", 20u64), ("cover-b.jpg", 5u64)];
+        assert_eq!(best_cover(&t, Tiebreak::Smallest), Some(1));
+        assert_eq!(best_cover(&t, Tiebreak::Largest), Some(0));
+        // non-cover / non-image rejected.
+        assert_eq!(
+            best_cover(&[("notes.txt", 1), ("disc.log", 2)], Tiebreak::Largest),
+            None
+        );
     }
 
     #[test]
