@@ -1,0 +1,28 @@
+[package]
+name = "soul-audio-media"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sanctioned desktop/server visual-media layer: retrieval, decode, caching and generation behind a single MediaStore API."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+soul-audio-library = { path = "../soul-audio-library" }
+soul-audio-catalog = { path = "../soul-audio-catalog", features = ["std"] }
+soul-audio-tags = { path = "../soul-audio-tags", features = ["std"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "bmp",
+] }
+jxl-oxide = "0.12"
+thumbhash = "0.1"
+dirs = "6"
+libm = "0.2"
+anyhow = "1"

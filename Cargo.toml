@@ -21,6 +21,7 @@ members = [
   "crates/soul-audio-multicatalog",
   "crates/soul-audio-repository",
   "crates/soul-audio-library",
+  "crates/soul-audio-media",
   "crates/architecture-tests",
   "xtask",
 ]
@@ -44,6 +45,7 @@ default-members = [
   "crates/soul-audio-multicatalog",
   "crates/soul-audio-repository",
   "crates/soul-audio-library",
+  "crates/soul-audio-media",
   "crates/architecture-tests",
   "xtask",
 ]
