@@ -28,11 +28,15 @@ const DECODE_ALLOWLIST: &[&str] = &["soul-audio-media", "soul-audio-artbake"];
 /// general image-crate usage (`image::RgbaImage`, `image::imageops`,
 /// `image::DynamicImage` etc. are legitimate outside these crates, e.g. for
 /// building/resizing already-decoded pixels, and are deliberately not sealed).
-const DECODE_SEALED: &[&str] = &[
-    "image::load_from_memory",
-    "image::ImageReader",
-    "jxl::api::JxlDecoder",
-];
+///
+/// Sealed on the CALL-SITE form, not the fully-qualified path, mirroring
+/// `sealed_reader.rs`'s `*::new(` convention: a plain substring match on an
+/// FQ path like `"jxl::api::JxlDecoder"` is blind to a grouped import
+/// (`use jxl::api::{JxlDecoder, ...}; JxlDecoder::new(..)`), where the `{}`
+/// and the bare call site never spell out that literal substring anywhere in
+/// the file. The call-site form is immune to import style, so it can't be
+/// evaded that way.
+const DECODE_SEALED: &[&str] = &["load_from_memory(", "ImageReader::new(", "JxlDecoder::new("];
 
 /// Crates whose PRODUCTION source may rank cover candidates by stem priority.
 /// `soul-audio-tags` is the defining crate (`side::best_cover`); the other two
