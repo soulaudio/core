@@ -17,8 +17,9 @@ embedded-io = { workspace = true }
 soul-audio-catalog = { path = "../soul-audio-catalog" }
 
 [dev-dependencies]
-# Same version soul-audio-service uses in production (crates/soul-audio-service/Cargo.toml)
-# — the differential test in tests/differential.rs checks our reader against it.
+# Same version the differential test checks our reader against — see
+# tests/differential.rs; `soul-audio-import` is the production consumer of
+# `read_owned` below (crates/soul-audio-import/src/lib.rs).
 lofty = "0.22"
 embedded-io-adapters = { workspace = true, features = ["std"] }
 # `tag_matrix` reads the generator's manifest of known-written tag values.

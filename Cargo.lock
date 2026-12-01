@@ -2493,22 +2493,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "soul-audio-service"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "embedded-io-adapters",
- "serde",
- "serde_json",
- "soul-audio-control",
- "soul-audio-core",
- "soul-audio-desktop",
- "soul-audio-engine",
- "soul-audio-queue",
- "soul-audio-tags",
-]
-
-[[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
 dependencies = [

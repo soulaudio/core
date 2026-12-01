@@ -1,8 +1,8 @@
-//! Differential parity test: our `read_owned` vs `lofty` — the mature crate
-//! `soul-audio-service` uses in production (`crates/soul-audio-service/src/library.rs`)
-//! — on real, committed, lofty-parseable audio fixtures. This is the
-//! de-risking check for dropping lofty (Task 10): if our from-scratch
-//! parsers disagree with it on real files, we need to know before that cut.
+//! Differential parity test: our `read_owned` — what `soul-audio-import` uses
+//! in production (`crates/soul-audio-import/src/lib.rs`) — vs `lofty`, on
+//! real, committed, lofty-parseable audio fixtures. This is the de-risking
+//! check for dropping lofty (Task 10): if our from-scratch parsers disagree
+//! with it on real files, we need to know before that cut.
 //!
 //! `std`-only: `lofty` and `embedded-io-adapters/std` are dev-dependencies,
 //! meaningful only once `feature = "std"` brings in `read_owned` (behind
@@ -25,10 +25,10 @@ use lofty::tag::Accessor;
 /// (title, artist, album), the three fields this test compares.
 type Fields = (Option<String>, Option<String>, Option<String>);
 
-/// Read (title, artist, album) via lofty's primary/first tag. Mirrors
-/// `soul_audio_service::library::read_tags` (the code this crate is meant to
-/// replace) so the comparison is against what the service actually does
-/// today, not just "some lofty API".
+/// Read (title, artist, album) via lofty's primary/first tag — the same
+/// fields `soul-audio-import` reads via `read_owned` in production
+/// (`crates/soul-audio-import/src/lib.rs`) — so the comparison targets real
+/// field usage, not just "some lofty API".
 fn lofty_fields(path: &Path) -> Fields {
     let s = |f: Option<Cow<'_, str>>| f.map(|c| c.into_owned());
     match lofty::read_from_path(path) {
@@ -74,7 +74,7 @@ fn workspace_root() -> PathBuf {
 
 /// Real, committed, lofty-parseable fixtures — no hand-crafted files.
 /// `testdata/tagged.flac` carries known title/artist/album (the same values
-/// `soul-audio-service`'s library-scan test asserts); the `tone.*` fixtures
+/// `soul-audio-import`'s tests assert); the `tone.*` fixtures
 /// carry no tags at all (ffmpeg wrote them with no `-metadata`), so both
 /// readers agreeing on `None` there is still a valid parity point, not a
 /// vacuous one. The `soul-audio-core/testdata` files round out formats/codecs
