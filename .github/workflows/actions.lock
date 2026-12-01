@@ -30,6 +30,8 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
     '.github/workflows/pr-title.yml': []
+    '.github/workflows/quality.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/scorecard.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
