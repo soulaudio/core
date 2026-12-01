@@ -1,37 +1,41 @@
 //! The on-disk custom-cover store: user-uploaded artwork for an ARTIST or an ALBUM that
 //! overrides derived/generated art. Direct PORT of the app's `app/src/covers.rs` `CoverStore`
 //! (see `git -C D:/dev/soulaudio/ng-mainmerge show origin/main:app/src/covers.rs`), minus its
-//! legacy-adoption layer.
+//! legacy-adoption layer, and BYTE-FOR-BYTE compatible with its on-disk filename scheme.
 //!
-//! Adaptation from the app source: the app is single-source, so it keys an album cover by its
-//! bare `.soulidx` v9 album uid (plus a pre-uid path-identity fallback for an ephemeral source,
-//! and a title-keyed fallback for pre-v9 data -- its `AlbumIdentity` enum). Core is
-//! **multi-source**: a bare `album_uid` is not unique across sources, so an album here is keyed
-//! by the COMPOUND `(source_uid, album_uid)` pair, taken directly as two params (no identity
-//! enum, no path/title fallback -- those only existed to support pre-uid/pre-identity data,
-//! which core has none of). An artist stays keyed by its name, slugified, exactly as the app.
+//! Adaptation from the app source: the app is single-source, so its `AlbumIdentity` enum keys an
+//! album cover by its bare `.soulidx` v9 album uid, with a pre-uid path-identity fallback for an
+//! ephemeral source and a (now-retired) title-keyed fallback for pre-v9 data. Core is
+//! **multi-source**: a bare `album_uid` is not unique across sources, so [`AlbumKey::Uid`] keys
+//! an album by the COMPOUND `(source_uid, album_uid)` pair instead of the app's bare uid;
+//! [`AlbumKey::Path`] keeps the app's pre-uid path-identity fallback (same `albumid-<fnv1a64>`
+//! stem) for an ephemeral source. Core never produces the app's legacy `album-<slug>` title stem
+//! -- a truly-legacy title file is re-linked app-side (not here). An artist stays keyed by its
+//! name, slugified, exactly as the app.
 //!
-//! Deferred (YAGNI for Phase 1, a Phase-2 follow-up once the legacy-adoption rewire lands in
-//! core): the app's `AlbumIdentity` path/title fallbacks, `adopt_identity_covers`,
-//! `LegacyCoverAdoption`, the `legacy-albumid`/`legacy-title-keyed` backup dirs and their
-//! `adopted.tsv` ledgers, and `rekey_album_cover`/`copy_album_cover`/`reattach_by_path` (the
-//! identity-reset re-attach machinery, itself downstream of the fallback/legacy layer). None of
-//! that applies without the pre-uid/pre-identity data it exists to migrate.
+//! Deferred (YAGNI for Phase 1, a Phase-2/Task-7 follow-up once the legacy-adoption rewire lands
+//! in core): the app's `adopt_identity_covers`, `LegacyCoverAdoption`, the
+//! `legacy-albumid`/`legacy-title-keyed` backup dirs and their `adopted.tsv` ledgers, and
+//! `rekey_album_cover`/`copy_album_cover`/`reattach_by_path` (the identity-reset re-attach
+//! machinery, itself downstream of the fallback/legacy layer). None of that applies without the
+//! pre-uid/pre-identity data it exists to migrate.
 //!
 //! Layout:
 //! ```text
 //! <root>/
-//!   artist-<slug>.<ext>                       (a custom artist avatar)
-//!   album-<source_uid:016x>-<album_uid:08x>.<ext>  (a custom album cover, keyed by uid pair)
-//!   index.tsv                                 (stem<TAB>ext, the persisted entry list)
+//!   artist-<slug>.<ext>                            (a custom artist avatar)
+//!   albumuid-<source_uid:016x>-<album_uid:08x>.<ext>  (a custom album cover, keyed by uid pair)
+//!   albumid-<fnv1a64(path_key):016x>.<ext>          (a custom album cover, keyed by path identity)
 //! ```
 //!
 //! The file STEM is the identity, so a cover survives a library rescan (which re-mints volatile
-//! track ids but not the stable album uid). `index.tsv` is this store's persistence mechanism:
-//! [`CustomStore::open`] loads it (tolerating a malformed line -- one with no tab -- by skipping
-//! it) and every mutation (`set_*`/`clear_*`) rewrites it from the in-memory entry map, so a
-//! `clear` is reflected on the next `open` too (unlike the app's append-only ledger, which never
-//! needed removal semantics).
+//! track ids but not the stable album uid). There is no index: [`CustomStore::open`] loads the
+//! store by SCANNING `<root>` for `<stem>.<ext>` files whose extension is a [`COVER_EXTS`] member
+//! (newest mtime wins a duplicate stem), so an existing app-written cover is recognized IN PLACE
+//! with zero migration. The scan ignores a stray legacy `index.tsv` and any subdirectory (incl.
+//! the app's `legacy-*` backup dirs) -- it never recurses. Every mutation (`set_*`/`clear_*`)
+//! writes/deletes the file directly; the file on disk IS the persistence, so a `clear` or a
+//! crash-interrupted `set` is correctly reflected on the next `open` too.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -46,23 +50,22 @@ pub const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 /// Maximum accepted custom-cover source file size: 16 MiB.
 pub const COVER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The persisted entry list: `stem<TAB>ext` per line, one per stored cover. The source of truth
-/// for [`CustomStore::open`] (not a directory scan): a line names a stem whose file is
-/// `<root>/<stem>.<ext>`.
+/// A stray legacy index.tsv, skipped by the directory scan (core no longer reads or writes it).
 const INDEX_FILE: &str = "index.tsv";
 
 /// The extension of an in-flight copy. A copy is written as `<name>.partial` and renamed into
 /// place only when complete, so the destination never exists truncated; a leftover from a crash
-/// mid-copy is orphaned (never referenced by `index.tsv`, since that is rewritten only after a
-/// successful copy) and is swept on the next [`CustomStore::open`].
+/// mid-copy is orphaned (the directory scan skips any `.partial` file) and is swept on the next
+/// [`CustomStore::open`].
 const PARTIAL_EXT: &str = "partial";
 
 /// The on-disk custom-art store rooted at a caller-supplied directory (the app's config dir,
 /// passed in via `MediaConfig` rather than resolved here -- see the module doc).
 pub struct CustomStore {
     root: PathBuf,
-    /// Every stored cover's stem mapped to its full file path (with extension), loaded from
-    /// `index.tsv` and kept in sync with it on every mutation.
+    /// Every stored cover's stem mapped to its full file path (with extension), loaded by
+    /// [`load`]'s directory scan at [`CustomStore::open`] and kept in sync in memory by every
+    /// mutation (the file on disk is the actual persistence, not this map).
     known: HashMap<String, PathBuf>,
 }
 
@@ -89,18 +92,30 @@ fn artist_stem(name: &str) -> String {
     format!("artist-{}", slug(name))
 }
 
-/// The file stem an album's cover is stored under.
-///
-/// NOTE (provisional): the `Uid` prefix and the `Path` encoding are finalized to
-/// the app's on-disk scheme (`albumuid-…` / `albumid-<fnv1a64>`) in Task 6. This
-/// task only reshapes the key TYPE; the bytes-on-disk scheme change is Task 6.
+/// FNV-1a 64-bit hash of `s`, byte-identical to the app's `album_identity_key`
+/// hashing so a path-identity cover written by the app is recognized in place.
+/// Spec-fixed constants: offset basis `0xcbf29ce484222325`, prime `0x100000001b3`.
+fn fnv1a64(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The file stem an album's cover is stored under — byte-for-byte the app's
+/// scheme so existing covers are recognized IN PLACE (no re-link). A uid pair
+/// is fixed-width hex (injective across sources); an ephemeral path identity is
+/// the FNV-1a64 of the app-supplied key. Core no longer uses the bare `album-`
+/// prefix, so it never collides with the app's legacy `album-<slug>` title files.
 fn album_stem(key: &AlbumKey) -> String {
     match key {
         AlbumKey::Uid {
             source_uid,
             album_uid,
-        } => format!("album-{source_uid:016x}-{album_uid:08x}"),
-        AlbumKey::Path(k) => format!("albumpath-{}", slug(k)),
+        } => format!("albumuid-{source_uid:016x}-{album_uid:08x}"),
+        AlbumKey::Path(k) => format!("albumid-{:016x}", fnv1a64(k)),
     }
 }
 
@@ -147,43 +162,53 @@ fn remove_by_stem_except(dir: &Path, stem: &str, keep: &Path) {
     }
 }
 
-/// The persisted `(stem, ext)` pairs in [`INDEX_FILE`], resolved to full paths under `root`.
-/// A malformed line (no tab) is skipped; empty/unreadable yields an empty map (nothing has a
-/// custom cover yet).
-fn load_index(root: &Path) -> HashMap<String, PathBuf> {
-    fs::read_to_string(root.join(INDEX_FILE))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(stem, ext)| (stem.to_string(), root.join(format!("{stem}.{ext}"))))
-        .collect()
-}
-
-/// Rewrite [`INDEX_FILE`] from `known` in full (not an append): this is what gives `clear_*`
-/// correct removal semantics, unlike the app's append-only ledger (which never needed to drop a
-/// line). Crash-safe like [`copy_into_place`]: written to `<INDEX_FILE>.partial` first, then
-/// renamed over `index.tsv`, so a crash mid-write never truncates the previous file. Best-effort;
-/// a failed write/rename just leaves the previous `index.tsv` in place, and `known` (kept correct
-/// in memory) still drives this process's own lookups.
-fn write_index(root: &Path, known: &HashMap<String, PathBuf>) {
-    let mut out = String::new();
-    for (stem, path) in known {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            out.push_str(stem);
-            out.push('\t');
-            out.push_str(ext);
-            out.push('\n');
+/// Load the store by SCANNING `root` (not an index): map each `<stem>.<ext>`
+/// cover file to its path. Skips a stray `index.tsv`, in-flight `*.partial`
+/// copies, and — because it never recurses — the app's `legacy-*` backup subdirs
+/// (directories, not files). Newest mtime wins a duplicate stem. This reads the
+/// app's existing `albumuid-*` / `albumid-*` / `artist-*` files directly and
+/// drops the Phase-1 `stem<TAB>ext` index (which conflicted with the app's own
+/// `index.tsv` format).
+fn load(root: &Path) -> HashMap<String, PathBuf> {
+    use std::time::SystemTime;
+    let mut known: HashMap<String, PathBuf> = HashMap::new();
+    let mut best: HashMap<String, SystemTime> = HashMap::new();
+    let Ok(read) = fs::read_dir(root) else {
+        return known;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue; // directories (incl. legacy-* backups) are skipped
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == INDEX_FILE {
+            continue; // a stray legacy index.tsv is not a cover
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext == PARTIAL_EXT {
+            continue; // an in-flight copy, swept separately
+        }
+        if !COVER_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if best.get(stem).is_none_or(|&prev| mtime >= prev) {
+            best.insert(stem.to_string(), mtime);
+            known.insert(stem.to_string(), path);
         }
     }
-    let dst = root.join(INDEX_FILE);
-    let mut partial = dst.as_os_str().to_owned();
-    partial.push(".");
-    partial.push(PARTIAL_EXT);
-    let partial = PathBuf::from(partial);
-    let res = fs::write(&partial, out).and_then(|_| fs::rename(&partial, &dst));
-    if res.is_err() {
-        let _ = fs::remove_file(&partial);
-    }
+    known
 }
 
 /// Remove any leftover `<name>.partial` file in `dir` (a crash mid-copy; never referenced by
@@ -207,13 +232,13 @@ fn accepted_ext(src: &Path) -> Option<String> {
 }
 
 impl CustomStore {
-    /// Open the store rooted at `root` (created if missing): load `index.tsv`'s entries and
-    /// sweep any orphaned `.partial` leftover from a crashed copy. Best-effort and never panics;
-    /// a missing/unreadable `root` just yields an empty store.
+    /// Open the store rooted at `root` (created if missing): SCAN its entries and sweep any
+    /// orphaned `.partial` leftover from a crashed copy. Best-effort and never panics; a
+    /// missing/unreadable `root` just yields an empty store.
     pub fn open(root: PathBuf) -> Self {
         let _ = fs::create_dir_all(&root);
         sweep_partials(&root);
-        let known = load_index(&root);
+        let known = load(&root);
         Self { root, known }
     }
 
@@ -241,7 +266,6 @@ impl CustomStore {
         }
         remove_by_stem_except(&self.root, &stem, &dst);
         self.known.insert(stem, dst);
-        write_index(&self.root, &self.known);
         true
     }
 
@@ -276,9 +300,7 @@ impl CustomStore {
     /// Delete the stored cover for `stem` (best-effort) and forget it.
     fn clear_cover(&mut self, stem: &str) {
         remove_by_stem(&self.root, stem);
-        if self.known.remove(stem).is_some() {
-            write_index(&self.root, &self.known);
-        }
+        self.known.remove(stem);
     }
 
     /// Clear artist `name`'s custom avatar.
@@ -393,7 +415,7 @@ mod tests {
                 source_uid: 1,
                 album_uid: 5,
             })
-            .expect("index.tsv was persisted and reloaded");
+            .expect("the scan finds the on-disk cover on reload");
         assert!(path.exists());
     }
 
@@ -485,5 +507,43 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn recognizes_an_app_written_cover_in_place_without_an_index() {
+        let root = tempfile::tempdir().unwrap();
+        // Simulate the app's on-disk layout: a uid cover and a path-identity cover
+        // written directly, with NO index.tsv present.
+        let uid = AlbumKey::Uid {
+            source_uid: 0xABCD_0000_0000_0001,
+            album_uid: 42,
+        };
+        let uid_stem = format!("albumuid-{:016x}-{:08x}", 0xABCD_0000_0000_0001_u64, 42_u32);
+        fs::write(
+            root.path().join(format!("{uid_stem}.jpg")),
+            b"bytes under the cap",
+        )
+        .unwrap();
+
+        let path_key = "ephemeral/Artist/Album".to_string();
+        let path = AlbumKey::Path(path_key.clone());
+        let path_stem = format!("albumid-{:016x}", fnv1a64(&path_key));
+        fs::write(
+            root.path().join(format!("{path_stem}.png")),
+            b"bytes under the cap",
+        )
+        .unwrap();
+
+        let store = CustomStore::open(root.path().to_path_buf());
+        let uid_hit = store
+            .album_path(&uid)
+            .expect("uid cover recognized in place");
+        assert!(uid_hit.exists());
+        assert_eq!(uid_hit.file_stem().unwrap().to_str().unwrap(), uid_stem);
+        let path_hit = store
+            .album_path(&path)
+            .expect("path-identity cover recognized in place");
+        assert!(path_hit.exists());
+        assert_eq!(path_hit.file_stem().unwrap().to_str().unwrap(), path_stem);
     }
 }
