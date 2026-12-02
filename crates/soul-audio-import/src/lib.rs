@@ -1513,6 +1513,18 @@ pub fn scan_incremental_throttled(
     scan_incremental_inner(root, prior, max_threads, target, progress, Segmenter::NONE)
 }
 
+/// Count the importable audio files under `root`, reading no tags: just the
+/// directory walk (list folders, count by extension). Used to pre-compute a grand
+/// total across several roots before a streaming scan, so a multi-root scan can show
+/// one combined total instead of a per-root count that restarts at each folder. An
+/// unreadable root counts `0` (its own scan surfaces the error).
+#[must_use]
+pub fn audio_file_count(root: &Path) -> usize {
+    let mut cx = walk::WalkCtx::default();
+    let _ = walk::walk(root, &mut cx, 0, &mut |_| {});
+    cx.out.audio.len()
+}
+
 /// Whether the file now at a path still holds the recording its identity
 /// recorded: same audio key when both have one (a retag keeps it), else the
 /// same duration (±1 ms) when both are known, else "can't tell" → yes.

@@ -453,6 +453,144 @@ impl Library {
         })
     }
 
+    /// Like [`scan_many_incremental`](Self::scan_many_incremental), but
+    /// STREAMING: it publishes a readable [`Library`] snapshot after each root
+    /// finishes baking (via `on_partial`), so a UI can fill in folder-by-folder
+    /// during a scan instead of waiting for the whole scan to complete, and it
+    /// reports `progress` against ONE grand total across every root (counted up
+    /// front) rather than a per-root count that restarts at each folder.
+    ///
+    /// The partials follow the immutable-segment / atomic-swap discipline: each is
+    /// built from the already-baked, immutable per-root blobs, so a reader only ever
+    /// sees a consistent point-in-time aggregate, never a half-written one. The
+    /// returned [`IncrementalBuild`] is identical to the non-streaming scan's (the
+    /// authoritative result the caller commits); `on_partial` is a view-only preview
+    /// along the way. Within a single root this is still atomic at the folder
+    /// boundary (the per-root identity reconciliation needs the folder's whole file
+    /// set); finer, within-folder streaming is a separate cold-scan-only path.
+    pub fn scan_many_incremental_streaming(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+        on_partial: &mut dyn FnMut(Library),
+    ) -> anyhow::Result<IncrementalBuild> {
+        let max_threads = max_threads.max(1);
+        // Grand total: the audio-file count across every root, up front, so the bar
+        // is one combined figure that never restarts per folder (a cheap listing, no
+        // tags). Per-root counts drive the running offset between folders.
+        let per_root_total: Vec<usize> = roots
+            .iter()
+            .map(|r| soul_audio_import::audio_file_count(r))
+            .collect();
+        let grand_total: usize = per_root_total.iter().sum();
+        let mut done_base = 0usize;
+
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
+        for (i, root) in roots.iter().enumerate() {
+            let prior = priors.get(i).cloned().unwrap_or_default();
+            // Map this root's own `done`/`total` onto the grand total: offset by the
+            // roots already finished, clamped so a warm root (fewer files re-read than
+            // discovered) never reports past the total.
+            let mut outcome = {
+                let base = done_base;
+                let mut global = |p: ScanProgress| {
+                    progress(ScanProgress {
+                        phase: p.phase,
+                        done: (base + p.done).min(grand_total),
+                        total: grand_total,
+                    });
+                };
+                soul_audio_import::scan_incremental_throttled(
+                    root,
+                    &prior,
+                    max_threads,
+                    target,
+                    &mut global,
+                )?
+            };
+            done_base += per_root_total[i];
+            if !loudness.is_empty() {
+                for t in &mut outcome.input.tracks {
+                    if t.audio_key != 0
+                        && let Some(m) = loudness.get(&t.audio_key)
+                    {
+                        t.loudness = Some(*m);
+                    }
+                }
+            }
+            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
+                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                .into();
+            let reader = reader_for(bytes.clone());
+            let source_uid = soul_audio_catalog::Catalog::source_uid(&reader);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(source_uid);
+            members.push(Box::new(reader));
+            root_scans.push(RootScan {
+                root: root.clone(),
+                source_uid,
+                cache: outcome.cache,
+                bytes,
+                removed: outcome.removed,
+                moves: outcome.moves,
+                ghosts: outcome.ghosts,
+                relinked: outcome.relinked,
+                journal_ignored: outcome.journal_ignored,
+                journal_mark: outcome.journal_mark,
+                skipped: outcome.skipped,
+                covers: outcome.covers,
+            });
+            // Publish the growing aggregate: readers rebuilt from the IMMUTABLE blobs
+            // baked so far, so the snapshot is a consistent point-in-time view.
+            let partial_members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+                root_scans
+                    .iter()
+                    .map(|r| {
+                        Box::new(reader_for(r.bytes.clone()))
+                            as Box<dyn soul_audio_catalog::CatalogInvalidate + Send>
+                    })
+                    .collect();
+            on_partial(Library {
+                roots: roots[..=i].to_vec(),
+                counts: counts.clone(),
+                source_uids: source_uids.clone(),
+                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(partial_members))),
+            });
+        }
+        let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
+        let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
+        let removed = root_scans
+            .iter()
+            .filter(|r| !r.removed.is_empty())
+            .map(|r| (r.root.clone(), r.removed.clone()))
+            .collect();
+        let skipped = root_scans
+            .iter()
+            .filter(|r| !r.skipped.is_empty())
+            .map(|r| (r.root.clone(), r.skipped.clone()))
+            .collect();
+        Ok(IncrementalBuild {
+            library: Library {
+                roots: roots.to_vec(),
+                counts,
+                source_uids,
+                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+            },
+            caches,
+            removed,
+            skipped,
+            bytes: all_bytes,
+            roots: root_scans,
+        })
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.counts.iter().sum()
@@ -1030,6 +1168,55 @@ mod tests {
         assert_eq!(
             build2.removed,
             vec![(root.clone(), vec![root.join("a.wav")])]
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_streaming_fills_folder_by_folder_with_one_grand_total() {
+        let a = tmpdir("ws3_stream_a");
+        std::fs::write(a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let b = tmpdir("ws3_stream_b");
+        std::fs::write(b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+        let roots = vec![a.clone(), b.clone()];
+        let target = AtomicUsize::new(1);
+
+        // Record each published partial's track count, and every `total` progress saw.
+        let mut partial_lens: Vec<usize> = Vec::new();
+        let mut progress_totals: Vec<usize> = Vec::new();
+        let build = Library::scan_many_incremental_streaming(
+            &roots,
+            &[], // cold
+            1,
+            &target,
+            &mut |p| progress_totals.push(p.total),
+            &HashMap::new(),
+            &mut |lib| partial_lens.push(lib.len()),
+        )
+        .unwrap();
+
+        // The final build is identical to the non-streaming scan.
+        let target2 = AtomicUsize::new(1);
+        let plain =
+            Library::scan_many_incremental(&roots, &[], 1, &target2, &mut |_| {}, &HashMap::new())
+                .unwrap();
+        assert_eq!(build.library.len(), plain.library.len(), "3 tracks total");
+        assert_eq!(build.library.source_counts(), plain.library.source_counts());
+
+        // The library fills folder-by-folder, monotonically: folder A (2 tracks), then
+        // A+B (3). One partial published per root.
+        assert_eq!(
+            partial_lens,
+            vec![2, 3],
+            "library grows folder-by-folder, never shrinks: {partial_lens:?}"
+        );
+
+        // Every progress tick reports the SAME grand total (3 across both folders), not
+        // a per-folder count that restarts at each one.
+        assert!(!progress_totals.is_empty(), "progress fired");
+        assert!(
+            progress_totals.iter().all(|&t| t == 3),
+            "one grand total across all folders: {progress_totals:?}"
         );
     }
 
