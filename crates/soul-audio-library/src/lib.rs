@@ -1399,6 +1399,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_stream);
     }
 
+    /// BENCHMARK: the streaming overhead on a REAL library (`SOUL_REAL_LIBRARY`, default
+    /// `E:/audio-library`) - real tag extraction, not synthetic. Warms the OS file cache
+    /// first so both timed scans read warm: the delta is then the preview-bake cost alone,
+    /// not disk I/O. This is the number that decides whether deeper preview-bake work pays
+    /// off: if real extraction dominates, the proportional streaming cost is small.
+    #[test]
+    #[ignore = "benchmark: streaming overhead on the real library; run with --ignored --nocapture"]
+    fn bench_streaming_scan_overhead_real() {
+        let root = PathBuf::from(
+            std::env::var("SOUL_REAL_LIBRARY").unwrap_or_else(|_| "E:/audio-library".into()),
+        );
+        if !root.exists() {
+            eprintln!("skip: {root:?} not present (set SOUL_REAL_LIBRARY)");
+            return;
+        }
+        let threads = 8;
+        let roots = std::slice::from_ref(&root);
+        let empty = HashMap::new();
+        // Warm the OS file cache so the two timed passes both read warm.
+        let _ = Library::scan_many_incremental(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &mut |_| {},
+            &empty,
+        );
+
+        let t = std::time::Instant::now();
+        let plain = Library::scan_many_incremental(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &mut |_| {},
+            &empty,
+        )
+        .unwrap();
+        let plain_ms = t.elapsed().as_millis();
+
+        let mut partials = 0usize;
+        let t = std::time::Instant::now();
+        let streamed = Library::scan_many_incremental_streaming(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &mut |_| {},
+            &empty,
+            &mut |_| partials += 1,
+        )
+        .unwrap();
+        let stream_ms = t.elapsed().as_millis();
+
+        let n = plain.library.len();
+        assert_eq!(n, streamed.library.len(), "both scans see the same tracks");
+        let overhead = if plain_ms > 0 {
+            (stream_ms as f64 - plain_ms as f64) / plain_ms as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\nREAL streaming overhead ({n} tracks, {threads} threads, warm I/O):\n  \
+             non-streaming: {plain_ms} ms\n  \
+             streaming:     {stream_ms} ms  ({partials} partials)\n  \
+             overhead:      {overhead:+.1}%  ({:+} ms)\n",
+            stream_ms as i128 - plain_ms as i128
+        );
+    }
+
     #[test]
     fn scan_many_incremental_stamps_loudness_keyed_by_audio_key() {
         let root = tmpdir("ws3_incremental_loudness");
