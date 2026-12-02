@@ -1494,6 +1494,7 @@ pub fn scan_incremental_with(
         threads,
         &AtomicUsize::new(threads),
         progress,
+        None,
         segmenter,
     )
 }
@@ -1510,7 +1511,42 @@ pub fn scan_incremental_throttled(
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    scan_incremental_inner(root, prior, max_threads, target, progress, Segmenter::NONE)
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        progress,
+        None,
+        Segmenter::NONE,
+    )
+}
+
+/// Like [`scan_incremental_throttled`], but STREAMING a fresh import: for a COLD folder
+/// (no prior identity) it extracts in walk-order batches and, after each batch, bakes a
+/// preview `.soulidx` of the tracks indexed SO FAR and hands the bytes to `on_partial`, so
+/// a UI can fill in album-by-album WITHIN a single big folder as the scan runs. A cold
+/// folder has nothing to reconcile, so a prefix bakes safely (fresh walk-order uids); the
+/// returned [`ScanOutcome`] is the authoritative, complete result (identical to
+/// [`scan_incremental_throttled`]). A WARM folder emits no previews (its id reconciliation
+/// needs the whole file set): the caller keeps folder-level streaming for that case.
+pub fn scan_incremental_throttled_streaming(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    progress: &mut dyn FnMut(ScanProgress),
+    on_partial: &mut dyn FnMut(Vec<u8>),
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        progress,
+        Some(on_partial),
+        Segmenter::NONE,
+    )
 }
 
 /// Count the importable audio files under `root`, reading no tags: just the
@@ -1538,12 +1574,18 @@ fn same_audio(t: &TrackIdentity, r: &RawTrack) -> bool {
     }
 }
 
+/// Roughly how many preview bakes a cold streaming scan emits across one folder (the
+/// folder is extracted in this many walk-order batches). A balance: enough that a large
+/// import visibly fills in, few enough that the repeated preview bakes stay cheap.
+const PREVIEW_STEPS: usize = 8;
+
 fn scan_incremental_inner(
     root: &Path,
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
     progress: &mut dyn FnMut(ScanProgress),
+    on_partial: Option<&mut dyn FnMut(Vec<u8>)>,
     segmenter: Segmenter<'_>,
 ) -> std::io::Result<ScanOutcome> {
     // 1. Discovery: walk (sorted, deterministic); stamps come from the
@@ -1602,14 +1644,46 @@ fn scan_incremental_inner(
     removed.sort();
 
     // 3. Extract the new/changed files in parallel, then line every file's
-    //    RawTrack up in walk order.
-    let extracted = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
-        progress(ScanProgress {
-            phase: ScanPhase::Extracting,
-            done,
-            total,
-        });
-    });
+    //    RawTrack up in walk order. A COLD folder with an `on_partial` callback extracts
+    //    in walk-order batches, baking a preview of the tracks indexed so far after each
+    //    one, so a fresh import fills in album-by-album WITHIN the folder. A cold folder
+    //    has no prior identity to reconcile, so a prefix bakes safely (fresh walk-order
+    //    uids); the authoritative full build below is unchanged (same `extracted`).
+    let cold = pid.tracks.is_empty() && pid.ghosts.is_empty();
+    let extracted: Vec<RawTrack> = match on_partial.filter(|_| cold) {
+        Some(cb) => {
+            let total = to_extract.len();
+            // Aim for roughly `PREVIEW_STEPS` previews across the folder.
+            let batch = total.div_ceil(PREVIEW_STEPS).max(1);
+            let mut all: Vec<RawTrack> = Vec::with_capacity(total);
+            for chunk in to_extract.chunks(batch) {
+                let base = all.len();
+                let part = parallel_extract(chunk, max_threads, target, &mut |d, _| {
+                    progress(ScanProgress {
+                        phase: ScanPhase::Extracting,
+                        done: base + d,
+                        total,
+                    });
+                });
+                all.extend(part);
+                // Preview the tracks so far (skip the last batch: the final build covers it).
+                if all.len() < total {
+                    let (input, _dirs) = build_catalog(&all, root);
+                    if let Ok(bytes) = soul_audio_index::build::write_index(&input) {
+                        cb(bytes);
+                    }
+                }
+            }
+            all
+        }
+        None => parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
+            progress(ScanProgress {
+                phase: ScanPhase::Extracting,
+                done,
+                total,
+            });
+        }),
+    };
     stats.files_opened += to_extract.len();
     let mut fresh: HashMap<&Path, RawTrack> = to_extract
         .iter()

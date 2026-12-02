@@ -134,6 +134,31 @@ fn reader_for(blob: IndexBlob) -> MemReader {
     IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob))))
 }
 
+/// Build a read-only [`Library`] snapshot from `(root, baked bytes)` entries - the
+/// streaming scan's point-in-time preview. Readers are rebuilt from the IMMUTABLE blobs,
+/// so the snapshot is always consistent (never a half-written index), per the
+/// immutable-segment / atomic-swap discipline.
+fn partial_library(entries: &[(PathBuf, IndexBlob)]) -> Library {
+    let mut roots = Vec::with_capacity(entries.len());
+    let mut counts = Vec::with_capacity(entries.len());
+    let mut source_uids = Vec::with_capacity(entries.len());
+    let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+        Vec::with_capacity(entries.len());
+    for (root, blob) in entries {
+        let reader = reader_for(blob.clone());
+        roots.push(root.clone());
+        counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+        source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
+        members.push(Box::new(reader));
+    }
+    Library {
+        roots,
+        counts,
+        source_uids,
+        catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+    }
+}
+
 /// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
 /// check a baked blob's version without constructing a reader themselves.
 #[must_use]
@@ -504,6 +529,12 @@ impl Library {
             // fills once, smoothly, to the grand total - not "count the folders, then reset
             // and count the files". Clamped so a warm root (fewer files re-read than it has)
             // never reports past the total.
+            // Snapshot the folders finished so far, so a within-folder preview can publish
+            // the aggregate (completed folders + this folder's current prefix).
+            let done_entries: Vec<(PathBuf, IndexBlob)> = root_scans
+                .iter()
+                .map(|r| (r.root.clone(), r.bytes.clone()))
+                .collect();
             let mut outcome = {
                 let base = done_base;
                 let mut global = |p: ScanProgress| {
@@ -517,12 +548,22 @@ impl Library {
                         total: grand_total,
                     });
                 };
-                soul_audio_import::scan_incremental_throttled(
+                // Within-folder streaming: a COLD folder hands back a preview bake of the
+                // tracks indexed so far; publish the aggregate (done folders + this prefix)
+                // so a fresh import fills in album-by-album inside one folder. A warm folder
+                // emits no previews (the import gates it), so this behaves like one-shot.
+                let mut on_prefix = |bytes: Vec<u8>| {
+                    let mut entries = done_entries.clone();
+                    entries.push((root.clone(), bytes.into()));
+                    on_partial(partial_library(&entries));
+                };
+                soul_audio_import::scan_incremental_throttled_streaming(
                     root,
                     &prior,
                     max_threads,
                     target,
                     &mut global,
+                    &mut on_prefix,
                 )?
             };
             done_base += per_root_total[i];
@@ -557,22 +598,13 @@ impl Library {
                 skipped: outcome.skipped,
                 covers: outcome.covers,
             });
-            // Publish the growing aggregate: readers rebuilt from the IMMUTABLE blobs
-            // baked so far, so the snapshot is a consistent point-in-time view.
-            let partial_members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
-                root_scans
-                    .iter()
-                    .map(|r| {
-                        Box::new(reader_for(r.bytes.clone()))
-                            as Box<dyn soul_audio_catalog::CatalogInvalidate + Send>
-                    })
-                    .collect();
-            on_partial(Library {
-                roots: roots[..=i].to_vec(),
-                counts: counts.clone(),
-                source_uids: source_uids.clone(),
-                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(partial_members))),
-            });
+            // Folder-level publish: the growing aggregate including this just-finished
+            // folder (its final, authoritative bytes - supersedes its last preview).
+            let done_now: Vec<(PathBuf, IndexBlob)> = root_scans
+                .iter()
+                .map(|r| (r.root.clone(), r.bytes.clone()))
+                .collect();
+            on_partial(partial_library(&done_now));
         }
         let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
         let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
@@ -1217,12 +1249,22 @@ mod tests {
         assert_eq!(build.library.len(), plain.library.len(), "3 tracks total");
         assert_eq!(build.library.source_counts(), plain.library.source_counts());
 
-        // The library fills folder-by-folder, monotonically: folder A (2 tracks), then
-        // A+B (3). One partial published per root.
+        // The library fills in as it scans, monotonically, up to 3. Folder A's tracks are
+        // published (checkpoint at 2) before folder B's (final 3). With within-folder
+        // previews the sequence may include intermediate counts (e.g. [1, 2, 3]); the
+        // invariants are: never shrinks, folder A completes before B, ends at the full 3.
+        assert!(
+            partial_lens.windows(2).all(|w| w[0] <= w[1]),
+            "library grows, never shrinks: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.contains(&2),
+            "folder A (2 tracks) is published before folder B: {partial_lens:?}"
+        );
         assert_eq!(
-            partial_lens,
-            vec![2, 3],
-            "library grows folder-by-folder, never shrinks: {partial_lens:?}"
+            partial_lens.last(),
+            Some(&3),
+            "the final publish is the whole library: {partial_lens:?}"
         );
 
         // Every progress tick reports the SAME grand total (3 across both folders), not
@@ -1242,6 +1284,49 @@ mod tests {
             progress_dones.last(),
             Some(&3),
             "the bar fills to the grand total: {progress_dones:?}"
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_streaming_fills_within_a_single_cold_folder() {
+        let root = tmpdir("ws3_within_folder");
+        // 16 tracks in ONE folder, so the cold scan emits several within-folder previews
+        // (PREVIEW_STEPS ~ 8), not just a single publish at the end.
+        for n in 0..16 {
+            std::fs::write(root.join(format!("{n:02}.wav")), wav(48_000, 48_000)).unwrap();
+        }
+        let target = AtomicUsize::new(1);
+        let mut partial_lens: Vec<usize> = Vec::new();
+        let build = Library::scan_many_incremental_streaming(
+            std::slice::from_ref(&root),
+            &[], // cold
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+            &mut |lib| partial_lens.push(lib.len()),
+        )
+        .unwrap();
+
+        assert_eq!(build.library.len(), 16, "all 16 tracks in the final build");
+        // A SINGLE folder is published more than once as it fills, with intermediate
+        // counts BELOW the full 16 (within-folder previews), growing monotonically to 16.
+        assert!(
+            partial_lens.len() > 1,
+            "a single folder publishes more than once as it fills: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.iter().any(|&n| n > 0 && n < 16),
+            "within-folder previews appear below the full count: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.windows(2).all(|w| w[0] <= w[1]),
+            "previews grow monotonically, never shrink: {partial_lens:?}"
+        );
+        assert_eq!(
+            partial_lens.last(),
+            Some(&16),
+            "the last publish is the whole folder: {partial_lens:?}"
         );
     }
 
