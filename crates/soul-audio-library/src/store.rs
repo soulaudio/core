@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicUsize;
 use soul_audio_catalog::LoudnessRec;
 use soul_audio_import::{Ghost, Metadata, ScanCache, ScanProgress, SkippedGroup, journal};
 
-use crate::{IndexBlob, Library, ScanStatePersister};
+use crate::{IncrementalBuild, IndexBlob, Library, ScanStatePersister};
 
 /// One configured source's write-side state: its warm [`ScanCache`] (identity
 /// and metadata, carried across rescans), the last bytes baked for it (`None`
@@ -281,9 +281,90 @@ impl LibraryStore {
         still_current: &dyn Fn() -> bool,
         persister: &dyn ScanStatePersister,
     ) -> anyhow::Result<RescanOutcome> {
-        // 1. Which of `to_scan` to actually re-read: a full rescan reads all of
-        //    them; a scoped one reads only the affected roots plus any root the
-        //    store has no bytes for yet (first time seen).
+        let (rescan_roots, priors) = self.prep_rescan(to_scan, affected, persister);
+        let build = Library::scan_many_incremental(
+            &rescan_roots,
+            &priors,
+            max_threads,
+            target,
+            progress,
+            loudness,
+        )?;
+        self.commit_build(
+            build,
+            to_scan,
+            configured,
+            loudness,
+            still_current,
+            persister,
+        )
+    }
+
+    /// STREAMING [`rescan`](Self::rescan): forwards the scan's growing [`Library`]
+    /// snapshots to `on_partial` as each root finishes baking, so the host can publish a
+    /// library that fills in folder-by-folder, and reports `progress` against one grand
+    /// total across all roots. The commit (persist-identity, publish, rebuild) and the
+    /// returned [`RescanOutcome`] are IDENTICAL to a plain `rescan` - the partials are a
+    /// view-only preview along the way.
+    ///
+    /// Streaming is used only for a FULL rescan (`affected == None`): a scoped rescan
+    /// touches a subset, so a partial would momentarily shrink the published library to
+    /// just the rescanned roots. A scoped rescan falls back to the one-shot scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescan_streaming(
+        &mut self,
+        to_scan: &[PathBuf],
+        configured: &HashSet<PathBuf>,
+        affected: Option<&HashSet<PathBuf>>,
+        loudness: &HashMap<u64, LoudnessRec>,
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        on_partial: &mut dyn FnMut(Library),
+        still_current: &dyn Fn() -> bool,
+        persister: &dyn ScanStatePersister,
+    ) -> anyhow::Result<RescanOutcome> {
+        let (rescan_roots, priors) = self.prep_rescan(to_scan, affected, persister);
+        let build = if affected.is_none() {
+            Library::scan_many_incremental_streaming(
+                &rescan_roots,
+                &priors,
+                max_threads,
+                target,
+                progress,
+                loudness,
+                on_partial,
+            )?
+        } else {
+            Library::scan_many_incremental(
+                &rescan_roots,
+                &priors,
+                max_threads,
+                target,
+                progress,
+                loudness,
+            )?
+        };
+        self.commit_build(
+            build,
+            to_scan,
+            configured,
+            loudness,
+            still_current,
+            persister,
+        )
+    }
+
+    /// Steps 1-2 of a rescan: which configured roots to actually re-read (a full rescan
+    /// reads all of `to_scan`; a scoped one reads only the affected roots plus any the
+    /// store has no bytes for yet), and the prior [`ScanCache`] for each (the store's
+    /// warm cache, else the persister's durable prior, else a cold default).
+    fn prep_rescan(
+        &self,
+        to_scan: &[PathBuf],
+        affected: Option<&HashSet<PathBuf>>,
+        persister: &dyn ScanStatePersister,
+    ) -> (Vec<PathBuf>, Vec<ScanCache>) {
         let rescan_roots: Vec<PathBuf> = to_scan
             .iter()
             .filter(|root| match affected {
@@ -292,9 +373,6 @@ impl LibraryStore {
             })
             .cloned()
             .collect();
-
-        // 2. Priors for the rescanned roots: the store's warm cache, else the
-        //    persister's durable prior, else a cold default.
         let priors: Vec<ScanCache> = rescan_roots
             .iter()
             .map(|root| {
@@ -306,17 +384,21 @@ impl LibraryStore {
                     .unwrap_or_default()
             })
             .collect();
+        (rescan_roots, priors)
+    }
 
-        // 3. Scan + bake the affected roots.
-        let build = Library::scan_many_incremental(
-            &rescan_roots,
-            &priors,
-            max_threads,
-            target,
-            progress,
-            loudness,
-        )?;
-
+    /// Steps 4-8 of a rescan: stale bail, persist-identity-before-publish per root, then
+    /// publish / retire / rebuild the snapshot. Shared by [`rescan`](Self::rescan) and
+    /// [`rescan_streaming`](Self::rescan_streaming) so both commit identically.
+    fn commit_build(
+        &mut self,
+        build: IncrementalBuild,
+        to_scan: &[PathBuf],
+        configured: &HashSet<PathBuf>,
+        loudness: &HashMap<u64, LoudnessRec>,
+        still_current: &dyn Fn() -> bool,
+        persister: &dyn ScanStatePersister,
+    ) -> anyhow::Result<RescanOutcome> {
         // 4. Stale bail BEFORE any mutation: a concurrent config change raced this
         //    scan, so discard it and commit nothing.
         if !still_current() {
