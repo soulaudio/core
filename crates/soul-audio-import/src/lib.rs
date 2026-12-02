@@ -1649,8 +1649,16 @@ fn scan_incremental_inner(
     //    one, so a fresh import fills in album-by-album WITHIN the folder. A cold folder
     //    has no prior identity to reconcile, so a prefix bakes safely (fresh walk-order
     //    uids); the authoritative full build below is unchanged (same `extracted`).
-    let cold = pid.tracks.is_empty() && pid.ghosts.is_empty();
-    let extracted: Vec<RawTrack> = match on_partial.filter(|_| cold) {
+    // Emit within-folder previews when the WHOLE folder is being (re-)read: a pristine
+    // import OR a folder whose cache went stale so every file re-extracts. Then the
+    // extracted set IS the folder in walk order (nothing served from cache mid-way), so a
+    // preview bake of the tracks-so-far is a valid, growing prefix of the folder. A partial
+    // re-read (a warm folder with a few changed files) is skipped: its extracted set is a
+    // subset, not a prefix, so a preview would show the wrong tracks. The preview is
+    // display-only (fresh walk-order uids); the authoritative build below reconciles ids
+    // against the prior as usual, so this is safe even when a stale prior exists.
+    let full_extract = !current.is_empty() && to_extract.len() == current.len();
+    let extracted: Vec<RawTrack> = match on_partial.filter(|_| full_extract) {
         Some(cb) => {
             let total = to_extract.len();
             // Aim for roughly `PREVIEW_STEPS` previews across the folder.
