@@ -1576,8 +1576,10 @@ fn same_audio(t: &TrackIdentity, r: &RawTrack) -> bool {
 
 /// Roughly how many preview bakes a cold streaming scan emits across one folder (the
 /// folder is extracted in this many walk-order batches). A balance: enough that a large
-/// import visibly fills in, few enough that the repeated preview bakes stay cheap.
-const PREVIEW_STEPS: usize = 8;
+/// import visibly fills in, few enough that the repeated preview bakes stay cheap. Each
+/// preview re-bakes the growing prefix, so the total preview work is ~`STEPS/2 x` the
+/// tracks; keeping this modest keeps that multiple small.
+const PREVIEW_STEPS: usize = 5;
 
 fn scan_incremental_inner(
     root: &Path,
