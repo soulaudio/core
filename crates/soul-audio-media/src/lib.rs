@@ -45,7 +45,7 @@ mod thumbhash;
 
 pub use custom::{COVER_EXTS, COVER_MAX_BYTES, CustomStore};
 pub use decode::decode_local_image;
-pub use generated::{album_seed, artist_seed};
+pub use generated::{album_seed, artist_seed, playlist_seed};
 pub use remote::{EncodedImage, RemoteMediaSource};
 pub use request::*;
 pub use store::{MediaConfig, MediaStore};
