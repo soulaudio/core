@@ -1330,6 +1330,75 @@ mod tests {
         );
     }
 
+    /// BENCHMARK: the overhead a STREAMING scan adds over a plain one - the periodic
+    /// within-folder preview bakes. Two identical folders so each scan reads cold files.
+    /// `SOUL_BENCH_N` sets the track count (default 1000). Prints both times + the overhead.
+    #[test]
+    #[ignore = "benchmark: streaming scan overhead vs non-streaming; run with --ignored --nocapture"]
+    fn bench_streaming_scan_overhead() {
+        let n: usize = std::env::var("SOUL_BENCH_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let threads = 8;
+        let make = |tag: &str| {
+            let dir = tmpdir(tag);
+            for i in 0..n {
+                // Small headers: the scan reads metadata, not audio, so this times the
+                // walk + extract + BAKE path (what streaming adds to), not decoding.
+                std::fs::write(dir.join(format!("{i:06}.wav")), wav(48_000, 4_800)).unwrap();
+            }
+            dir
+        };
+        let dir_plain = make("bench_stream_plain");
+        let dir_stream = make("bench_stream_streaming");
+
+        let t = std::time::Instant::now();
+        let target = AtomicUsize::new(threads);
+        let plain = Library::scan_many_incremental(
+            std::slice::from_ref(&dir_plain),
+            &[],
+            threads,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let plain_ms = t.elapsed().as_millis();
+
+        let mut previews = 0usize;
+        let t = std::time::Instant::now();
+        let target2 = AtomicUsize::new(threads);
+        let streamed = Library::scan_many_incremental_streaming(
+            std::slice::from_ref(&dir_stream),
+            &[],
+            threads,
+            &target2,
+            &mut |_| {},
+            &HashMap::new(),
+            &mut |_| previews += 1,
+        )
+        .unwrap();
+        let stream_ms = t.elapsed().as_millis();
+
+        assert_eq!(plain.library.len(), n, "all tracks scanned (plain)");
+        assert_eq!(streamed.library.len(), n, "streaming scans the same set");
+        let overhead = if plain_ms > 0 {
+            (stream_ms as f64 - plain_ms as f64) / plain_ms as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\nstreaming scan overhead (n={n} tracks, {threads} threads):\n  \
+             non-streaming: {plain_ms} ms\n  \
+             streaming:     {stream_ms} ms  ({previews} within-folder previews)\n  \
+             overhead:      {overhead:+.1}%  ({:+} ms)\n",
+            stream_ms as i128 - plain_ms as i128
+        );
+        let _ = std::fs::remove_dir_all(&dir_plain);
+        let _ = std::fs::remove_dir_all(&dir_stream);
+    }
+
     #[test]
     fn scan_many_incremental_stamps_loudness_keyed_by_audio_key() {
         let root = tmpdir("ws3_incremental_loudness");
