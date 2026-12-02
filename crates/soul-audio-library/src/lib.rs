@@ -104,7 +104,9 @@ use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
 use soul_audio_catalog::{Catalog, CatalogError, LoudnessRec};
-use soul_audio_import::{CoverChoice, Move, ScanCache, ScanProgress, SkippedGroup, journal};
+use soul_audio_import::{
+    CoverChoice, Move, ScanCache, ScanPhase, ScanProgress, SkippedGroup, journal,
+};
 use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
 use soul_audio_playlist::{
     CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, TrackLocator, TrackRef,
@@ -495,15 +497,23 @@ impl Library {
         let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
         for (i, root) in roots.iter().enumerate() {
             let prior = priors.get(i).cloned().unwrap_or_default();
-            // Map this root's own `done`/`total` onto the grand total: offset by the
-            // roots already finished, clamped so a warm root (fewer files re-read than
-            // discovered) never reports past the total.
+            // Map this root's own `done`/`total` onto the ONE grand total, MONOTONICALLY:
+            // the total is already known (the pre-count), so discovery (finding files)
+            // holds the bar at the roots finished so far rather than counting up a second
+            // denominator, and only extraction (analyzing each track) advances it. The bar
+            // fills once, smoothly, to the grand total - not "count the folders, then reset
+            // and count the files". Clamped so a warm root (fewer files re-read than it has)
+            // never reports past the total.
             let mut outcome = {
                 let base = done_base;
                 let mut global = |p: ScanProgress| {
+                    let done = match p.phase {
+                        ScanPhase::Discovering => base,
+                        ScanPhase::Extracting => (base + p.done).min(grand_total),
+                    };
                     progress(ScanProgress {
                         phase: p.phase,
-                        done: (base + p.done).min(grand_total),
+                        done,
                         total: grand_total,
                     });
                 };
@@ -1181,15 +1191,19 @@ mod tests {
         let roots = vec![a.clone(), b.clone()];
         let target = AtomicUsize::new(1);
 
-        // Record each published partial's track count, and every `total` progress saw.
+        // Record each published partial's track count, and every (done, total) progress saw.
         let mut partial_lens: Vec<usize> = Vec::new();
         let mut progress_totals: Vec<usize> = Vec::new();
+        let mut progress_dones: Vec<usize> = Vec::new();
         let build = Library::scan_many_incremental_streaming(
             &roots,
             &[], // cold
             1,
             &target,
-            &mut |p| progress_totals.push(p.total),
+            &mut |p| {
+                progress_totals.push(p.total);
+                progress_dones.push(p.done);
+            },
             &HashMap::new(),
             &mut |lib| partial_lens.push(lib.len()),
         )
@@ -1217,6 +1231,17 @@ mod tests {
         assert!(
             progress_totals.iter().all(|&t| t == 3),
             "one grand total across all folders: {progress_totals:?}"
+        );
+        // ...and `done` only ever advances (never resets between the discovery and
+        // extraction phases), filling once to the grand total.
+        assert!(
+            progress_dones.windows(2).all(|w| w[0] <= w[1]),
+            "progress is monotonic, no folders-then-files reset: {progress_dones:?}"
+        );
+        assert_eq!(
+            progress_dones.last(),
+            Some(&3),
+            "the bar fills to the grand total: {progress_dones:?}"
         );
     }
 
