@@ -2476,6 +2476,7 @@ dependencies = [
  "soul-audio-playlist",
  "soul-audio-tags",
  "twox-hash",
+ "unicode-normalization",
 ]
 
 [[package]]

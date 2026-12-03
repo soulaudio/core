@@ -23,6 +23,9 @@ embedded-io = { workspace = true }
 # XXH3-64 for audio / side-file content keys. MIT (xxhash-rust is BSL-1.0, not
 # in deny.toml's allow-list); default features off (no `rand`).
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64", "std"] }
+# Unicode NFD + combining-mark detection for genre diacritic folding
+# (genre_norm). Already vetted in the workspace (soul-audio-media uses it).
+unicode-normalization = "0.1"
 # Optional: derive Serialize/Deserialize on the ScanCache types so a desktop head
 # can persist the cache (warm startup). Off by default to keep the base dep-free.
 serde = { version = "1", features = ["derive"], optional = true }
