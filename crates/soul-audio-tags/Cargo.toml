@@ -9,12 +9,23 @@ description = "no_std, no-alloc audio tag + cover-art reader (ID3v2, VorbisComme
 default = []
 alloc = []
 std = ["alloc"]
+# Opt-in serde impls on EmbeddedCueTrack (the `-ng` head enables this
+# transitively via soul-audio-import's `serde` feature, to persist the warm
+# scan cache's threaded embedded-cue data). Off by default so the no_std /
+# no-alloc surface is unaffected — mirrors soul-audio-catalog's PackedDate.
+serde = ["dep:serde"]
 
 [dependencies]
 soul-audio-core = { path = "../soul-audio-core" }
 embedded-io = { workspace = true }
 # Side-file model enums (SideKind/SideRole/InfoKind) — both crates are no_std kernel tier.
 soul-audio-catalog = { path = "../soul-audio-catalog" }
+
+[dependencies.serde]
+version = "1"
+optional = true
+default-features = false
+features = ["derive"]
 
 [dev-dependencies]
 # Same version the differential test checks our reader against — see

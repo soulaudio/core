@@ -79,7 +79,12 @@ static ALIASES: &[(&str, &[&str])] = &[
     ("Reggaeton", &[]),
     (
         "Soundtrack",
-        &["ost", "original soundtrack", "original score"],
+        &[
+            "ost",
+            "original soundtrack",
+            "original score",
+            "soundtracks",
+        ],
     ),
     ("World", &["world music", "worldmusic"]),
     ("EDM", &[]),
@@ -147,10 +152,15 @@ pub fn matching_key(raw: &str) -> Option<String> {
 ///
 /// - `key` = `matching_key(canonical_display)` when the raw key is aliased,
 ///   else `matching_key(raw)`.
-/// - `display` = the curated alias display when aliased, else the trimmed
-///   original (preserving the user's casing).
+/// - `display` = the curated alias display when aliased; otherwise the trimmed
+///   original, except that an all-lowercase original is Title-Cased so merged
+///   case variants render consistently ("alternative" + "Alternative" both show
+///   as "Alternative"). Mixed- and upper-case originals are kept verbatim, so
+///   intentional acronyms (UKG) and casing are preserved.
 ///
-/// Returns `None` for blank input.
+/// Returns `None` for blank input. This resolves a SINGLE genre; a multi-value
+/// tag string ("Hip-Hop/Rap") must be split first with [`split_genres`] /
+/// [`canonicalize_multi`] / [`primary_genre`].
 pub fn canonicalize(raw: &str) -> Option<GenreName> {
     let key0 = matching_key(raw)?;
     match alias_map().get(key0.as_str()).copied() {
@@ -163,11 +173,87 @@ pub fn canonicalize(raw: &str) -> Option<GenreName> {
                 display: display.to_owned(),
             })
         }
-        None => Some(GenreName {
-            key: key0,
-            display: raw.trim().to_owned(),
-        }),
+        None => {
+            let trimmed = raw.trim();
+            let display = if is_all_lowercase(trimmed) {
+                title_cased(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+            Some(GenreName { key: key0, display })
+        }
     }
+}
+
+/// Multi-value separators. A single tag often packs several genres with these
+/// ("Hip-Hop/Rap", "Orchestral; Classical", "Electronic, Rock, Stage & Screen").
+/// `&` is deliberately NOT a separator, so "Drum & Bass" / "Stage & Screen" /
+/// "R&B" survive intact. `/` and `,` do appear inside a few compound names
+/// (Discogs "Funk / Soul", "Folk, World, & Country"), but in real libraries they
+/// are overwhelmingly multi-value delimiters, and splitting those compounds into
+/// their component genres is itself defensible.
+const GENRE_SEPARATORS: &[char] = &[';', '/', ','];
+
+/// Split a raw genre tag string into its component genre substrings (trimmed,
+/// non-empty). A tag with no separator yields a single element; a blank yields
+/// an empty vec.
+#[must_use]
+pub fn split_genres(raw: &str) -> Vec<&str> {
+    raw.split(GENRE_SEPARATORS)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Canonicalize a (possibly multi-value) raw genre tag into its ordered,
+/// de-duplicated set of canonical genres. "Hip-Hop/Rap" -> [Hip-Hop, Rap];
+/// "Rap/Hip Hop" -> [Rap, Hip-Hop]. Order follows the tag; duplicates (by key)
+/// are dropped, keeping the first occurrence.
+#[must_use]
+pub fn canonicalize_multi(raw: &str) -> Vec<GenreName> {
+    let mut out: Vec<GenreName> = Vec::new();
+    for part in split_genres(raw) {
+        if let Some(g) = canonicalize(part)
+            && !out.iter().any(|e| e.key == g.key)
+        {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// The primary (first-listed) canonical genre of a raw tag, or `None` if blank.
+/// Used where only one genre id is stored per track.
+#[must_use]
+pub fn primary_genre(raw: &str) -> Option<GenreName> {
+    split_genres(raw).into_iter().find_map(canonicalize)
+}
+
+/// Has at least one lowercase letter and no uppercase letter (so Title-casing it
+/// is a safe normalization, not a mangling of intentional mixed/acronym casing).
+fn is_all_lowercase(s: &str) -> bool {
+    s.chars().any(char::is_lowercase) && !s.chars().any(char::is_uppercase)
+}
+
+/// Title-case: capitalize the first letter of each word (word boundary = start,
+/// whitespace, or `-`/`/`/`_`); leave other characters as-is.
+fn title_cased(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at_boundary = true;
+    for c in s.chars() {
+        if c.is_alphabetic() {
+            if at_boundary {
+                out.extend(c.to_uppercase());
+            } else {
+                out.push(c);
+            }
+            at_boundary = false;
+        } else {
+            out.push(c);
+            at_boundary = matches!(c, ' ' | '\t' | '-' | '/' | '_' | '&');
+        }
+    }
+    out
 }
 
 /// Flattened `variant key -> canonical display` lookup, built once from
@@ -295,6 +381,63 @@ mod tests {
         assert_eq!(canon("VAPORWAVE").display, "VAPORWAVE");
         // but still deduped by key
         assert_eq!(canon("Vaporwave").key, canon("vaporwave").key);
+    }
+
+    #[test]
+    fn all_lowercase_display_is_title_cased() {
+        assert_eq!(canon("alternative").display, "Alternative");
+        assert_eq!(canon("folk").display, "Folk");
+        assert_eq!(canon("boom bap").display, "Boom Bap");
+        assert_eq!(canon("lo-fi hip hop").display, "Lo-Fi Hip Hop");
+        // `&` is a word boundary, so the letter after it capitalizes too
+        assert_eq!(canon("alternative r&b").display, "Alternative R&B");
+        // merged case variants render identically
+        assert_eq!(canon("alternative").display, canon("Alternative").display);
+    }
+
+    #[test]
+    fn split_genres_on_separators_not_ampersand() {
+        assert_eq!(split_genres("Hip-Hop/Rap"), ["Hip-Hop", "Rap"]);
+        assert_eq!(
+            split_genres("Orchestral; Classical"),
+            ["Orchestral", "Classical"]
+        );
+        // commas split, but `&` does NOT, so "Stage & Screen" survives
+        assert_eq!(
+            split_genres("Electronic, Rock, Stage & Screen"),
+            ["Electronic", "Rock", "Stage & Screen"]
+        );
+        assert_eq!(split_genres("Rock"), ["Rock"]);
+        assert!(split_genres("").is_empty());
+        assert!(split_genres(" ; / , ").is_empty());
+    }
+
+    #[test]
+    fn canonicalize_multi_splits_and_dedupes() {
+        let disp = |raw: &str| {
+            canonicalize_multi(raw)
+                .into_iter()
+                .map(|g| g.display)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(disp("Hip-Hop/Rap"), ["Hip-Hop", "Rap"]);
+        assert_eq!(disp("Rap/Hip Hop"), ["Rap", "Hip-Hop"]);
+        // dedupe by key: two spellings of one genre collapse
+        assert_eq!(disp("Hip Hop/hip-hop"), ["Hip-Hop"]);
+        assert_eq!(disp("Orchestral; Classical"), ["Orchestral", "Classical"]);
+    }
+
+    #[test]
+    fn primary_genre_takes_first_component() {
+        assert_eq!(primary_genre("Hip-Hop/Rap").unwrap().display, "Hip-Hop");
+        assert_eq!(primary_genre("Rap/Hip Hop").unwrap().display, "Rap");
+        assert_eq!(
+            primary_genre("Orchestral; Classical").unwrap().display,
+            "Orchestral"
+        );
+        assert_eq!(primary_genre("Soundtracks").unwrap().display, "Soundtrack");
+        assert!(primary_genre("").is_none());
+        assert!(primary_genre("  ;  ").is_none());
     }
 
     /// The guardrail: genres that merely look similar MUST keep different keys,

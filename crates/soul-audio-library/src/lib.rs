@@ -190,6 +190,22 @@ fn loudness_fingerprint(tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>
     h
 }
 
+/// The scan-reuse fingerprint for one root: the stamped loudness folded with the
+/// walk's side-file hash and [`soul_audio_import::BAKE_OUTPUT_VERSION`] (so a
+/// `.soulidx` format or metadata-normalization change invalidates reuse). The
+/// audio diff alone misses a side-file-only change (a new booklet scan, a
+/// retouched cover, an edited cue), which still moves the bake, so reuse requires
+/// both this fingerprint and an empty diff to agree. BOTH the streaming and the
+/// reusing scan paths MUST compute this identically, or a full rescan and a later
+/// scoped rescan disagree on the stored hash and the root re-bakes needlessly.
+fn bake_fingerprint(
+    tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>,
+    side_hash: u64,
+) -> u64 {
+    (loudness_fingerprint(tracks) ^ side_hash ^ soul_audio_import::BAKE_OUTPUT_VERSION)
+        .wrapping_mul(0x0000_0100_0000_01b3)
+}
+
 /// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
 /// check a baked blob's version without constructing a reader themselves.
 #[must_use]
@@ -251,7 +267,8 @@ fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> O
 /// baked library plus the warm cache and deletions, carried back so the host
 /// can persist the cache and warn about removals.
 pub struct IncrementalBuild {
-    /// The baked, aggregated library (identical to a full [`scan_many`](Library::scan_many)).
+    /// The baked, aggregated library (like a full [`scan_many`](Library::scan_many), except a
+    /// single-file cue image is segmented into virtual tracks here but kept whole-file by `scan_many`).
     pub library: Library,
     /// The updated [`ScanCache`] per root, **parallel to the `roots`** passed in,
     /// persist it (keyed by root path) to make the next startup a warm diff.
@@ -411,8 +428,9 @@ impl Library {
     /// I/O across up to `max_threads` workers while honouring a **live** `target`
     /// (shared across all roots), the host moves `target` as CPU load changes, so a
     /// scan already in flight throttles when the machine is busy and opens back up
-    /// when it frees. Produces a library byte-identical to [`scan_many`](Self::scan_many)
-    /// for the same tree, it only changes *how much work* is done, plus the updated
+    /// when it frees. Produces a library like [`scan_many`](Self::scan_many) for the same tree
+    /// (it only changes *how much work* is done), except a single-file cue image is segmented
+    /// into virtual tracks here but kept whole-file by `scan_many`, plus the updated
     /// per-root [`ScanCache`] (persist it for a warm next startup) and the
     /// deletions detected per root (for a removal warning). A missing or short
     /// `priors` entry (`priors.get(i)` is `None`) is treated as an empty cache (a
@@ -475,13 +493,14 @@ impl Library {
         let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
         for (i, root) in roots.iter().enumerate() {
             let prior = priors.get(i).cloned().unwrap_or_default();
-            let mut outcome = soul_audio_import::scan_incremental_throttled(
+            let mut outcome = soul_audio_import::scan_incremental_throttled_with(
                 root,
                 &prior,
                 max_threads,
                 target,
                 cancel,
                 progress,
+                soul_audio_import::cue_segmenter(),
             )?;
             // Stamp any known per-track loudness into the record so the baked `.soulidx`
             // carries it (for a rebake-persistent column); the metadata scan itself
@@ -498,18 +517,14 @@ impl Library {
                     }
                 }
             }
-            // Combined bake fingerprint: the stamped loudness folded with the walk's
-            // side-file hash. The audio diff alone misses a side-file-only change (a new
-            // booklet scan, a retouched cover, an edited cue), which still moves the bake, so
-            // reuse requires both this fingerprint and the empty diff to agree.
-            let loudness_hash = (loudness_fingerprint(
+            let loudness_hash = bake_fingerprint(
                 outcome
                     .input
                     .tracks
                     .iter()
                     .map(|t| (t.audio_key, t.loudness)),
-            ) ^ outcome.side_hash)
-                .wrapping_mul(0x0000_0100_0000_01b3);
+                outcome.side_hash,
+            );
             // Nothing in the root changed: no file touched, no identity reconciled, no
             // journal read -> the input is byte-identical to the prior bake's input.
             let unchanged = outcome.added.is_empty()
@@ -668,7 +683,7 @@ impl Library {
                     entries.push((root.clone(), bytes.into()));
                     on_partial(partial_library(&entries));
                 };
-                soul_audio_import::scan_incremental_throttled_streaming(
+                soul_audio_import::scan_incremental_throttled_streaming_with(
                     root,
                     &prior,
                     max_threads,
@@ -676,6 +691,7 @@ impl Library {
                     cancel,
                     &mut global,
                     &mut on_prefix,
+                    soul_audio_import::cue_segmenter(),
                 )?
             };
             done_base += per_root_total[i];
@@ -688,12 +704,13 @@ impl Library {
                     }
                 }
             }
-            let loudness_hash = loudness_fingerprint(
+            let loudness_hash = bake_fingerprint(
                 outcome
                     .input
                     .tracks
                     .iter()
                     .map(|t| (t.audio_key, t.loudness)),
+                outcome.side_hash,
             );
             let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
                 .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
@@ -1459,6 +1476,81 @@ mod tests {
             build2.removed,
             vec![(root.clone(), vec![root.join("a.wav")])]
         );
+    }
+
+    /// `scan_many_incremental` now wires `soul_audio_import::cue_segmenter()`
+    /// (not `Segmenter::NONE`): a single-file cue image reaching the library
+    /// through the production incremental scan path splits into virtual
+    /// tracks, and the library's `Catalog` (`MultiCatalog`, forwarding to the
+    /// per-source reader) reports each one as segmented. One 3-second WAV
+    /// (`Album.wav`) plus a sidecar `Album.cue` naming 3 one-second AUDIO
+    /// tracks; a single root so compound ids equal local ids (`pack(0, n) ==
+    /// n`), letting `0..3` index the tracks directly.
+    #[test]
+    fn a_cue_image_scans_into_virtual_tracks() {
+        let root = tmpdir("ws3_cue_image");
+        std::fs::write(root.join("Album.wav"), wav(48_000, 3 * 48_000)).unwrap();
+        std::fs::write(
+            root.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            build.library.len(),
+            3,
+            "the single-file cue image splits into 3 virtual tracks, not 1 whole-file track"
+        );
+
+        build.library.read(|repo| {
+            let cat = repo.catalog();
+            for id in 0..3u32 {
+                assert!(
+                    cat.is_segmented(id),
+                    "track {id} is a virtual track of the cue image"
+                );
+                let seg = cat
+                    .segment(id)
+                    .unwrap_or_else(|| panic!("track {id} reports is_segmented but no segment"));
+                assert_eq!(seg.cue_track, (id + 1) as u8);
+            }
+            // Boundaries: 0 -> 48_000, 48_000 -> 96_000, 96_000 -> EOF (0).
+            assert_eq!(
+                (
+                    cat.segment(0).unwrap().start_sample,
+                    cat.segment(0).unwrap().end_sample
+                ),
+                (0, 48_000)
+            );
+            assert_eq!(
+                (
+                    cat.segment(1).unwrap().start_sample,
+                    cat.segment(1).unwrap().end_sample
+                ),
+                (48_000, 96_000)
+            );
+            assert_eq!(
+                (
+                    cat.segment(2).unwrap().start_sample,
+                    cat.segment(2).unwrap().end_sample
+                ),
+                (96_000, 0)
+            );
+        });
     }
 
     #[test]

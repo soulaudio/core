@@ -114,9 +114,11 @@ use soul_audio_index::build::{
     AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
 };
 use soul_audio_tags::disc_folder::{self, DiscFolder};
-use soul_audio_tags::{StreamFacts, Tags, read_owned};
+use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
 
 mod cover;
+mod cue_decode;
+mod cue_segment;
 pub mod genre_norm;
 mod identity;
 mod identity_codec;
@@ -127,6 +129,7 @@ mod sidefiles;
 mod walk;
 
 pub use cover::CoverChoice;
+pub use cue_segment::cue_segmenter;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use identity_codec::{IDENTITY_MAGIC, IdentityDecodeError};
 pub use keys::{KIND_FLAC_MD5, content_key};
@@ -312,14 +315,18 @@ impl Interner {
     /// Intern a genre by raw tag `name`, returning its dense id. The name is
     /// canonicalized (see [`genre_norm`]) into a matching key plus a display
     /// name: dedupe is by the key, so variant spellings fold into one entity,
-    /// and `genres` stores the display name on first sight.
+    /// and `genres` stores the display name on first sight. A multi-value tag
+    /// ("Hip-Hop/Rap") is split and its PRIMARY (first-listed) genre is kept;
+    /// the single genre id per track is unchanged by this.
     fn genre(&mut self, name: &str) -> u32 {
         // Canonicalize to a (matching key, display) pair: the key dedupes so
         // variant spellings ("Hip-Hop" / "Hip Hop" / "hiphop") fold into one
-        // entity, while the display is the clean name shown to the user.
+        // entity, while the display is the clean name shown to the user. A
+        // multi-value string is split on `; / ,` and the first component wins,
+        // so compound buckets ("Hip-Hop/Rap") dissolve into real genres.
         // `extract_raw` already substitutes "Unknown Genre" for blank input;
-        // `canonicalize` is defensive and falls back to the same bucket.
-        let (key, display) = match genre_norm::canonicalize(name) {
+        // `primary_genre` is defensive and falls back to the same bucket.
+        let (key, display) = match genre_norm::primary_genre(name) {
             Some(g) => (g.key, g.display),
             None => ("unknown genre".to_owned(), "Unknown Genre".to_owned()),
         };
@@ -549,6 +556,19 @@ pub struct RawTrack {
     has_lyrics: bool,
     /// The embedded lyrics are time-synced (LRC / SYLT).
     lyrics_synced: bool,
+    /// Audio tracks from a binary FLAC CUESHEET metadata block (`Tags::embedded_cue`),
+    /// threaded through from the scan's one tag read so the cue [`Segmenter`](segments::Segmenter)
+    /// never has to re-open and re-parse the file to try the embedded-cue
+    /// fallback. `None` when the container has no CUESHEET block at all (every
+    /// non-FLAC file, and most FLACs). `#[serde(default)]`: additive field, a
+    /// cache written before it existed deserializes to `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    embedded_cue: Option<Vec<EmbeddedCueTrack>>,
+    /// The raw text of an embedded `CUESHEET` Vorbis comment (`Tags::cuesheet`),
+    /// threaded through the same way as `embedded_cue`. `#[serde(default)]` for
+    /// the same cache-compatibility reason.
+    #[cfg_attr(feature = "serde", serde(default))]
+    cuesheet: Option<String>,
 }
 
 impl RawTrack {
@@ -566,6 +586,17 @@ impl RawTrack {
     #[must_use]
     pub fn duration_ms(&self) -> u32 {
         self.duration_ms
+    }
+    /// The binary FLAC CUESHEET block's track offsets, read once during the
+    /// scan's own tag parse. `None` when the container had no CUESHEET block.
+    #[must_use]
+    pub fn embedded_cue(&self) -> Option<&[EmbeddedCueTrack]> {
+        self.embedded_cue.as_deref()
+    }
+    /// The embedded `CUESHEET` Vorbis comment's raw text, if present.
+    #[must_use]
+    pub fn cuesheet(&self) -> Option<&str> {
+        self.cuesheet.as_deref()
     }
 }
 
@@ -644,6 +675,8 @@ fn extract_raw(path: &Path) -> RawTrack {
         lyrics_synced: tags.lyrics_synced,
         mbid: tags.musicbrainz_recording_id.unwrap_or_default(),
         audio_key,
+        embedded_cue: tags.embedded_cue,
+        cuesheet: tags.cuesheet,
     }
 }
 
@@ -974,7 +1007,11 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// flags.
 /// v6 (.soulidx v9 identity): the cache split into [`Identity`] and
 /// [`Metadata`]; metadata entries are `{stamp, raw}`.
-pub const SCAN_CACHE_VERSION: u32 = 6;
+/// v7 (cue segmentation): forces every file to re-extract so a single-file
+/// cue image with an embedded CUESHEET is segmented into virtual tracks on
+/// the first scan after upgrade (segmentation happens at extraction time,
+/// not from cached metadata).
+pub const SCAN_CACHE_VERSION: u32 = 7;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1007,6 +1044,25 @@ pub const SCAN_CACHE_VERSION: u32 = 6;
 /// cue-image `segments`), ghosts (with `cue_track`, `image_key`), the move
 /// log: the first core-owned binary format.
 pub const IDENTITY_VERSION: u32 = 1;
+
+/// Metadata-normalization revision (genre / artist canonicalization). Bump on
+/// any change that alters normalized output for the same raw tags.
+/// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208).
+const NORM_REV: u32 = 2;
+
+/// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
+/// `.soulidx` format version, or a change to metadata normalization. The
+/// scan-reuse fingerprint folds this in, so a baked blob produced by an older
+/// build is never reused across such a change.
+///
+/// Today baked bytes live only in memory (a fresh process re-bakes once), so
+/// this is a safety belt for any on-disk byte cache (e.g. a server that persists
+/// baked sources): such a cache MUST key on this, and it also future-proofs the
+/// in-memory reuse fingerprint. Low 32 bits = `NORM_REV`; high bits = the
+/// `.soulidx` [`FORMAT_VERSION`](soul_audio_index::FORMAT_VERSION), so a format
+/// bump invalidates reuse automatically.
+pub const BAKE_OUTPUT_VERSION: u64 =
+    ((soul_audio_index::FORMAT_VERSION as u64) << 32) | NORM_REV as u64;
 
 /// The identity of one live track: its uid and album uid, plus what
 /// reconciliation needs to recognise its audio after a move (key, duration,
@@ -1614,6 +1670,31 @@ pub fn scan_incremental_throttled(
     )
 }
 
+/// As [`scan_incremental_throttled`], but with a caller-supplied [`Segmenter`]
+/// (e.g. [`cue_segmenter`]) so a single-file cue image becomes virtual tracks.
+/// `scan_incremental_throttled` keeps `Segmenter::NONE` (whole-file) for callers
+/// that do not want segmentation.
+pub fn scan_incremental_throttled_with(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+    segmenter: Segmenter<'_>,
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        None,
+        segmenter,
+    )
+}
+
 /// Like [`scan_incremental_throttled`], but STREAMING a fresh import: for a COLD folder
 /// (no prior identity) it extracts in walk-order batches and, after each batch, bakes a
 /// preview `.soulidx` of the tracks indexed SO FAR and hands the bytes to `on_partial`, so
@@ -1643,6 +1724,32 @@ pub fn scan_incremental_throttled_streaming(
     )
 }
 
+/// As [`scan_incremental_throttled_streaming`], but with a caller-supplied
+/// [`Segmenter`] (e.g. [`cue_segmenter`]) so a single-file cue image becomes
+/// virtual tracks during a streaming scan.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_incremental_throttled_streaming_with(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+    on_partial: &mut dyn FnMut(Vec<u8>),
+    segmenter: Segmenter<'_>,
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        Some(on_partial),
+        segmenter,
+    )
+}
+
 /// Count the importable audio files under `root`, reading no tags: just the
 /// directory walk (list folders, count by extension). Used to pre-compute a grand
 /// total across several roots before a streaming scan, so a multi-root scan can show
@@ -1651,7 +1758,7 @@ pub fn scan_incremental_throttled_streaming(
 #[must_use]
 pub fn audio_file_count(root: &Path) -> usize {
     let mut cx = walk::WalkCtx::default();
-    let _ = walk::walk(root, &mut cx, 0, &mut |_| {});
+    let _ = walk::walk(root, &mut cx, 0, &NEVER_CANCEL, &mut |_| {});
     cx.out.audio.len()
 }
 
@@ -1690,7 +1797,7 @@ fn scan_incremental_inner(
     //    listing. A file whose metadata cannot be read is treated as not
     //    present (it may become a ghost with reason `Unreadable`).
     let mut cx = WalkCtx::default();
-    walk::walk(root, &mut cx, 0, progress)?;
+    walk::walk(root, &mut cx, 0, cancel, progress)?;
     let WalkCtx {
         out: mut walked,
         skips,
@@ -2918,7 +3025,7 @@ mod uid_tests {
 mod serde_tests {
     use super::{
         CoverChoice, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache,
-        SideMeta, TrackIdentity,
+        SideMeta, TrackIdentity, extract_raw,
     };
 
     /// The persistable cache types derive serde under the `serde` feature (the
@@ -2937,6 +3044,29 @@ mod serde_tests {
         assert_serde::<MatchRule>();
         assert_serde::<SideMeta>();
         assert_serde::<CoverChoice>();
+    }
+
+    /// `embedded_cue`/`cuesheet` are additive `RawTrack` fields (threaded
+    /// through from `Tags` to kill the embedded-cue segmenter's duplicate tag
+    /// read). A `RawTrack` serialized before they existed has neither key at
+    /// all in its JSON object; `#[serde(default)]` must still load it as
+    /// `None` rather than fail the whole scan cache.
+    #[test]
+    fn a_raw_track_json_missing_the_cue_fields_still_deserializes() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let raw = extract_raw(&data.join("tagged.flac"));
+        let mut obj = serde_json::to_value(&raw).unwrap();
+        let map = obj.as_object_mut().unwrap();
+        assert!(
+            map.remove("embedded_cue").is_some(),
+            "fixture must actually serialize the field for this to prove anything"
+        );
+        assert!(map.remove("cuesheet").is_some());
+        let back: RawTrack = serde_json::from_value(obj).unwrap();
+        assert_eq!(
+            back, raw,
+            "a pre-existing cache entry with neither key must still deserialize, as None"
+        );
     }
 
     /// Side-file header facts persist with the metadata (a warm scan from
@@ -3604,7 +3734,7 @@ mod cover_parity_tests {
         let new = load_covers(&out.covers);
         // The albums' dirs and representative tracks, as the scan saw them.
         let mut cx = WalkCtx::default();
-        walk::walk(root, &mut cx, 0, &mut |_| {}).unwrap();
+        walk::walk(root, &mut cx, 0, &NEVER_CANCEL, &mut |_| {}).unwrap();
         let raw: Vec<RawTrack> = cx
             .out
             .audio

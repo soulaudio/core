@@ -10,7 +10,7 @@ use embedded_io::SeekFrom;
 use soul_audio_core::SeekSource;
 
 use crate::util::{parse_count, parse_gain_db, parse_peak, parse_r128_gain_db, read_exact};
-use crate::{DataEncoding, Field, Picture, StreamFacts, TagError, TagSink, read};
+use crate::{DataEncoding, EmbeddedCueTrack, Field, Picture, StreamFacts, TagError, TagSink, read};
 
 /// An owned tag snapshot — one heap-allocated value that outlives the read,
 /// unlike the borrowed values a [`TagSink`] streams field-by-field.
@@ -68,6 +68,16 @@ pub struct Tags {
     /// MusicBrainz **release** MBID, first value wins — part of the album
     /// identity key (two releases of one title in one folder stay apart).
     pub musicbrainz_album_id: Option<String>,
+    /// The raw text of a `CUESHEET` Vorbis comment, if present — a cue sheet
+    /// embedded as a tag, carrying per-track titles. `None` when untagged.
+    /// Paired with `embedded_cue` below: for a cue image with no sidecar
+    /// `.cue`, the segmenter reads track offsets from `embedded_cue` and
+    /// titles from this text.
+    pub cuesheet: Option<String>,
+    /// Audio tracks (`1..=99`, in file order) from a binary FLAC CUESHEET
+    /// metadata block, if one is present. `None` when the container has no
+    /// CUESHEET block at all; carries no titles (see `cuesheet` above).
+    pub embedded_cue: Option<Vec<EmbeddedCueTrack>>,
 }
 
 /// [`TagSink`] that collects into an owned [`Tags`].
@@ -154,6 +164,9 @@ impl TagSink for OwnedTags {
                     .musicbrainz_album_id
                     .get_or_insert_with(|| value.into());
             }
+            Field::Cuesheet => {
+                self.tags.cuesheet.get_or_insert_with(|| value.into());
+            }
             Field::TrackNumber if self.tags.track.is_none() => {
                 self.tags.track = parse_count(value);
             }
@@ -208,6 +221,13 @@ impl TagSink for OwnedTags {
 
     fn picture(&mut self, pic: &Picture) {
         self.tags.pictures.push(*pic);
+    }
+
+    fn cue_track(&mut self, track: EmbeddedCueTrack) {
+        self.tags
+            .embedded_cue
+            .get_or_insert_with(Vec::new)
+            .push(track);
     }
 }
 
@@ -676,6 +696,92 @@ mod tests {
             tags.musicbrainz_album_id.as_deref(),
             Some("0b1e5b0a-1111-4222-8333-444455556666")
         );
+    }
+
+    /// Build an RFC 9639 §8.7 CUESHEET metadata block *body*: a zeroed
+    /// 128-byte MCN, zero lead-in, the is-CD flag + reserved byte, 258
+    /// reserved bytes, then one entry per `tracks` (each with 0 index
+    /// points), followed by a synthetic lead-out track (number 170,
+    /// `lead_out_sample`, 0 index points).
+    fn cuesheet_body(tracks: &[(u8, u64)], lead_out_sample: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[0u8; 128]); // media catalog number
+        v.extend_from_slice(&0u64.to_be_bytes()); // lead-in samples
+        v.push(0); // is-CD flag (1 bit) + 7 reserved bits
+        v.extend_from_slice(&[0u8; 258]); // reserved
+        v.push((tracks.len() + 1) as u8); // track count, incl. lead-out
+        for &(number, offset) in tracks {
+            v.extend_from_slice(&offset.to_be_bytes());
+            v.push(number);
+            v.extend_from_slice(&[0u8; 12]); // ISRC
+            v.push(0); // track type + pre-emphasis + 6 reserved bits
+            v.extend_from_slice(&[0u8; 13]); // reserved
+            v.push(0); // number of index points
+        }
+        v.extend_from_slice(&lead_out_sample.to_be_bytes());
+        v.push(170); // lead-out
+        v.extend_from_slice(&[0u8; 12]);
+        v.push(0);
+        v.extend_from_slice(&[0u8; 13]);
+        v.push(0);
+        v
+    }
+
+    /// A minimal FLAC: STREAMINFO (zeroed, not last) then a CUESHEET block
+    /// (type 5, last) — no VORBIS_COMMENT, isolating the binary-block path
+    /// from the Vorbis-comment path.
+    fn flac_with_cuesheet_block(tracks: &[(u8, u64)], lead_out_sample: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"fLaC");
+        v.push(0x00); // STREAMINFO, not last
+        v.extend_from_slice(&[0, 0, 34]);
+        v.extend_from_slice(&[0u8; 34]);
+        let body = cuesheet_body(tracks, lead_out_sample);
+        v.push(0x85); // last block, type 5 = CUESHEET
+        v.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&body);
+        v
+    }
+
+    #[test]
+    fn read_owned_reads_embedded_cuesheet_track_offsets() {
+        // Two audio tracks (1 at sample 0, 2 at sample 2_646_000) plus a
+        // lead-out at 3_000_000 — the lead-out must NOT appear in `embedded_cue`.
+        let bytes = flac_with_cuesheet_block(&[(1, 0), (2, 2_646_000)], 3_000_000);
+        let (tags, _facts) = read_owned(&mut SliceSource::new(&bytes)).unwrap();
+        assert_eq!(
+            tags.embedded_cue,
+            Some(vec![
+                EmbeddedCueTrack {
+                    number: 1,
+                    start_sample: 0
+                },
+                EmbeddedCueTrack {
+                    number: 2,
+                    start_sample: 2_646_000
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn read_owned_reads_the_cuesheet_vorbis_comment_text() {
+        let cue_text = "FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Intro\"\n    INDEX 01 00:00:00\n";
+        let bytes = flac_fixture(&[&alloc::format!("CUESHEET={cue_text}")]);
+        let (tags, _facts) = read_owned(&mut SliceSource::new(&bytes)).unwrap();
+        assert_eq!(tags.cuesheet.as_deref(), Some(cue_text));
+    }
+
+    #[test]
+    fn read_owned_has_no_cue_data_when_untagged() {
+        // No regression: a plain FLAC with neither a CUESHEET block nor a
+        // CUESHEET comment leaves both new fields `None`, and existing fields
+        // still read.
+        let bytes = flac_fixture(&["TITLE=x"]);
+        let (tags, _facts) = read_owned(&mut SliceSource::new(&bytes)).unwrap();
+        assert_eq!(tags.cuesheet, None);
+        assert_eq!(tags.embedded_cue, None);
+        assert_eq!(tags.title.as_deref(), Some("x"));
     }
 
     #[test]
