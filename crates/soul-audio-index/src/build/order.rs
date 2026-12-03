@@ -16,6 +16,19 @@ pub(crate) struct Orders {
     pub(crate) genre: Vec<u32>,
 }
 
+/// Collation keys for a bulk entity pass, reusing ONE `lower` buffer across the whole
+/// pass so only the per-entity key `Vec` is allocated - not also a throwaway `String` per
+/// call as `collation::key` does. Mirrors the title path's reused-buffer `key_into`.
+fn keys_of<'a>(strs: impl Iterator<Item = &'a str>) -> Vec<Vec<u8>> {
+    let mut lower = String::new();
+    strs.map(|s| {
+        let mut out = Vec::new();
+        collation::key_into(s, &mut out, &mut lower);
+        out
+    })
+    .collect()
+}
+
 /// `rank[i]` = position of entity `i` sorted by (key, i).
 pub(crate) fn ranks(keys: &[Vec<u8>]) -> Vec<u32> {
     let mut idx: Vec<u32> = (0..keys.len() as u32).collect();
@@ -261,32 +274,12 @@ pub(crate) fn compute(input: &CatalogInput) -> Orders {
         let title = s.spawn(|| title_order(&input.tracks));
         let tracks = &input.tracks;
         let n = tracks.len();
-        let artist_rank = ranks(
-            &(0..input.artists.len())
-                .map(|i| collation::key(sort_of(input, i)))
-                .collect::<Vec<_>>(),
-        );
-        let album_rank = ranks(
-            &input
-                .albums
-                .iter()
-                .map(|a| collation::key(&a.title))
-                .collect::<Vec<_>>(),
-        );
-        let folder_rank = ranks(
-            &input
-                .folders
-                .iter()
-                .map(|f| collation::key(&f.path))
-                .collect::<Vec<_>>(),
-        );
-        let genre_rank = ranks(
-            &input
-                .genres
-                .iter()
-                .map(|g| collation::key(g))
-                .collect::<Vec<_>>(),
-        );
+        let artist_rank = ranks(&keys_of(
+            (0..input.artists.len()).map(|i| sort_of(input, i)),
+        ));
+        let album_rank = ranks(&keys_of(input.albums.iter().map(|a| a.title.as_str())));
+        let folder_rank = ranks(&keys_of(input.folders.iter().map(|f| f.path.as_str())));
+        let genre_rank = ranks(&keys_of(input.genres.iter().map(|g| g.as_str())));
         // Albums in ArtistAlbumTrack order: album-artist sort key, original
         // date (unknown last), album title — every link already tie-broken by
         // id (album ranks are distinct, so the unstable sort is total).

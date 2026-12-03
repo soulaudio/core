@@ -14,12 +14,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use soul_audio_catalog::LoudnessRec;
 use soul_audio_import::{Ghost, Metadata, ScanCache, ScanProgress, SkippedGroup, journal};
 
-use crate::{IndexBlob, Library, ScanStatePersister};
+use crate::{IncrementalBuild, IndexBlob, Library, ScanStatePersister};
 
 /// One configured source's write-side state: its warm [`ScanCache`] (identity
 /// and metadata, carried across rescans), the last bytes baked for it (`None`
@@ -32,6 +32,11 @@ struct SourceState {
     source_uid: u64,
     cache: ScanCache,
     bytes: Option<IndexBlob>,
+    /// Combined fingerprint of the current `bytes`' loudness AND side files (covers / scans /
+    /// cue sheets); 0 = unknown. A later warm rescan that changes nothing and whose loudness
+    /// and side files both match this reuses `bytes` instead of re-baking. In-memory only: a
+    /// fresh process re-bakes once.
+    loudness_hash: u64,
     /// Whether these bytes are part of the published snapshot. Set by the
     /// write methods (`rescan`/`relink`, later tasks) and read by
     /// [`LibraryStore::rebuild`]; only `seed_caches` (always `false`) and
@@ -152,6 +157,7 @@ impl LibraryStore {
                 source_uid,
                 cache,
                 bytes: None,
+                loudness_hash: 0,
                 published: false,
             });
         }
@@ -241,17 +247,20 @@ impl LibraryStore {
         source_uid: u64,
         cache: ScanCache,
         bytes: Option<IndexBlob>,
+        loudness_hash: u64,
     ) {
         if let Some(s) = self.sources.iter_mut().find(|s| s.root == root) {
             s.source_uid = source_uid;
             s.cache = cache;
             s.bytes = bytes;
+            s.loudness_hash = loudness_hash;
         } else {
             self.sources.push(SourceState {
                 root,
                 source_uid,
                 cache,
                 bytes,
+                loudness_hash,
                 published: false,
             });
         }
@@ -269,6 +278,7 @@ impl LibraryStore {
     /// right before persisting: if it returns `false` the result is discarded and
     /// nothing is mutated (a concurrent config change raced this scan).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn rescan(
         &mut self,
         to_scan: &[PathBuf],
@@ -277,13 +287,119 @@ impl LibraryStore {
         loudness: &HashMap<u64, LoudnessRec>,
         max_threads: usize,
         target: &AtomicUsize,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(ScanProgress),
         still_current: &dyn Fn() -> bool,
         persister: &dyn ScanStatePersister,
     ) -> anyhow::Result<RescanOutcome> {
-        // 1. Which of `to_scan` to actually re-read: a full rescan reads all of
-        //    them; a scoped one reads only the affected roots plus any root the
-        //    store has no bytes for yet (first time seen).
+        let (rescan_roots, priors) = self.prep_rescan(to_scan, affected, persister);
+        let prior_bakes = self.prior_bakes_for(&rescan_roots);
+        let build = Library::scan_many_incremental_reusing(
+            &rescan_roots,
+            &priors,
+            max_threads,
+            target,
+            cancel,
+            progress,
+            loudness,
+            &prior_bakes,
+        )?;
+        self.commit_build(
+            build,
+            to_scan,
+            configured,
+            loudness,
+            still_current,
+            persister,
+        )
+    }
+
+    /// Each root's prior baked `(bytes, loudness_hash)` for `roots`, so a warm rescan that
+    /// changes nothing can reuse them instead of re-baking. `None` for a root the store has
+    /// no baked bytes for yet (a first scan). Aligned with `roots`.
+    fn prior_bakes_for(&self, roots: &[PathBuf]) -> Vec<Option<(IndexBlob, u64)>> {
+        roots
+            .iter()
+            .map(|root| {
+                self.sources
+                    .iter()
+                    .find(|s| s.root == *root)
+                    .and_then(|s| s.bytes.clone().map(|b| (b, s.loudness_hash)))
+            })
+            .collect()
+    }
+
+    /// STREAMING [`rescan`](Self::rescan): forwards the scan's growing [`Library`]
+    /// snapshots to `on_partial` as each root finishes baking, so the host can publish a
+    /// library that fills in folder-by-folder, and reports `progress` against one grand
+    /// total across all roots. The commit (persist-identity, publish, rebuild) and the
+    /// returned [`RescanOutcome`] are IDENTICAL to a plain `rescan` - the partials are a
+    /// view-only preview along the way.
+    ///
+    /// Streaming is used only for a FULL rescan (`affected == None`): a scoped rescan
+    /// touches a subset, so a partial would momentarily shrink the published library to
+    /// just the rescanned roots. A scoped rescan falls back to the one-shot scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescan_streaming(
+        &mut self,
+        to_scan: &[PathBuf],
+        configured: &HashSet<PathBuf>,
+        affected: Option<&HashSet<PathBuf>>,
+        loudness: &HashMap<u64, LoudnessRec>,
+        max_threads: usize,
+        target: &AtomicUsize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(ScanProgress),
+        on_partial: &mut dyn FnMut(Library),
+        still_current: &dyn Fn() -> bool,
+        persister: &dyn ScanStatePersister,
+    ) -> anyhow::Result<RescanOutcome> {
+        let (rescan_roots, priors) = self.prep_rescan(to_scan, affected, persister);
+        let build = if affected.is_none() {
+            Library::scan_many_incremental_streaming(
+                &rescan_roots,
+                &priors,
+                max_threads,
+                target,
+                cancel,
+                progress,
+                loudness,
+                on_partial,
+            )?
+        } else {
+            // A scoped rescan is the watcher path, where a no-change root can reuse its bytes.
+            let prior_bakes = self.prior_bakes_for(&rescan_roots);
+            Library::scan_many_incremental_reusing(
+                &rescan_roots,
+                &priors,
+                max_threads,
+                target,
+                cancel,
+                progress,
+                loudness,
+                &prior_bakes,
+            )?
+        };
+        self.commit_build(
+            build,
+            to_scan,
+            configured,
+            loudness,
+            still_current,
+            persister,
+        )
+    }
+
+    /// Steps 1-2 of a rescan: which configured roots to actually re-read (a full rescan
+    /// reads all of `to_scan`; a scoped one reads only the affected roots plus any the
+    /// store has no bytes for yet), and the prior [`ScanCache`] for each (the store's
+    /// warm cache, else the persister's durable prior, else a cold default).
+    fn prep_rescan(
+        &self,
+        to_scan: &[PathBuf],
+        affected: Option<&HashSet<PathBuf>>,
+        persister: &dyn ScanStatePersister,
+    ) -> (Vec<PathBuf>, Vec<ScanCache>) {
         let rescan_roots: Vec<PathBuf> = to_scan
             .iter()
             .filter(|root| match affected {
@@ -292,9 +408,6 @@ impl LibraryStore {
             })
             .cloned()
             .collect();
-
-        // 2. Priors for the rescanned roots: the store's warm cache, else the
-        //    persister's durable prior, else a cold default.
         let priors: Vec<ScanCache> = rescan_roots
             .iter()
             .map(|root| {
@@ -306,17 +419,21 @@ impl LibraryStore {
                     .unwrap_or_default()
             })
             .collect();
+        (rescan_roots, priors)
+    }
 
-        // 3. Scan + bake the affected roots.
-        let build = Library::scan_many_incremental(
-            &rescan_roots,
-            &priors,
-            max_threads,
-            target,
-            progress,
-            loudness,
-        )?;
-
+    /// Steps 4-8 of a rescan: stale bail, persist-identity-before-publish per root, then
+    /// publish / retire / rebuild the snapshot. Shared by [`rescan`](Self::rescan) and
+    /// [`rescan_streaming`](Self::rescan_streaming) so both commit identically.
+    fn commit_build(
+        &mut self,
+        build: IncrementalBuild,
+        to_scan: &[PathBuf],
+        configured: &HashSet<PathBuf>,
+        loudness: &HashMap<u64, LoudnessRec>,
+        still_current: &dyn Fn() -> bool,
+        persister: &dyn ScanStatePersister,
+    ) -> anyhow::Result<RescanOutcome> {
         // 4. Stale bail BEFORE any mutation: a concurrent config change raced this
         //    scan, so discard it and commit nothing.
         if !still_current() {
@@ -370,7 +487,13 @@ impl LibraryStore {
                         moved: rs.moves.len(),
                         relinked: rs.relinked.len(),
                     });
-                    self.upsert_source(rs.root, rs.source_uid, rs.cache, Some(rs.bytes));
+                    self.upsert_source(
+                        rs.root,
+                        rs.source_uid,
+                        rs.cache,
+                        Some(rs.bytes),
+                        rs.loudness_hash,
+                    );
                 }
                 Err(e) => {
                     not_saved.push((rs.root.clone(), e.to_string()));
@@ -392,6 +515,7 @@ impl LibraryStore {
                             source_uid,
                             cache,
                             bytes: Some(soul_audio_import::empty_index()?.into()),
+                            loudness_hash: 0,
                             published: false,
                         });
                     }
@@ -620,6 +744,7 @@ mod tests {
             source_uid: 99,
             cache: ScanCache::with_source_uid(99),
             bytes: Some(bytes),
+            loudness_hash: 0,
             published: true,
         });
         // Baked but not yet published, and published but never baked: neither
@@ -629,6 +754,7 @@ mod tests {
             source_uid: 1,
             cache: ScanCache::with_source_uid(1),
             bytes: Some(soul_audio_import::empty_index().unwrap().into()),
+            loudness_hash: 0,
             published: false,
         });
         store.sources.push(SourceState {
@@ -636,6 +762,7 @@ mod tests {
             source_uid: 2,
             cache: ScanCache::with_source_uid(2),
             bytes: None,
+            loudness_hash: 0,
             published: true,
         });
 
@@ -766,6 +893,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -806,6 +934,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -826,6 +955,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -842,6 +972,99 @@ mod tests {
         assert!(
             Arc::ptr_eq(&root_b_after, &root_b_before),
             "root_b bytes reused verbatim (same Arc)"
+        );
+    }
+
+    #[test]
+    fn rescan_reuses_an_affected_root_whose_scan_changed_nothing() {
+        let root = tmpdir("rescan_nochange");
+        std::fs::write(root.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        let affected: HashSet<PathBuf> = [root.clone()].into_iter().collect();
+        let scan = |store: &mut LibraryStore,
+                    aff: Option<&HashSet<PathBuf>>,
+                    loud: &HashMap<u64, LoudnessRec>| {
+            store
+                .rescan(
+                    &to_scan,
+                    &configured,
+                    aff,
+                    loud,
+                    1,
+                    &target,
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                    &|| true,
+                    &RecordingPersister::default(),
+                )
+                .unwrap();
+        };
+
+        // Bake it once.
+        scan(&mut store, None, &HashMap::new());
+        let before = bytes_for(&store, &root);
+
+        // A SCOPED rescan of the same root that finds NOTHING changed reuses the bytes
+        // verbatim (the watcher-noise case) - no re-bake.
+        scan(&mut store, Some(&affected), &HashMap::new());
+        assert!(
+            Arc::ptr_eq(&bytes_for(&store, &root), &before),
+            "an affected-but-unchanged root reuses its bytes (no re-bake)"
+        );
+
+        // A real change re-bakes (a different allocation + the new track).
+        std::fs::write(root.join("a3.wav"), wav(48_000, 48_000)).unwrap();
+        scan(&mut store, Some(&affected), &HashMap::new());
+        let changed = bytes_for(&store, &root);
+        assert!(
+            !Arc::ptr_eq(&changed, &before),
+            "a changed root re-bakes (new bytes)"
+        );
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 3);
+
+        // A loudness change on an otherwise-unchanged root re-bakes (the baked loudness
+        // column differs), and repeating with the SAME loudness reuses again.
+        let key = store
+            .snapshot()
+            .read(|r| r.catalog().audio_key(0))
+            .expect("track 0 has an audio key")
+            .0;
+        let loud: HashMap<u64, LoudnessRec> = [(
+            key,
+            LoudnessRec {
+                integrated_lufs: -9.0,
+                lra: 5.0,
+                true_peak_dbtp: -1.0,
+                plr: 8.0,
+                dr: 10.0,
+            },
+        )]
+        .into_iter()
+        .collect();
+        scan(&mut store, Some(&affected), &loud);
+        let with_loud = bytes_for(&store, &root);
+        assert!(
+            !Arc::ptr_eq(&with_loud, &changed),
+            "a loudness change on an unchanged root re-bakes"
+        );
+        scan(&mut store, Some(&affected), &loud);
+        assert!(
+            Arc::ptr_eq(&bytes_for(&store, &root), &with_loud),
+            "a repeat with the same loudness reuses again"
+        );
+
+        // A side-file-only change (a new cover/scan, SAME audio + loudness) must re-bake:
+        // the audio diff is empty, but a baked side input (the walk's side files) moved.
+        let pre_side = bytes_for(&store, &root);
+        std::fs::write(root.join("front.jpg"), b"jpeg").unwrap();
+        scan(&mut store, Some(&affected), &loud);
+        assert!(
+            !Arc::ptr_eq(&bytes_for(&store, &root), &pre_side),
+            "a side-file-only change re-bakes (the audio diff alone would wrongly reuse)"
         );
     }
 
@@ -866,6 +1089,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -885,6 +1109,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &failing,
@@ -924,6 +1149,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -942,6 +1168,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -973,6 +1200,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -991,6 +1219,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| false,
                 &persister,
@@ -1011,6 +1240,57 @@ mod tests {
         assert_eq!(store.source_bytes(), bytes_before);
     }
 
+    #[test]
+    fn a_cancelled_rescan_aborts_the_scan_and_commits_nothing() {
+        let root = tmpdir("rescan_cancel");
+        for n in 0..4 {
+            std::fs::write(root.join(format!("{n}.wav")), wav(48_000, 48_000)).unwrap();
+        }
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        // Cancel BEFORE the scan: the extractor stops at its first poll, so the scan
+        // returns an error and nothing is baked or published (the library stays empty).
+        let cancel = AtomicBool::new(true);
+        let result = store.rescan(
+            &to_scan,
+            &configured,
+            None,
+            &HashMap::new(),
+            1,
+            &target,
+            &cancel,
+            &mut |_| {},
+            &|| true,
+            &RecordingPersister::default(),
+        );
+        assert!(result.is_err(), "a cancelled scan aborts with an error");
+        assert_eq!(
+            store.snapshot().read(|r| r.catalog().track_count()),
+            0,
+            "nothing was committed"
+        );
+
+        // With the cancel cleared, the same rescan completes normally.
+        let cancel = AtomicBool::new(false);
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &cancel,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 4);
+    }
+
     // --- purge_ghosts / relink ------------------------------------------
 
     /// Scan `root` once, then delete `gone` and rescan so `gone` becomes a
@@ -1029,6 +1309,7 @@ mod tests {
                     &HashMap::new(),
                     1,
                     &target,
+                    &AtomicBool::new(false),
                     &mut |_| {},
                     &|| true,
                     &RecordingPersister::default(),
@@ -1090,6 +1371,7 @@ mod tests {
                     &HashMap::new(),
                     1,
                     &target,
+                    &AtomicBool::new(false),
                     &mut |_| {},
                     &|| true,
                     &RecordingPersister::default(),
