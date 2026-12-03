@@ -117,6 +117,10 @@ pub enum Field {
     /// title dumped in one folder. Vorbis/APE `MUSICBRAINZ_ALBUMID`, ID3
     /// `TXXX:MusicBrainz Album Id`, MP4 `----:com.apple.iTunes:MusicBrainz Album Id`.
     MusicBrainzAlbumId,
+    /// The full text of a FLAC/Ogg `CUESHEET` Vorbis comment: a cue sheet
+    /// embedded as a tag, carrying the per-track titles the binary FLAC
+    /// CUESHEET metadata block does not. Routed to `owned::Tags::cuesheet`.
+    Cuesheet,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,6 +156,19 @@ pub struct Picture {
     pub height: Option<u32>,
 }
 
+/// One audio track from a FLAC/embedded CUESHEET metadata block (RFC 9639
+/// §8.7): its track number (`1..=99`; the lead-out, numbered 170 or 255, is
+/// never represented by this type) and its start offset in samples. Carries
+/// no title — the binary block has none; a `CUESHEET` Vorbis comment (see
+/// `owned::Tags::cuesheet`) is the only source of per-track titles for an
+/// embedded cue. `Copy`, no borrows, so it is cheap to stream through
+/// [`TagSink::cue_track`] without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbeddedCueTrack {
+    pub number: u8,
+    pub start_sample: u64,
+}
+
 /// Cheap stream facts read from the container header during the same walk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct StreamFacts {
@@ -168,6 +185,11 @@ pub struct StreamFacts {
 pub trait TagSink {
     fn text(&mut self, field: Option<Field>, raw_key: &str, value: &str);
     fn picture(&mut self, pic: &Picture);
+    /// One audio track from a FLAC/embedded CUESHEET metadata block, in file
+    /// order. Default no-op: most sinks don't need per-track embedded-cue
+    /// offsets; the owned snapshot layer overrides this to collect them into
+    /// `owned::Tags::embedded_cue`.
+    fn cue_track(&mut self, _track: EmbeddedCueTrack) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
