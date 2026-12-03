@@ -1039,7 +1039,9 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     }
 
     fn loudness(&self, id: TrackId) -> Option<LoudnessRec> {
-        if self.track(id).ok()?.flags & FLAG_HAS_LOUDNESS == 0 {
+        // One row read for the flag bit, not a full `track()` decode (which resolves the
+        // title StrRef and can trigger a RATES binary search) just to test one flag.
+        if self.track_album_flags(id).ok()?.1 & FLAG_HAS_LOUDNESS == 0 {
             return None;
         }
         let mut r = [0u8; MAX_ROW];

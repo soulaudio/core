@@ -190,10 +190,20 @@ pub struct Located {
 /// [`CatalogError::Truncated`]. `None` on any other read error or invalid
 /// UTF-8.
 fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> Option<String> {
-    let mut buf = vec![0u8; 256];
+    // Stack scratch for the common case (a path/name under 256 bytes): the accessors are
+    // pure re-callable reads, so only a pathologically long value spills to the heap loop
+    // below. Saves a 256-byte heap alloc per call - twice per track on the locate/path_of
+    // hot path (playback, art, resolve_locators over the whole catalog).
+    let mut stack = [0u8; 256];
+    match f(&mut stack) {
+        Ok(n) => return core::str::from_utf8(&stack[..n]).ok().map(String::from),
+        Err(CatalogError::Truncated) => {}
+        Err(_) => return None,
+    }
+    let mut buf = vec![0u8; 512];
     loop {
         match f(&mut buf) {
-            Ok(n) => return String::from_utf8(buf[..n].to_vec()).ok(),
+            Ok(n) => return core::str::from_utf8(&buf[..n]).ok().map(String::from),
             Err(CatalogError::Truncated) => {
                 let next = (buf.len() * 2).min(64 * 1024);
                 if next == buf.len() {
