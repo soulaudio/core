@@ -175,7 +175,7 @@ pub(crate) fn segment_tables(
 
 /// The table sorted by start sample if it is non-empty, ordered and
 /// disjoint (the baker's rules, see [`Segmenter`]); else `None`.
-fn valid_segments(mut v: Vec<SegmentSpec>) -> Option<Vec<SegmentSpec>> {
+pub(crate) fn valid_segments(mut v: Vec<SegmentSpec>) -> Option<Vec<SegmentSpec>> {
     const LIMIT: u64 = soul_audio_index::layout::SEGMENT_SAMPLE_LIMIT;
     v.sort_by_key(|s| s.start_sample);
     let own = |s: &SegmentSpec| {

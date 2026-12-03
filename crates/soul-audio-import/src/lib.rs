@@ -117,6 +117,7 @@ use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
+mod cue_segment;
 pub mod genre_norm;
 mod identity;
 mod identity_codec;

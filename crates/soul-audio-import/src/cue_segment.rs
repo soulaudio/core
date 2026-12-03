@@ -1,0 +1,141 @@
+//! `CueFile` → segment table: a pure conversion of one cue sheet `FILE`'s
+//! tracks into the [`SegmentSpec`] table a [`crate::segments::Segmenter`]
+//! bakes. Gaps-appended: each track runs to the next track's `INDEX 01`, the
+//! last to the end of the file. The first segment always starts at sample 0,
+//! folding any leading / hidden (HTOA) audio before track 1's `INDEX 01`
+//! into track 1 rather than dropping it (flagged [`SEGMENT_HTOA`]).
+
+use std::path::PathBuf;
+
+use soul_audio_catalog::SEGMENT_HTOA;
+use soul_audio_playlist::cue::CueFile;
+
+use crate::segments::SegmentSpec;
+
+/// Convert one cue `FILE`'s audio tracks into a segment table at
+/// `sample_rate`, gaps-appended (each track runs to the next track's `INDEX
+/// 01`, the last to EOF). The first segment always starts at sample 0 so any
+/// leading / hidden (HTOA) audio before track 1's `INDEX 01` is folded into
+/// track 1, never dropped (and flagged [`SEGMENT_HTOA`]). Returns `None`
+/// when the file has no playable audio tracks or the resulting table is
+/// invalid (caller then keeps the file as one whole-file track).
+#[allow(dead_code)] // called from the real cue Segmenter, wired up in a later task
+pub(crate) fn file_to_segments(
+    file: &CueFile,
+    sample_rate: u32,
+    cue: Option<PathBuf>,
+) -> Option<Vec<SegmentSpec>> {
+    let ranges = file.ranges(sample_rate, None);
+    if ranges.is_empty() {
+        return None;
+    }
+    let n = ranges.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = &ranges[i];
+        let track = &file.tracks[r.track];
+        let start_sample = if i == 0 { 0 } else { r.start_frame };
+        let end_sample = if i + 1 < n {
+            ranges[i + 1].start_frame
+        } else {
+            0
+        };
+        let flags = if i == 0 && r.start_frame > 0 {
+            SEGMENT_HTOA
+        } else {
+            0
+        };
+        let title = track
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Track {:02}", track.number));
+        out.push(SegmentSpec {
+            start_sample,
+            end_sample,
+            cue_track: u8::try_from(track.number).ok()?, // >255 -> bail to whole-file
+            title,
+            performer: track.performer.clone(),
+            flags,
+            cue: cue.clone(),
+        });
+    }
+    // Reject a table a malformed sheet could produce (non-ascending starts
+    // give a zero-length middle range; duplicate TRACK numbers; etc.) so the
+    // file falls back to one whole-file track instead of baking a broken
+    // index.
+    crate::segments::valid_segments(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soul_audio_playlist::cue;
+
+    fn sheet(text: &str) -> cue::CueSheet {
+        cue::parse(text).unwrap()
+    }
+
+    #[test]
+    fn three_tracks_gaps_appended_at_44k() {
+        // 2:00 and 4:00 boundaries; 44100*120 = 5_292_000, *240 = 10_584_000
+        let s = sheet(
+            "FILE \"a.flac\" WAVE\n\
+            TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+            TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n\
+            TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 04:00:00\n",
+        );
+        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        assert_eq!(segs.len(), 3);
+        assert_eq!((segs[0].start_sample, segs[0].end_sample), (0, 5_292_000));
+        assert_eq!(
+            (segs[1].start_sample, segs[1].end_sample),
+            (5_292_000, 10_584_000)
+        );
+        assert_eq!((segs[2].start_sample, segs[2].end_sample), (10_584_000, 0)); // 0 = to EOF
+        assert_eq!(segs[0].cue_track, 1);
+        assert_eq!(segs[0].title, "One");
+    }
+
+    #[test]
+    fn htoa_folds_into_track_one_and_sets_flag() {
+        let s = sheet(
+            "FILE \"a.flac\" WAVE\n\
+            TRACK 01 AUDIO\n  INDEX 00 00:00:00\n  INDEX 01 00:02:00\n\
+            TRACK 02 AUDIO\n  INDEX 01 02:00:00\n", // t1 starts at 2s of audio
+        );
+        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        assert_eq!(
+            segs[0].start_sample, 0,
+            "leading HTOA audio folded into track 1, never dropped"
+        );
+        assert_eq!(
+            segs[0].flags & soul_audio_catalog::SEGMENT_HTOA,
+            soul_audio_catalog::SEGMENT_HTOA
+        );
+    }
+
+    #[test]
+    fn missing_title_becomes_track_nn() {
+        let s = sheet("FILE \"a.flac\" WAVE\nTRACK 01 AUDIO\n  INDEX 01 00:00:00\n");
+        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        assert_eq!(segs[0].title, "Track 01");
+    }
+
+    #[test]
+    fn no_audio_tracks_returns_none() {
+        let s = sheet("FILE \"a.bin\" BINARY\nTRACK 01 MODE1/2352\n  INDEX 01 00:00:00\n");
+        assert!(file_to_segments(&s.files[0], 44_100, None).is_none());
+    }
+
+    #[test]
+    fn boundary_math_at_48k_is_exact() {
+        // 48000/75 = 640 samples/frame; 01:00:00 = 60s*75 = 4500 frames -> 2_880_000 samples
+        let s = sheet(
+            "FILE \"a.flac\" WAVE\n\
+            TRACK 01 AUDIO\n  INDEX 01 00:00:00\n\
+            TRACK 02 AUDIO\n  INDEX 01 01:00:00\n",
+        );
+        let segs = file_to_segments(&s.files[0], 48_000, None).unwrap();
+        assert_eq!(segs[0].end_sample, 2_880_000);
+    }
+}
