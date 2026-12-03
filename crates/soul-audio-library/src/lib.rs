@@ -267,7 +267,8 @@ fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> O
 /// baked library plus the warm cache and deletions, carried back so the host
 /// can persist the cache and warn about removals.
 pub struct IncrementalBuild {
-    /// The baked, aggregated library (identical to a full [`scan_many`](Library::scan_many)).
+    /// The baked, aggregated library (like a full [`scan_many`](Library::scan_many), except a
+    /// single-file cue image is segmented into virtual tracks here but kept whole-file by `scan_many`).
     pub library: Library,
     /// The updated [`ScanCache`] per root, **parallel to the `roots`** passed in,
     /// persist it (keyed by root path) to make the next startup a warm diff.
@@ -427,8 +428,9 @@ impl Library {
     /// I/O across up to `max_threads` workers while honouring a **live** `target`
     /// (shared across all roots), the host moves `target` as CPU load changes, so a
     /// scan already in flight throttles when the machine is busy and opens back up
-    /// when it frees. Produces a library byte-identical to [`scan_many`](Self::scan_many)
-    /// for the same tree, it only changes *how much work* is done, plus the updated
+    /// when it frees. Produces a library like [`scan_many`](Self::scan_many) for the same tree
+    /// (it only changes *how much work* is done), except a single-file cue image is segmented
+    /// into virtual tracks here but kept whole-file by `scan_many`, plus the updated
     /// per-root [`ScanCache`] (persist it for a warm next startup) and the
     /// deletions detected per root (for a removal warning). A missing or short
     /// `priors` entry (`priors.get(i)` is `None`) is treated as an empty cache (a
