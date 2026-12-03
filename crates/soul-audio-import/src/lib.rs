@@ -117,6 +117,7 @@ use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{StreamFacts, Tags, read_owned};
 
 mod cover;
+pub mod genre_norm;
 mod identity;
 mod identity_codec;
 pub mod journal;
@@ -267,8 +268,9 @@ struct Interner {
     // to the display name and upgraded in place the first time an occurrence
     // carries a sort tag.
     artist_sorts: Vec<String>,
-    // Genre names have no sort variant (unlike artists), so a plain
-    // dedupe-by-name table — `genres[id]` is the display name for genre `id`.
+    // Genre names have no sort variant (unlike artists). Dedupe is keyed on the
+    // canonical matching key (see `genre_norm`) so spelling/case variants fold
+    // into one entity; `genres[id]` holds the clean display name for genre `id`.
     genre_ids: HashMap<String, u32>,
     genres: Vec<String>,
     folder_ids: HashMap<PathBuf, u32>,
@@ -307,17 +309,26 @@ impl Interner {
         id
     }
 
-    /// Intern a genre by display `name`, returning its dense id. Unlike
-    /// [`Interner::artist`] there is no sort-name variant — genres collate on
-    /// the display name itself — so this is a plain dedupe-by-name, appending to
-    /// `genres` on first sight and returning the stable id otherwise.
+    /// Intern a genre by raw tag `name`, returning its dense id. The name is
+    /// canonicalized (see [`genre_norm`]) into a matching key plus a display
+    /// name: dedupe is by the key, so variant spellings fold into one entity,
+    /// and `genres` stores the display name on first sight.
     fn genre(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.genre_ids.get(name) {
+        // Canonicalize to a (matching key, display) pair: the key dedupes so
+        // variant spellings ("Hip-Hop" / "Hip Hop" / "hiphop") fold into one
+        // entity, while the display is the clean name shown to the user.
+        // `extract_raw` already substitutes "Unknown Genre" for blank input;
+        // `canonicalize` is defensive and falls back to the same bucket.
+        let (key, display) = match genre_norm::canonicalize(name) {
+            Some(g) => (g.key, g.display),
+            None => ("unknown genre".to_owned(), "Unknown Genre".to_owned()),
+        };
+        if let Some(&id) = self.genre_ids.get(&key) {
             return id;
         }
         let id = self.genres.len() as u32;
-        self.genres.push(name.to_owned());
-        self.genre_ids.insert(name.to_owned(), id);
+        self.genres.push(display);
+        self.genre_ids.insert(key, id);
         id
     }
 
@@ -810,6 +821,44 @@ pub fn bake_input(input: &CatalogInput) -> std::io::Result<Vec<u8>> {
 /// case of [`bake_input`]. For callers that need a valid empty index without scanning.
 pub fn empty_index() -> std::io::Result<Vec<u8>> {
     bake_input(&soul_audio_index::build::CatalogInput::default())
+}
+
+#[cfg(test)]
+mod genre_interner_tests {
+    use super::*;
+
+    #[test]
+    fn genre_variants_dedupe_to_one_canonical_entity() {
+        let mut interner = Interner::default();
+        let ids: Vec<u32> = ["Hip-Hop", "Hip Hop", "hiphop", "HIP HOP"]
+            .iter()
+            .map(|g| interner.genre(g))
+            .collect();
+        assert!(ids.iter().all(|&id| id == ids[0]), "all fold to one id");
+        assert_eq!(interner.genres.len(), 1);
+        assert_eq!(interner.genres[ids[0] as usize], "Hip-Hop");
+    }
+
+    #[test]
+    fn distinct_genres_get_distinct_ids_no_fuzzy_merge() {
+        let mut interner = Interner::default();
+        let rock = interner.genre("Rock");
+        let pop = interner.genre("Pop");
+        let electronic = interner.genre("Electronic");
+        let electronica = interner.genre("Electronica");
+        assert_ne!(rock, pop);
+        assert_ne!(electronic, electronica);
+        assert_eq!(interner.genres.len(), 4);
+    }
+
+    #[test]
+    fn blank_and_literal_unknown_fold_into_one_bucket() {
+        let mut interner = Interner::default();
+        let u1 = interner.genre("Unknown Genre");
+        let u2 = interner.genre("   ");
+        assert_eq!(u1, u2);
+        assert_eq!(interner.genres[u1 as usize], "Unknown Genre");
+    }
 }
 
 #[cfg(test)]
