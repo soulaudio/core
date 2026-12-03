@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{FileStamp, ScanPhase, ScanProgress, Skips, is_supported, stamp_of};
 
@@ -55,9 +56,16 @@ pub(crate) fn walk(
     dir: &Path,
     cx: &mut WalkCtx,
     depth: usize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<()> {
-    if depth >= MAX_DEPTH || !cx.visited.insert(std::fs::canonicalize(dir)?) {
+    // A cancelled scan stops descending immediately. The resulting partial walk
+    // is safe: the caller discards the whole scan on its post-walk cancel check,
+    // so nothing partial is ever diffed into a commit.
+    if cancel.load(Ordering::Relaxed)
+        || depth >= MAX_DEPTH
+        || !cx.visited.insert(std::fs::canonicalize(dir)?)
+    {
         return Ok(());
     }
     let listing = std::fs::read_dir(dir)?;
@@ -65,6 +73,9 @@ pub(crate) fn walk(
     let mut entries: Vec<std::fs::DirEntry> = listing.filter_map(Result::ok).collect();
     entries.sort_by_cached_key(std::fs::DirEntry::path);
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let path = entry.path();
         if is_hidden(&path) {
             continue;
@@ -85,7 +96,7 @@ pub(crate) fn walk(
             }
         };
         if meta.is_dir() {
-            if let Err(e) = walk(&path, cx, depth + 1, progress) {
+            if let Err(e) = walk(&path, cx, depth + 1, cancel, progress) {
                 eprintln!("import: skipping unreadable dir {path:?}: {e}");
             }
             continue;
