@@ -164,6 +164,7 @@ pub struct Picture {
 /// embedded cue. `Copy`, no borrows, so it is cheap to stream through
 /// [`TagSink::cue_track`] without allocating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EmbeddedCueTrack {
     pub number: u8,
     pub start_sample: u64,

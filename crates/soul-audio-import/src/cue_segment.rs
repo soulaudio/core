@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use soul_audio_catalog::SEGMENT_HTOA;
 use soul_audio_playlist::cue::{self, CueFile};
-use soul_audio_tags::{EmbeddedCueTrack, Tags};
+use soul_audio_tags::EmbeddedCueTrack;
 
 use crate::RawTrack;
 use crate::segments::{SegmentSpec, Segmenter};
@@ -39,24 +39,27 @@ fn cut_cue_image(path: &Path, raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
         }
         return file_to_segments(&sheet.files[0], raw.sample_rate(), Some(cue_path));
     }
-    embedded_segments(path, raw.sample_rate())
+    embedded_segments(raw)
 }
 
 /// A sidecar-less file's segments from its own FLAC-embedded cue: offsets
 /// from the binary CUESHEET metadata block, titles from the `CUESHEET`
-/// Vorbis comment (the full-text cue) when present, else `Track NN`.
-fn embedded_segments(path: &Path, sample_rate: u32) -> Option<Vec<SegmentSpec>> {
-    let tags = read_tags(path)?;
-    let tracks = tags.embedded_cue.as_ref()?;
+/// Vorbis comment (the full-text cue) when present, else `Track NN`. Reads
+/// `raw.embedded_cue()`/`raw.cuesheet()` — threaded through from the scan's
+/// one tag read (`extract_raw`) — rather than re-opening the file: a
+/// sidecar-less file is the common case (every file on a cold import), so a
+/// second file open + tag parse here would double per-file scan cost.
+fn embedded_segments(raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
+    let tracks = raw.embedded_cue()?;
     if tracks.is_empty() {
         return None;
     }
     // If the embedded Vorbis CUESHEET *text* tag is present, it carries titles
     // AND offsets -> parse it like a sidecar (single-file) for richer metadata.
-    if let Some(text) = &tags.cuesheet
+    if let Some(text) = raw.cuesheet()
         && let Ok(sheet) = cue::parse(text)
         && sheet.files.len() == 1
-        && let Some(segs) = file_to_segments(&sheet.files[0], sample_rate, None)
+        && let Some(segs) = file_to_segments(&sheet.files[0], raw.sample_rate(), None)
     {
         return Some(segs);
     }
@@ -96,18 +99,6 @@ fn segments_from_embedded_tracks(tracks: &[EmbeddedCueTrack]) -> Option<Vec<Segm
         });
     }
     crate::segments::valid_segments(out)
-}
-
-/// Read tags from `path` for the embedded-cue fallback — the same
-/// source-opening `extract_raw` uses (via `read_meta` in `lib.rs`): a
-/// `std::fs::File` wrapped by `embedded_io_adapters::std::FromStd`. Returns
-/// `None` on any I/O or parse error, so the caller keeps the file whole; only
-/// reached for a sidecar-less file, so this re-read of the file is rare.
-fn read_tags(path: &Path) -> Option<Tags> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut src = embedded_io_adapters::std::FromStd::new(file);
-    let (tags, _facts) = soul_audio_tags::read_owned(&mut src).ok()?;
-    Some(tags)
 }
 
 /// Find a `.cue` in `audio`'s folder whose single FILE resolves to `audio`

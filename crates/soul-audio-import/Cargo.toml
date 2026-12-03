@@ -41,9 +41,10 @@ serde_json = "1"
 
 [features]
 # Persistable ScanCache (the `-ng` head enables this to serialize the cache).
-# RawTrack embeds PackedDate, so this must also turn on the catalog crate's
-# serde impl for it.
-serde = ["dep:serde", "soul-audio-catalog/serde"]
+# RawTrack embeds PackedDate and (since the embedded-cue threading) an
+# EmbeddedCueTrack list, so this must also turn on the catalog and tags
+# crates' serde impls for those.
+serde = ["dep:serde", "soul-audio-catalog/serde", "soul-audio-tags/serde"]
 
 # Scan performance signal (incremental cache + parallel extraction). Hand-rolled
 # timer, no criterion — matches the repo's other benches' minimal-dep convention.

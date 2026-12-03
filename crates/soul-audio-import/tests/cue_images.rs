@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use soul_audio_import::{ScanCache, cue_segmenter, scan_incremental_with};
 
-/// A FLAC whose tags are TITLE/ALBUM/ARTIST and whose "audio" is 8 KiB of
-/// `seed` (zero STREAMINFO MD5 → the key is the payload hash).
-fn flac(title: &str, album: &str, seed: u8, seconds: u64) -> Vec<u8> {
+/// `fLaC` + a not-last STREAMINFO block (44.1kHz/16-bit stereo, zeroed MD5)
+/// sized for `seconds` of audio — the byte-identical prefix both [`flac`] and
+/// [`flac_with_embedded_cue`] start from.
+fn flac_streaminfo(seconds: u64) -> Vec<u8> {
     let mut v = b"fLaC".to_vec();
-    v.extend_from_slice(&[0x00, 0, 0, 34]);
+    v.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
     let mut si = [0u8; 34];
     let (sr, ch, bps, total): (u32, u32, u32, u64) = (44_100, 2, 16, 44_100 * seconds);
     si[10] = (sr >> 12) as u8;
@@ -22,6 +23,13 @@ fn flac(title: &str, album: &str, seed: u8, seconds: u64) -> Vec<u8> {
     si[13] = ((((bps - 1) & 0xF) as u8) << 4) | (((total >> 32) & 0xF) as u8);
     si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
     v.extend_from_slice(&si);
+    v
+}
+
+/// A FLAC whose tags are TITLE/ALBUM/ARTIST and whose "audio" is 8 KiB of
+/// `seed` (zero STREAMINFO MD5 → the key is the payload hash).
+fn flac(title: &str, album: &str, seed: u8, seconds: u64) -> Vec<u8> {
+    let mut v = flac_streaminfo(seconds);
     let comments = vec![
         format!("TITLE={title}"),
         format!("ALBUM={album}"),
@@ -59,16 +67,7 @@ fn flac_with_embedded_cue(
     block_tracks: Option<&[(u8, u64)]>,
     lead_out_sample: u64,
 ) -> Vec<u8> {
-    let mut v = b"fLaC".to_vec();
-    v.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
-    let mut si = [0u8; 34];
-    let (sr, ch, bps, total): (u32, u32, u32, u64) = (44_100, 2, 16, 44_100 * seconds);
-    si[10] = (sr >> 12) as u8;
-    si[11] = (sr >> 4) as u8;
-    si[12] = (((sr & 0xF) as u8) << 4) | ((((ch - 1) & 7) as u8) << 1) | (((bps - 1) >> 4) as u8);
-    si[13] = ((((bps - 1) & 0xF) as u8) << 4) | (((total >> 32) & 0xF) as u8);
-    si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
-    v.extend_from_slice(&si);
+    let mut v = flac_streaminfo(seconds);
 
     let mut comments = vec![
         format!("TITLE={title}"),

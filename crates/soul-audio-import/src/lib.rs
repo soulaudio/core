@@ -114,7 +114,7 @@ use soul_audio_index::build::{
     AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
 };
 use soul_audio_tags::disc_folder::{self, DiscFolder};
-use soul_audio_tags::{StreamFacts, Tags, read_owned};
+use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
 
 mod cover;
 mod cue_decode;
@@ -556,6 +556,19 @@ pub struct RawTrack {
     has_lyrics: bool,
     /// The embedded lyrics are time-synced (LRC / SYLT).
     lyrics_synced: bool,
+    /// Audio tracks from a binary FLAC CUESHEET metadata block (`Tags::embedded_cue`),
+    /// threaded through from the scan's one tag read so the cue [`Segmenter`](segments::Segmenter)
+    /// never has to re-open and re-parse the file to try the embedded-cue
+    /// fallback. `None` when the container has no CUESHEET block at all (every
+    /// non-FLAC file, and most FLACs). `#[serde(default)]`: additive field, a
+    /// cache written before it existed deserializes to `None`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    embedded_cue: Option<Vec<EmbeddedCueTrack>>,
+    /// The raw text of an embedded `CUESHEET` Vorbis comment (`Tags::cuesheet`),
+    /// threaded through the same way as `embedded_cue`. `#[serde(default)]` for
+    /// the same cache-compatibility reason.
+    #[cfg_attr(feature = "serde", serde(default))]
+    cuesheet: Option<String>,
 }
 
 impl RawTrack {
@@ -573,6 +586,17 @@ impl RawTrack {
     #[must_use]
     pub fn duration_ms(&self) -> u32 {
         self.duration_ms
+    }
+    /// The binary FLAC CUESHEET block's track offsets, read once during the
+    /// scan's own tag parse. `None` when the container had no CUESHEET block.
+    #[must_use]
+    pub fn embedded_cue(&self) -> Option<&[EmbeddedCueTrack]> {
+        self.embedded_cue.as_deref()
+    }
+    /// The embedded `CUESHEET` Vorbis comment's raw text, if present.
+    #[must_use]
+    pub fn cuesheet(&self) -> Option<&str> {
+        self.cuesheet.as_deref()
     }
 }
 
@@ -651,6 +675,8 @@ fn extract_raw(path: &Path) -> RawTrack {
         lyrics_synced: tags.lyrics_synced,
         mbid: tags.musicbrainz_recording_id.unwrap_or_default(),
         audio_key,
+        embedded_cue: tags.embedded_cue,
+        cuesheet: tags.cuesheet,
     }
 }
 
@@ -2944,7 +2970,7 @@ mod uid_tests {
 mod serde_tests {
     use super::{
         CoverChoice, FileStamp, Ghost, Identity, MatchRule, Metadata, RawTrack, ScanCache,
-        SideMeta, TrackIdentity,
+        SideMeta, TrackIdentity, extract_raw,
     };
 
     /// The persistable cache types derive serde under the `serde` feature (the
@@ -2963,6 +2989,29 @@ mod serde_tests {
         assert_serde::<MatchRule>();
         assert_serde::<SideMeta>();
         assert_serde::<CoverChoice>();
+    }
+
+    /// `embedded_cue`/`cuesheet` are additive `RawTrack` fields (threaded
+    /// through from `Tags` to kill the embedded-cue segmenter's duplicate tag
+    /// read). A `RawTrack` serialized before they existed has neither key at
+    /// all in its JSON object; `#[serde(default)]` must still load it as
+    /// `None` rather than fail the whole scan cache.
+    #[test]
+    fn a_raw_track_json_missing_the_cue_fields_still_deserializes() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let raw = extract_raw(&data.join("tagged.flac"));
+        let mut obj = serde_json::to_value(&raw).unwrap();
+        let map = obj.as_object_mut().unwrap();
+        assert!(
+            map.remove("embedded_cue").is_some(),
+            "fixture must actually serialize the field for this to prove anything"
+        );
+        assert!(map.remove("cuesheet").is_some());
+        let back: RawTrack = serde_json::from_value(obj).unwrap();
+        assert_eq!(
+            back, raw,
+            "a pre-existing cache entry with neither key must still deserialize, as None"
+        );
     }
 
     /// Side-file header facts persist with the metadata (a warm scan from
