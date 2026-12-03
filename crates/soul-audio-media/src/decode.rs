@@ -406,6 +406,67 @@ mod tests {
         }
     }
 
+    /// All formats stay supported: the scaled fast path is JPEG-only, so a PNG (a pixel format with
+    /// no reduced-resolution decode) still decodes correctly down to a tier through the full path.
+    #[test]
+    fn decode_any_rgba_downscales_a_png_to_a_tier_through_the_full_path() {
+        let mut img = image::RgbaImage::new(512, 512);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            *p = if x < 256 {
+                image::Rgba([30, 200, 60, 255])
+            } else {
+                image::Rgba([60, 30, 200, 255])
+            };
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        match decode_any_rgba(&buf.into_inner(), "image/png", 128) {
+            Produced::Rgba { w, h, rgba } => {
+                assert_eq!(w.max(h), 128, "png downscaled to the 128px tier");
+                assert_eq!(rgba.len(), (w * h * 4) as usize);
+                let px = |cx: u32| {
+                    let i = ((h / 2 * w + cx) * 4) as usize;
+                    (rgba[i], rgba[i + 1], rgba[i + 2])
+                };
+                let (_, lg, lb) = px(w / 4);
+                let (_, rg, rb) = px(w * 3 / 4);
+                assert!(lg > lb, "left quarter green-dominant: g={lg} b={lb}");
+                assert!(rb > rg, "right quarter blue-dominant: g={rg} b={rb}");
+            }
+            Produced::Encoded { .. } => panic!("expected Rgba, got Encoded"),
+            Produced::Failed => panic!("expected Rgba, got Failed"),
+        }
+    }
+
+    /// The scaled path is gated to `source >= 2x target`, so a near-full JPEG target takes the full
+    /// decoder (no regression) and still decodes to the right size. Guards the gate.
+    #[test]
+    fn decode_any_rgba_near_full_jpeg_target_takes_the_full_path() {
+        let mut img = image::RgbImage::new(300, 300);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([20 + (x / 2) as u8, 80, 160]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        // 300 < 2*256, so the scaled path is skipped; the full decoder still downscales 300 -> 256.
+        match decode_any_rgba(&buf.into_inner(), "image/jpeg", 256) {
+            Produced::Rgba { w, h, rgba } => {
+                assert_eq!(
+                    w.max(h),
+                    256,
+                    "near-full target downscaled by the full path"
+                );
+                assert_eq!(rgba.len(), (w * h * 4) as usize);
+            }
+            Produced::Encoded { .. } => panic!("expected Rgba, got Encoded"),
+            Produced::Failed => panic!("expected Rgba, got Failed"),
+        }
+    }
+
     #[test]
     fn downscale_rgba_shrinks_the_longer_dimension_and_keeps_buffer_consistent() {
         let (w, h) = (8u32, 4u32);
