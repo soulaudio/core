@@ -41,6 +41,94 @@ fn flac(title: &str, album: &str, seed: u8, seconds: u64) -> Vec<u8> {
     v
 }
 
+/// [`flac`] plus an optional binary CUESHEET metadata block (RFC 9639 §8.7)
+/// and/or a `CUESHEET=` Vorbis comment, for the embedded-cue fallback (no
+/// sidecar `.cue`). Mirrors the block layout of
+/// `soul_audio_tags::owned::tests::cuesheet_body`/`flac_with_cuesheet_block`
+/// (128-byte zeroed MCN, zero lead-in, is-CD flag + reserved byte, 258
+/// reserved bytes, track count incl. a synthetic lead-out, then per track: a
+/// big-endian `u64` sample offset, `u8` number, 12-byte ISRC, a
+/// type/pre-emphasis/reserved byte, 13 reserved bytes, and a `u8` index-point
+/// count of `0`).
+fn flac_with_embedded_cue(
+    title: &str,
+    album: &str,
+    seed: u8,
+    seconds: u64,
+    cuesheet_comment: Option<&str>,
+    block_tracks: Option<&[(u8, u64)]>,
+    lead_out_sample: u64,
+) -> Vec<u8> {
+    let mut v = b"fLaC".to_vec();
+    v.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
+    let mut si = [0u8; 34];
+    let (sr, ch, bps, total): (u32, u32, u32, u64) = (44_100, 2, 16, 44_100 * seconds);
+    si[10] = (sr >> 12) as u8;
+    si[11] = (sr >> 4) as u8;
+    si[12] = (((sr & 0xF) as u8) << 4) | ((((ch - 1) & 7) as u8) << 1) | (((bps - 1) >> 4) as u8);
+    si[13] = ((((bps - 1) & 0xF) as u8) << 4) | (((total >> 32) & 0xF) as u8);
+    si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
+    v.extend_from_slice(&si);
+
+    let mut comments = vec![
+        format!("TITLE={title}"),
+        format!("ALBUM={album}"),
+        "ARTIST=Tester".to_owned(),
+    ];
+    if let Some(cue_text) = cuesheet_comment {
+        comments.push(format!("CUESHEET={cue_text}"));
+    }
+    let mut vc = 6u32.to_le_bytes().to_vec();
+    vc.extend_from_slice(b"vendor");
+    vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for c in &comments {
+        vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        vc.extend_from_slice(c.as_bytes());
+    }
+    let vc_is_last = block_tracks.is_none();
+    v.push(if vc_is_last { 0x84 } else { 0x04 });
+    v.extend_from_slice(&(vc.len() as u32).to_be_bytes()[1..]);
+    v.extend_from_slice(&vc);
+
+    if let Some(tracks) = block_tracks {
+        let body = cuesheet_block_body(tracks, lead_out_sample);
+        v.push(0x85); // last block, type 5 = CUESHEET
+        v.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&body);
+    }
+
+    v.extend(std::iter::repeat_n(seed, 8192));
+    v
+}
+
+/// A FLAC CUESHEET metadata block *body* (RFC 9639 §8.7) encoding `tracks`
+/// (number, start-sample) plus a synthetic lead-out (track 170) at
+/// `lead_out_sample`. See [`flac_with_embedded_cue`] for the exact byte
+/// layout this mirrors from `soul-audio-tags`' own test builder.
+fn cuesheet_block_body(tracks: &[(u8, u64)], lead_out_sample: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&[0u8; 128]); // media catalog number
+    v.extend_from_slice(&0u64.to_be_bytes()); // lead-in samples
+    v.push(0); // is-CD flag (1 bit) + 7 reserved bits
+    v.extend_from_slice(&[0u8; 258]); // reserved
+    v.push((tracks.len() + 1) as u8); // track count, incl. lead-out
+    for &(number, offset) in tracks {
+        v.extend_from_slice(&offset.to_be_bytes());
+        v.push(number);
+        v.extend_from_slice(&[0u8; 12]); // ISRC
+        v.push(0); // track type + pre-emphasis + 6 reserved bits
+        v.extend_from_slice(&[0u8; 13]); // reserved
+        v.push(0); // number of index points
+    }
+    v.extend_from_slice(&lead_out_sample.to_be_bytes());
+    v.push(170); // lead-out
+    v.extend_from_slice(&[0u8; 12]);
+    v.push(0);
+    v.extend_from_slice(&[0u8; 13]);
+    v.push(0);
+    v
+}
+
 fn root(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("import-cue-images-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
@@ -184,4 +272,113 @@ fn a_malformed_cue_leaves_a_whole_file_track() {
         "cut_cue_image returns None for an unparseable cue -> whole-file fallback"
     );
     assert!(s.input.tracks[0].segment.is_none());
+}
+
+#[test]
+fn an_embedded_cuesheet_block_without_a_sidecar_splits_the_image() {
+    let r = root("embedded-block");
+    // 2 minutes total; track 2 starts at 60s (2_646_000 samples @ 44.1k).
+    put(
+        &r,
+        "Album/Album.flac",
+        &flac_with_embedded_cue(
+            "ignored",
+            "Album",
+            1,
+            120,
+            None,
+            Some(&[(1, 0), (2, 2_646_000)]),
+            5_292_000,
+        ),
+    );
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 2, &mut |_| {}, cue_segmenter()).unwrap();
+    assert_eq!(
+        s.input
+            .tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Track 01", "Track 02"],
+        "no sidecar, no CUESHEET text comment -> titled from the binary block's track numbers"
+    );
+    assert_eq!(
+        s.input.tracks[0].duration_ms, 60_000,
+        "track 1 runs 0 -> 2_646_000 samples (60s @ 44.1k)"
+    );
+    assert_eq!(
+        s.input.tracks[1].duration_ms, 60_000,
+        "track 2 runs to EOF (120s total - 60s)"
+    );
+}
+
+#[test]
+fn an_embedded_cuesheet_tag_supplies_titles() {
+    let r = root("embedded-tag");
+    let cue_text = "FILE \"Album.flac\" WAVE\n\
+        TRACK 01 AUDIO\n  TITLE \"Intro\"\n  INDEX 01 00:00:00\n\
+        TRACK 02 AUDIO\n  TITLE \"Outro\"\n  INDEX 01 01:00:00\n";
+    put(
+        &r,
+        "Album/Album.flac",
+        &flac_with_embedded_cue(
+            "ignored",
+            "Album",
+            1,
+            120,
+            Some(cue_text),
+            Some(&[(1, 0), (2, 2_646_000)]),
+            5_292_000,
+        ),
+    );
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 2, &mut |_| {}, cue_segmenter()).unwrap();
+    assert_eq!(
+        s.input
+            .tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Intro", "Outro"],
+        "the CUESHEET Vorbis comment's titles win over the binary block's bare track numbers"
+    );
+}
+
+#[test]
+fn a_sidecar_cue_wins_over_an_embedded_cuesheet() {
+    let r = root("sidecar-wins");
+    let embedded_cue_text = "FILE \"Album.flac\" WAVE\n\
+        TRACK 01 AUDIO\n  TITLE \"Embedded One\"\n  INDEX 01 00:00:00\n\
+        TRACK 02 AUDIO\n  TITLE \"Embedded Two\"\n  INDEX 01 01:00:00\n";
+    put(
+        &r,
+        "Album/Album.flac",
+        &flac_with_embedded_cue(
+            "ignored",
+            "Album",
+            1,
+            120,
+            Some(embedded_cue_text),
+            Some(&[(1, 0), (2, 2_646_000)]),
+            5_292_000,
+        ),
+    );
+    put(
+        &r,
+        "Album/Album.cue",
+        b"FILE \"Album.flac\" WAVE\n\
+          TRACK 01 AUDIO\n  TITLE \"Sidecar One\"\n  INDEX 01 00:00:00\n\
+          TRACK 02 AUDIO\n  TITLE \"Sidecar Two\"\n  INDEX 01 01:00:00\n",
+    );
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 2, &mut |_| {}, cue_segmenter()).unwrap();
+    assert_eq!(
+        s.input
+            .tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Sidecar One", "Sidecar Two"],
+        "a sidecar .cue beside the image outranks its FLAC-embedded CUESHEET"
+    );
 }

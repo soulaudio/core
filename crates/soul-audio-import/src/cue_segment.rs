@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 
 use soul_audio_catalog::SEGMENT_HTOA;
 use soul_audio_playlist::cue::{self, CueFile};
+use soul_audio_tags::{EmbeddedCueTrack, Tags};
 
 use crate::RawTrack;
 use crate::segments::{SegmentSpec, Segmenter};
 
 /// A production segmenter: a single-file album named by a sibling `.cue`
 /// becomes virtual tracks. Multi-FILE cues (one file per track) and anything
-/// unparseable stay whole-file tracks. (Embedded-CUESHEET support is added in
-/// a later task.)
+/// unparseable stay whole-file tracks. Lacking a sidecar, a FLAC-embedded
+/// CUESHEET (binary block and/or `CUESHEET` Vorbis comment) is tried instead
+/// — the sidecar always wins when one names the file.
 #[must_use]
 pub fn cue_segmenter() -> Segmenter<'static> {
     Segmenter {
@@ -27,12 +29,85 @@ pub fn cue_segmenter() -> Segmenter<'static> {
 }
 
 fn cut_cue_image(path: &Path, raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
-    let (sheet, cue_path) = find_sidecar_cue(path)?;
-    // A single-image cue has exactly one FILE; a multi-FILE cue is per-track, not an image.
-    if sheet.files.len() != 1 {
+    // Sidecar wins. If a sidecar names this file, honor its verdict (even if
+    // it's a multi-FILE cue = not an image = None). Only try embedded when NO
+    // sidecar names it.
+    if let Some((sheet, cue_path)) = find_sidecar_cue(path) {
+        // A single-image cue has exactly one FILE; a multi-FILE cue is per-track, not an image.
+        if sheet.files.len() != 1 {
+            return None;
+        }
+        return file_to_segments(&sheet.files[0], raw.sample_rate(), Some(cue_path));
+    }
+    embedded_segments(path, raw.sample_rate())
+}
+
+/// A sidecar-less file's segments from its own FLAC-embedded cue: offsets
+/// from the binary CUESHEET metadata block, titles from the `CUESHEET`
+/// Vorbis comment (the full-text cue) when present, else `Track NN`.
+fn embedded_segments(path: &Path, sample_rate: u32) -> Option<Vec<SegmentSpec>> {
+    let tags = read_tags(path)?;
+    let tracks = tags.embedded_cue.as_ref()?;
+    if tracks.is_empty() {
         return None;
     }
-    file_to_segments(&sheet.files[0], raw.sample_rate(), Some(cue_path))
+    // If the embedded Vorbis CUESHEET *text* tag is present, it carries titles
+    // AND offsets -> parse it like a sidecar (single-file) for richer metadata.
+    if let Some(text) = &tags.cuesheet
+        && let Ok(sheet) = cue::parse(text)
+        && sheet.files.len() == 1
+        && let Some(segs) = file_to_segments(&sheet.files[0], sample_rate, None)
+    {
+        return Some(segs);
+    }
+    // Otherwise build from the binary block's sample offsets, titled "Track NN".
+    segments_from_embedded_tracks(tracks)
+}
+
+/// Build a segment table directly from the binary CUESHEET block's per-track
+/// sample offsets (already samples; no CD-frame conversion). Gaps-appended,
+/// first segment at 0 (HTOA fold), last to EOF; titles "Track NN"; cue: None.
+fn segments_from_embedded_tracks(tracks: &[EmbeddedCueTrack]) -> Option<Vec<SegmentSpec>> {
+    // Tracks come in file order from the binary block; assumed ascending by
+    // start_sample (the block's own invariant).
+    let n = tracks.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = &tracks[i];
+        let start_sample = if i == 0 { 0 } else { t.start_sample };
+        let end_sample = if i + 1 < n {
+            tracks[i + 1].start_sample
+        } else {
+            0
+        };
+        let flags = if i == 0 && t.start_sample > 0 {
+            SEGMENT_HTOA
+        } else {
+            0
+        };
+        out.push(SegmentSpec {
+            start_sample,
+            end_sample,
+            cue_track: t.number,
+            title: format!("Track {:02}", t.number),
+            performer: None,
+            flags,
+            cue: None,
+        });
+    }
+    crate::segments::valid_segments(out)
+}
+
+/// Read tags from `path` for the embedded-cue fallback — the same
+/// source-opening `extract_raw` uses (via `read_meta` in `lib.rs`): a
+/// `std::fs::File` wrapped by `embedded_io_adapters::std::FromStd`. Returns
+/// `None` on any I/O or parse error, so the caller keeps the file whole; only
+/// reached for a sidecar-less file, so this re-read of the file is rare.
+fn read_tags(path: &Path) -> Option<Tags> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut src = embedded_io_adapters::std::FromStd::new(file);
+    let (tags, _facts) = soul_audio_tags::read_owned(&mut src).ok()?;
+    Some(tags)
 }
 
 /// Find a `.cue` in `audio`'s folder whose single FILE resolves to `audio`
