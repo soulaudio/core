@@ -75,7 +75,10 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
 7. **Local directories persist as local `.soulidx` caches** (dogfood the format,
    avoid re-scanning big libraries; re-bake on change — a warm rescan with no
    changes opens no file; incremental index *segments* are a reserved seam, the
-   `DELTA` section tag).
+   `DELTA` section tag). A single-file album with a cue sheet (sidecar `.cue`
+   or FLAC-embedded CUESHEET) is scanned into **virtual tracks** via
+   `scan_incremental_*_with(cue_segmenter())`; the default `scan_incremental*`
+   entry points keep it whole-file.
 8. **Tauri is a desktop app, never a website. Local is in-process** (Tauri IPC →
    library → file; audio direct). **No local HTTP server** (Tauri + local-first
    both call it an anti-pattern: latency, an open port, attack surface).

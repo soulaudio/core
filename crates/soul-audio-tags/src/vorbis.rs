@@ -8,7 +8,10 @@
 //! VORBIS_COMMENT / PICTURE blocks.
 
 use crate::util::{discard, read_exact, utf8_prefix};
-use crate::{DataEncoding, Field, MimeType, Picture, PictureKind, StreamFacts, TagError, TagSink};
+use crate::{
+    DataEncoding, EmbeddedCueTrack, Field, MimeType, Picture, PictureKind, StreamFacts, TagError,
+    TagSink,
+};
 use embedded_io::SeekFrom;
 use soul_audio_core::SeekSource;
 
@@ -42,6 +45,8 @@ pub fn map_vorbis_key(key: &str) -> Option<Field> {
         Some(Field::Genre)
     } else if key.eq_ignore_ascii_case("COMPOSER") {
         Some(Field::Composer)
+    } else if key.eq_ignore_ascii_case("CUESHEET") {
+        Some(Field::Cuesheet)
     } else {
         // ReplayGain / R128 keys (REPLAYGAIN_*, R128_*) and the MusicBrainz
         // recording id (MUSICBRAINZ_TRACKID) share one mapping across all
@@ -171,6 +176,124 @@ fn read_streaminfo<S: SeekSource>(
     let md5: [u8; 16] = buf[8..24].try_into().expect("16 bytes");
     facts.flac_md5 = (md5 != [0u8; 16]).then_some(md5);
     Ok(())
+}
+
+/// RFC 9639 §8.7 CUESHEET header size, summing (in bytes): 128 media catalog
+/// number, 8 lead-in samples, 1 for the is-CD flag plus 7 reserved bits
+/// (byte-aligned), 258 reserved, 1 track count.
+const CUESHEET_HEADER_LEN: u32 = 128 + 8 + 1 + 258 + 1;
+
+/// Fixed portion of one CUESHEET track entry, excluding its index points,
+/// summing (in bytes): 8 track offset, 1 track number, 12 ISRC, 1 for the
+/// track type plus pre-emphasis flag plus 6 reserved bits (byte-aligned), 13
+/// reserved, 1 index-point count.
+const CUESHEET_TRACK_FIXED_LEN: u32 = 8 + 1 + 12 + 1 + 13 + 1;
+
+/// One CUESHEET index point: 8 (offset) + 1 (index number) + 3 (reserved) bytes.
+const CUESHEET_INDEX_POINT_LEN: u32 = 8 + 1 + 3;
+
+/// Audio tracks are numbered `1..=99` (RFC 9639 §8.7); the lead-out (170 or
+/// 255) and anything else is excluded from `embedded_cue`, so this is the most
+/// an honest block can ever report.
+const MAX_AUDIO_TRACKS: usize = 99;
+
+/// Read a FLAC CUESHEET metadata block body (RFC 9639 §8.7) and report each
+/// audio track (number `1..=99`) to `sink.cue_track`, in file order. The
+/// lead-out track (number 170 or 255) and any other non-audio track number is
+/// excluded.
+///
+/// Defensive by design: the whole block is parsed into a fixed-size stack
+/// buffer first, and `sink.cue_track` is only called once every declared
+/// track (and its index points) has been walked **without** running past the
+/// block's own declared `body_len`. On a truncated/garbage block — a header
+/// that doesn't fit, a track or index-point count the declared length can't
+/// back, or a short underlying read — nothing is reported at all (never a
+/// partial list), the cursor position is irrelevant (the caller re-syncs to
+/// `body_len` regardless), and the rest of the file's tags are unaffected.
+fn read_cuesheet<S: SeekSource>(
+    src: &mut S,
+    body_len: u32,
+    sink: &mut impl TagSink,
+) -> Result<(), TagError> {
+    let mut tracks = [EmbeddedCueTrack {
+        number: 0,
+        start_sample: 0,
+    }; MAX_AUDIO_TRACKS];
+    let n = parse_cuesheet_tracks(src, body_len, &mut tracks).unwrap_or(0);
+    for t in &tracks[..n] {
+        sink.cue_track(*t);
+    }
+    Ok(())
+}
+
+/// The actual CUESHEET body walk; see [`read_cuesheet`]. Returns `None` on any
+/// short read or length inconsistency (nothing should be reported); otherwise
+/// `Some(count)` of audio tracks written into the front of `tracks`.
+fn parse_cuesheet_tracks<S: SeekSource>(
+    src: &mut S,
+    body_len: u32,
+    tracks: &mut [EmbeddedCueTrack; MAX_AUDIO_TRACKS],
+) -> Option<usize> {
+    if body_len < CUESHEET_HEADER_LEN {
+        return None;
+    }
+    let mut budget = i64::from(body_len) - i64::from(CUESHEET_HEADER_LEN);
+
+    // 128-byte media catalog number + 8-byte lead-in sample count: ignored.
+    src.seek(SeekFrom::Current(136)).ok()?;
+    // is-CD flag (1 bit) + 7 reserved bits, one byte: ignored.
+    let mut byte = [0u8; 1];
+    read_exact(src, &mut byte).ok()?;
+    // 258 reserved bytes.
+    src.seek(SeekFrom::Current(258)).ok()?;
+    // Track count, including the lead-out.
+    read_exact(src, &mut byte).ok()?;
+    let track_count = byte[0];
+
+    let mut n = 0usize;
+    for _ in 0..track_count {
+        if budget < i64::from(CUESHEET_TRACK_FIXED_LEN) {
+            return None;
+        }
+        budget -= i64::from(CUESHEET_TRACK_FIXED_LEN);
+
+        let mut off_buf = [0u8; 8];
+        read_exact(src, &mut off_buf).ok()?;
+        let start_sample = u64::from_be_bytes(off_buf);
+
+        let mut num_buf = [0u8; 1];
+        read_exact(src, &mut num_buf).ok()?;
+        let number = num_buf[0];
+
+        // 12-byte ISRC + 1 byte (track type + pre-emphasis + 6 reserved bits)
+        // + 13 reserved bytes = 26 bytes: ignored.
+        src.seek(SeekFrom::Current(26)).ok()?;
+
+        let mut idx_buf = [0u8; 1];
+        read_exact(src, &mut idx_buf).ok()?;
+        let index_points = i64::from(idx_buf[0]);
+        let index_points_len = index_points * i64::from(CUESHEET_INDEX_POINT_LEN);
+        if budget < index_points_len {
+            return None;
+        }
+        budget -= index_points_len;
+        src.seek(SeekFrom::Current(index_points_len)).ok()?;
+
+        if (1..=99).contains(&number) {
+            // More audio-numbered entries than RFC 9639 allows for (every
+            // number is unique in 1..=99): the block is inconsistent, not
+            // just long — bail rather than overflow the fixed buffer.
+            let slot = tracks.get_mut(n)?;
+            *slot = EmbeddedCueTrack {
+                number,
+                start_sample,
+            };
+            n += 1;
+        }
+        // Number 170/255 (lead-out) or anything else: excluded, not stored.
+    }
+
+    Some(n)
 }
 
 fn mime_kind(bytes: &[u8]) -> MimeType {
@@ -356,6 +479,7 @@ pub fn read_flac<S: SeekSource>(
         match block_type {
             0 => read_streaminfo(src, body_len, &mut facts)?,
             4 => read_comment_vector(src, body_len, scratch, sink)?,
+            5 => read_cuesheet(src, body_len, sink)?,
             6 => read_picture(src, sink)?,
             _ => {}
         }
@@ -448,6 +572,7 @@ mod tests {
     struct Collect {
         fields: Vec<(Option<Field>, String, String)>,
         pics: Vec<Picture>,
+        cue_tracks: Vec<EmbeddedCueTrack>,
     }
     impl crate::TagSink for Collect {
         fn text(&mut self, f: Option<Field>, k: &str, val: &str) {
@@ -456,6 +581,140 @@ mod tests {
         fn picture(&mut self, p: &Picture) {
             self.pics.push(*p);
         }
+        fn cue_track(&mut self, t: EmbeddedCueTrack) {
+            self.cue_tracks.push(t);
+        }
+    }
+
+    /// Build an RFC 9639 §8.7 CUESHEET metadata block *body*: a zeroed
+    /// 128-byte MCN, zero lead-in, the is-CD flag + reserved byte, 258
+    /// reserved bytes, then one entry per `tracks` (0 index points each),
+    /// followed by a synthetic lead-out track (number 170, `lead_out_sample`,
+    /// 0 index points). Mirrors the Task 4 fixture in `owned.rs`'s own tests
+    /// (not reusable across modules — that helper is private).
+    fn cuesheet_body(tracks: &[(u8, u64)], lead_out_sample: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[0u8; 128]);
+        v.extend_from_slice(&0u64.to_be_bytes());
+        v.push(0);
+        v.extend_from_slice(&[0u8; 258]);
+        v.push((tracks.len() + 1) as u8);
+        for &(number, offset) in tracks {
+            v.extend_from_slice(&offset.to_be_bytes());
+            v.push(number);
+            v.extend_from_slice(&[0u8; 12]);
+            v.push(0);
+            v.extend_from_slice(&[0u8; 13]);
+            v.push(0);
+        }
+        v.extend_from_slice(&lead_out_sample.to_be_bytes());
+        v.push(170);
+        v.extend_from_slice(&[0u8; 12]);
+        v.push(0);
+        v.extend_from_slice(&[0u8; 13]);
+        v.push(0);
+        v
+    }
+
+    #[test]
+    fn flac_cuesheet_block_reports_audio_tracks_not_the_lead_out() {
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
+        v.extend_from_slice(&[0u8; 34]);
+        let body = cuesheet_body(&[(1, 0), (2, 2_646_000)], 3_000_000);
+        v.push(0x85); // last, type 5 = CUESHEET
+        v.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&body);
+
+        let mut src = SliceSource::new(&v);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_flac(&mut src, &mut scratch, &mut c).unwrap();
+
+        assert_eq!(
+            c.cue_tracks,
+            vec![
+                EmbeddedCueTrack {
+                    number: 1,
+                    start_sample: 0
+                },
+                EmbeddedCueTrack {
+                    number: 2,
+                    start_sample: 2_646_000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_truncated_cuesheet_block_reports_no_tracks_and_does_not_desync_the_walk() {
+        // The block declares a body far too short for even its own fixed
+        // header (396 bytes) — e.g. a file edited/cut mid-metadata. This must
+        // not panic, must report zero cue tracks, and the VORBIS_COMMENT that
+        // follows must still read cleanly (the outer loop re-syncs to the
+        // block's declared — short — length regardless of what the handler
+        // consumed).
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
+        v.extend_from_slice(&[0u8; 34]);
+        let garbage = [0xAAu8; 40]; // far short of the 396-byte header
+        v.push(0x05); // not last, type 5 = CUESHEET
+        v.extend_from_slice(&(garbage.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&garbage);
+        let vc = comment_body(&["TITLE=Still Here"]);
+        v.push(0x84); // last, type 4 = VORBIS_COMMENT
+        v.extend_from_slice(&(vc.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&vc);
+
+        let mut src = SliceSource::new(&v);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_flac(&mut src, &mut scratch, &mut c).unwrap();
+
+        assert!(
+            c.cue_tracks.is_empty(),
+            "a truncated block yields no tracks"
+        );
+        assert!(
+            c.fields
+                .iter()
+                .any(|(_, k, v)| k == "TITLE" && v == "Still Here"),
+            "the walk must re-sync past the bad CUESHEET block: {:?}",
+            c.fields
+        );
+    }
+
+    #[test]
+    fn a_cuesheet_block_with_an_impossible_index_point_count_reports_no_tracks() {
+        // A single track claims 100 index points (1200 bytes) but the block's
+        // declared body_len has no room for them — internally inconsistent,
+        // must degrade to zero tracks rather than reading past the block.
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x00, 0, 0, 34]);
+        v.extend_from_slice(&[0u8; 34]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0u8; 128]);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&[0u8; 258]);
+        body.push(1); // track count: 1 (no lead-out even listed — still short)
+        body.extend_from_slice(&0u64.to_be_bytes()); // offset
+        body.push(1); // track number
+        body.extend_from_slice(&[0u8; 12]); // ISRC
+        body.push(0);
+        body.extend_from_slice(&[0u8; 13]);
+        body.push(100); // claims 100 index points: needs 1200 more bytes
+
+        v.push(0x85); // last, type 5 = CUESHEET
+        v.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&body);
+
+        let mut src = SliceSource::new(&v);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_flac(&mut src, &mut scratch, &mut c).unwrap();
+        assert!(c.cue_tracks.is_empty());
     }
 
     #[test]
