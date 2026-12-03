@@ -1666,6 +1666,31 @@ pub fn scan_incremental_throttled(
     )
 }
 
+/// As [`scan_incremental_throttled`], but with a caller-supplied [`Segmenter`]
+/// (e.g. [`cue_segmenter`]) so a single-file cue image becomes virtual tracks.
+/// `scan_incremental_throttled` keeps `Segmenter::NONE` (whole-file) for callers
+/// that do not want segmentation.
+pub fn scan_incremental_throttled_with(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+    segmenter: Segmenter<'_>,
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        None,
+        segmenter,
+    )
+}
+
 /// Like [`scan_incremental_throttled`], but STREAMING a fresh import: for a COLD folder
 /// (no prior identity) it extracts in walk-order batches and, after each batch, bakes a
 /// preview `.soulidx` of the tracks indexed SO FAR and hands the bytes to `on_partial`, so

@@ -6,8 +6,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use soul_audio_import::{ScanCache, cue_segmenter, scan_incremental_with};
+use soul_audio_import::{
+    ScanCache, cue_segmenter, scan_incremental_throttled, scan_incremental_throttled_with,
+    scan_incremental_with,
+};
 
 /// `fLaC` + a not-last STREAMINFO block (44.1kHz/16-bit stereo, zeroed MD5)
 /// sized for `seconds` of audio — the byte-identical prefix both [`flac`] and
@@ -340,6 +344,49 @@ fn an_embedded_cuesheet_tag_supplies_titles() {
             .collect::<Vec<_>>(),
         ["Intro", "Outro"],
         "the CUESHEET Vorbis comment's titles win over the binary block's bare track numbers"
+    );
+}
+
+#[test]
+fn the_throttled_entry_segments_with_a_supplied_segmenter() {
+    let r = root("throttled-with");
+    put(&r, "Album/Album.flac", &flac("ignored", "Album", 1, 300));
+    put(
+        &r,
+        "Album/Album.cue",
+        b"FILE \"Album.flac\" WAVE\n\
+          TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+          TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n\
+          TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 04:00:00\n",
+    );
+    let target = AtomicUsize::new(1);
+    let cancel = AtomicBool::new(false);
+    let prior = ScanCache::default();
+
+    // WITH a real segmenter -> virtual tracks:
+    let out = scan_incremental_throttled_with(
+        &r,
+        &prior,
+        1,
+        &target,
+        &cancel,
+        &mut |_| {},
+        cue_segmenter(),
+    )
+    .unwrap();
+    assert_eq!(
+        out.input.tracks.len(),
+        3,
+        "throttled_with + cue_segmenter splits the image"
+    );
+
+    // WITHOUT (plain throttled, Segmenter::NONE) -> one whole-file track:
+    let out_none =
+        scan_incremental_throttled(&r, &prior, 1, &target, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(
+        out_none.input.tracks.len(),
+        1,
+        "plain throttled keeps the image whole"
     );
 }
 
