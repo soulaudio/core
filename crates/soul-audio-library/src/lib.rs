@@ -298,8 +298,10 @@ pub struct RootScan {
     /// OR the prior bytes reused verbatim when nothing in this root changed (see
     /// [`scan_many_incremental_reusing`](Library::scan_many_incremental_reusing)).
     pub bytes: IndexBlob,
-    /// Fingerprint of the loudness this bake stamped (audio-key -> metrics). Carried so the
-    /// next warm rescan can tell the applied loudness is unchanged and reuse `bytes`.
+    /// Combined fingerprint of the two bake inputs the audio diff does NOT prove unchanged:
+    /// the stamped loudness (audio-key -> metrics) and the walk's side files (covers / scans
+    /// / cue sheets). Carried so the next warm rescan can tell both are unchanged and reuse
+    /// `bytes`. (The field name is historical; it covers loudness AND sides.)
     pub loudness_hash: u64,
     /// Files present in the prior cache but gone from disk, sorted.
     pub removed: Vec<PathBuf>,
@@ -489,15 +491,18 @@ impl Library {
                     }
                 }
             }
-            // Fingerprint the stamped loudness (over the now-final input) so this bake and
-            // the next warm rescan can tell the applied loudness is unchanged.
-            let loudness_hash = loudness_fingerprint(
+            // Combined bake fingerprint: the stamped loudness folded with the walk's
+            // side-file hash. The audio diff alone misses a side-file-only change (a new
+            // booklet scan, a retouched cover, an edited cue), which still moves the bake, so
+            // reuse requires both this fingerprint and the empty diff to agree.
+            let loudness_hash = (loudness_fingerprint(
                 outcome
                     .input
                     .tracks
                     .iter()
                     .map(|t| (t.audio_key, t.loudness)),
-            );
+            ) ^ outcome.side_hash)
+                .wrapping_mul(0x0000_0100_0000_01b3);
             // Nothing in the root changed: no file touched, no identity reconciled, no
             // journal read -> the input is byte-identical to the prior bake's input.
             let unchanged = outcome.added.is_empty()

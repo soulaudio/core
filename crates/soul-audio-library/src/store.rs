@@ -32,9 +32,10 @@ struct SourceState {
     source_uid: u64,
     cache: ScanCache,
     bytes: Option<IndexBlob>,
-    /// Fingerprint of the loudness the current `bytes` were baked with (0 = unknown). A
-    /// later warm rescan that changes nothing and whose stamped loudness matches this reuses
-    /// `bytes` instead of re-baking. In-memory only: a fresh process re-bakes once.
+    /// Combined fingerprint of the current `bytes`' loudness AND side files (covers / scans /
+    /// cue sheets); 0 = unknown. A later warm rescan that changes nothing and whose loudness
+    /// and side files both match this reuses `bytes` instead of re-baking. In-memory only: a
+    /// fresh process re-bakes once.
     loudness_hash: u64,
     /// Whether these bytes are part of the published snapshot. Set by the
     /// write methods (`rescan`/`relink`, later tasks) and read by
@@ -1044,6 +1045,16 @@ mod tests {
         assert!(
             Arc::ptr_eq(&bytes_for(&store, &root), &with_loud),
             "a repeat with the same loudness reuses again"
+        );
+
+        // A side-file-only change (a new cover/scan, SAME audio + loudness) must re-bake:
+        // the audio diff is empty, but a baked side input (the walk's side files) moved.
+        let pre_side = bytes_for(&store, &root);
+        std::fs::write(root.join("front.jpg"), b"jpeg").unwrap();
+        scan(&mut store, Some(&affected), &loud);
+        assert!(
+            !Arc::ptr_eq(&bytes_for(&store, &root), &pre_side),
+            "a side-file-only change re-bakes (the audio diff alone would wrongly reuse)"
         );
     }
 

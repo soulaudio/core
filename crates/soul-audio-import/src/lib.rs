@@ -873,6 +873,27 @@ pub struct FileStamp {
     pub size: u64,
 }
 
+/// Fingerprint of the walk's side (non-audio) files - each path + its stamp, in walk order.
+/// A changed/added/removed cover, scan, or cue sheet moves this even though no audio file
+/// changed, so a warm-rescan bytes-reuse can tell the bake's side inputs are unchanged.
+fn hash_side_files(side: &[(PathBuf, FileStamp)]) -> u64 {
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x0000_0100_0000_01b3) // FNV-1a prime
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for (path, stamp) in side {
+        for b in path.to_string_lossy().bytes() {
+            h = mix(h, u64::from(b));
+        }
+        h = mix(h, 0);
+        h = mix(h, stamp.mtime_ns as u64);
+        h = mix(h, (stamp.mtime_ns >> 64) as u64);
+        h = mix(h, stamp.size);
+    }
+    h
+}
+
 fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
     let mtime_ns = meta
         .modified()
@@ -1337,6 +1358,11 @@ pub struct ScanOutcome {
     /// (empty = no cover). Bytes are not read: pass this to [`load_covers`],
     /// which takes the first candidate that can be read.
     pub covers: Vec<Vec<CoverChoice>>,
+    /// Fingerprint of the non-audio (side) files the walk saw: path + stamp of every
+    /// cover / booklet scan / cue sheet. Side files feed the bake (cover art ids, scan
+    /// sides, cue segments) WITHOUT re-extracting an audio file, so the audio diff alone
+    /// does not catch a side-file change - a warm-rescan bytes-reuse must also compare this.
+    pub side_hash: u64,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -2236,6 +2262,7 @@ fn scan_incremental_inner(
     }
     input.journal = id.moves_log.iter().cloned().collect();
 
+    let side_hash = hash_side_files(&walked.side);
     Ok(ScanOutcome {
         input,
         cache: ScanCache {
@@ -2254,6 +2281,7 @@ fn scan_incremental_inner(
         journal_mark,
         stats,
         covers,
+        side_hash,
     })
 }
 
