@@ -2541,7 +2541,6 @@ version = "0.1.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
- "soul-audio-catalog",
 ]
 
 [[package]]
