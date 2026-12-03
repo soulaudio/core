@@ -1,16 +1,82 @@
-//! `CueFile` → segment table: a pure conversion of one cue sheet `FILE`'s
-//! tracks into the [`SegmentSpec`] table a [`crate::segments::Segmenter`]
-//! bakes. Gaps-appended: each track runs to the next track's `INDEX 01`, the
-//! last to the end of the file. The first segment always starts at sample 0,
-//! folding any leading / hidden (HTOA) audio before track 1's `INDEX 01`
-//! into track 1 rather than dropping it (flagged [`SEGMENT_HTOA`]).
+//! External `.cue` sidecar discovery and the production cue [`Segmenter`]
+//! ([`cue_segmenter`]), plus the pure `CueFile` → segment table conversion
+//! ([`file_to_segments`]) it bakes from. Gaps-appended: each track runs to
+//! the next track's `INDEX 01`, the last to the end of the file. The first
+//! segment always starts at sample 0, folding any leading / hidden (HTOA)
+//! audio before track 1's `INDEX 01` into track 1 rather than dropping it
+//! (flagged [`SEGMENT_HTOA`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use soul_audio_catalog::SEGMENT_HTOA;
-use soul_audio_playlist::cue::CueFile;
+use soul_audio_playlist::cue::{self, CueFile};
 
-use crate::segments::SegmentSpec;
+use crate::RawTrack;
+use crate::segments::{SegmentSpec, Segmenter};
+
+/// A production segmenter: a single-file album named by a sibling `.cue`
+/// becomes virtual tracks. Multi-FILE cues (one file per track) and anything
+/// unparseable stay whole-file tracks. (Embedded-CUESHEET support is added in
+/// a later task.)
+#[must_use]
+pub fn cue_segmenter() -> Segmenter<'static> {
+    Segmenter {
+        id: "cue/1",
+        cut: &cut_cue_image,
+    }
+}
+
+fn cut_cue_image(path: &Path, raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
+    let (sheet, cue_path) = find_sidecar_cue(path)?;
+    // A single-image cue has exactly one FILE; a multi-FILE cue is per-track, not an image.
+    if sheet.files.len() != 1 {
+        return None;
+    }
+    file_to_segments(&sheet.files[0], raw.sample_rate(), Some(cue_path))
+}
+
+/// Find a `.cue` in `audio`'s folder whose single FILE resolves to `audio`
+/// (exact name, else same basename/different extension). As a last resort,
+/// when the folder holds exactly one `.cue`, accept that cue (handles a cue
+/// renamed independently of its image).
+fn find_sidecar_cue(audio: &Path) -> Option<(cue::CueSheet, PathBuf)> {
+    let dir = audio.parent()?;
+    let audio_name = audio.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let audio_stem = audio.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let mut cues: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")))
+        .collect();
+    cues.sort();
+    // First: a cue naming this file (by full name or by stem).
+    for cue_path in &cues {
+        let Ok(bytes) = std::fs::read(cue_path) else {
+            continue;
+        };
+        let Ok(sheet) = cue::parse(&crate::cue_decode::decode_cue_bytes(&bytes)) else {
+            continue;
+        };
+        let names_this = sheet.files.iter().any(|f| {
+            let n = f.name.to_ascii_lowercase();
+            n == audio_name
+                || Path::new(&n)
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().to_ascii_lowercase() == audio_stem)
+        });
+        if names_this {
+            return Some((sheet, cue_path.clone()));
+        }
+    }
+    // Last resort: exactly one cue in the folder, accept it (handles renamed images).
+    if let [only] = cues.as_slice() {
+        let bytes = std::fs::read(only).ok()?;
+        let sheet = cue::parse(&crate::cue_decode::decode_cue_bytes(&bytes)).ok()?;
+        return Some((sheet, only.clone()));
+    }
+    None
+}
 
 /// Convert one cue `FILE`'s audio tracks into a segment table at
 /// `sample_rate`, gaps-appended (each track runs to the next track's `INDEX
@@ -19,7 +85,6 @@ use crate::segments::SegmentSpec;
 /// track 1, never dropped (and flagged [`SEGMENT_HTOA`]). Returns `None`
 /// when the file has no playable audio tracks or the resulting table is
 /// invalid (caller then keeps the file as one whole-file track).
-#[allow(dead_code)] // called from the real cue Segmenter, wired up in a later task
 pub(crate) fn file_to_segments(
     file: &CueFile,
     sample_rate: u32,

@@ -129,6 +129,7 @@ mod sidefiles;
 mod walk;
 
 pub use cover::CoverChoice;
+pub use cue_segment::cue_segmenter;
 pub use identity::{FORMAT_CHANGE_TOLERANCE_MS, MatchRule};
 pub use identity_codec::{IDENTITY_MAGIC, IdentityDecodeError};
 pub use keys::{KIND_FLAC_MD5, content_key};
