@@ -134,6 +134,40 @@ fn a_cue_whose_file_line_has_the_wrong_extension_still_matches() {
 }
 
 #[test]
+fn an_unrelated_audio_file_beside_a_cue_image_stays_whole_file() {
+    let r = root("unrelated");
+    put(&r, "Album/Album.flac", &flac("ignored", "Album", 1, 300));
+    put(
+        &r,
+        "Album/Album.cue",
+        b"FILE \"Album.flac\" WAVE\n\
+          TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+          TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n\
+          TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 04:00:00\n",
+    );
+    // Bonus.flac is not named by the cue at all; the last-resort lone-cue
+    // branch must not grab it just because it's the folder's only `.cue`.
+    put(&r, "Album/Bonus.flac", &flac("Bonus", "Album", 2, 3));
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 2, &mut |_| {}, cue_segmenter()).unwrap();
+    let titles: Vec<&str> = s.input.tracks.iter().map(|t| t.title.as_str()).collect();
+    assert!(
+        titles.contains(&"One") && titles.contains(&"Two") && titles.contains(&"Three"),
+        "Album.flac still splits into its virtual tracks: {titles:?}"
+    );
+    let bonus = s
+        .input
+        .tracks
+        .iter()
+        .find(|t| t.title == "Bonus")
+        .expect("Bonus.flac stays a whole-file track named by its own tag");
+    assert!(
+        bonus.segment.is_none(),
+        "Bonus.flac must not be segmented with Album's cue boundaries"
+    );
+}
+
+#[test]
 fn a_malformed_cue_leaves_a_whole_file_track() {
     let r = root("malformed");
     put(&r, "Album/Album.flac", &flac("Whole", "Album", 1, 300));

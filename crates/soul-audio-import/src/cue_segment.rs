@@ -37,8 +37,9 @@ fn cut_cue_image(path: &Path, raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
 
 /// Find a `.cue` in `audio`'s folder whose single FILE resolves to `audio`
 /// (exact name, else same basename/different extension). As a last resort,
-/// when the folder holds exactly one `.cue`, accept that cue (handles a cue
-/// renamed independently of its image).
+/// when the folder holds exactly one `.cue` AND `audio` is the folder's only
+/// audio file, accept that cue (handles a cue renamed independently of its
+/// image, without mis-segmenting an unrelated audio file sharing the folder).
 fn find_sidecar_cue(audio: &Path) -> Option<(cue::CueSheet, PathBuf)> {
     let dir = audio.parent()?;
     let audio_name = audio.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -69,11 +70,27 @@ fn find_sidecar_cue(audio: &Path) -> Option<(cue::CueSheet, PathBuf)> {
             return Some((sheet, cue_path.clone()));
         }
     }
-    // Last resort: exactly one cue in the folder, accept it (handles renamed images).
+    // Last resort: exactly one cue in the folder AND this audio file is the
+    // folder's only audio file, accept it (handles renamed images). When
+    // other audio files also live in the folder, a name/stem miss means the
+    // cue genuinely belongs to a different file (or none), so don't guess.
     if let [only] = cues.as_slice() {
-        let bytes = std::fs::read(only).ok()?;
-        let sheet = cue::parse(&crate::cue_decode::decode_cue_bytes(&bytes)).ok()?;
-        return Some((sheet, only.clone()));
+        let is_sole_audio_file = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(soul_audio_tags::side::is_audio_name)
+            })
+            .count()
+            == 1;
+        if is_sole_audio_file {
+            let bytes = std::fs::read(only).ok()?;
+            let sheet = cue::parse(&crate::cue_decode::decode_cue_bytes(&bytes)).ok()?;
+            return Some((sheet, only.clone()));
+        }
     }
     None
 }

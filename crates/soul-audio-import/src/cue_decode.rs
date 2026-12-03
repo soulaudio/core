@@ -7,7 +7,6 @@
 /// UTF-8 (with or without BOM), Windows-1252/Latin-1, or Shift-JIS. Strip a
 /// UTF-8 BOM, try strict UTF-8, else sniff with `chardetng` and decode via
 /// `encoding_rs`. Lossy as a last resort so parsing always proceeds.
-#[allow(dead_code)] // called from the real cue Segmenter, wired up in a later task
 pub(crate) fn decode_cue_bytes(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if let Ok(s) = core::str::from_utf8(bytes) {
