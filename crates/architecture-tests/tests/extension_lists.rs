@@ -1,29 +1,24 @@
-//! Fitness function: the crates that **decide which files a user sees** must
+//! Fitness function: the crate that **decides which files a user sees** must
 //! accept every format this workspace decodes.
 //!
-//! Two crates maintain a hand-written extension list:
+//! `soul-audio-import` maintains a hand-written extension list: what goes
+//! into a baked catalog.
 //!
-//! * `soul-audio-import` — what goes into a baked catalog;
-//! * `soul-audio-service` — what the desktop player's library scan lists.
-//!
-//! Neither is derived from the decoders, so both drift silently, and the
+//! It is not derived from the decoders, so it can drift silently, and the
 //! symptom is the worst kind: a file that decodes perfectly is simply **not
 //! there**. No error, nothing in a log — the album just doesn't exist as far as
 //! the user can tell.
 //!
-//! It had drifted. The service's list carried nine extensions while the
-//! importer's carried eighteen, so a WavPack, AIFF, CAF or Matroska library
-//! scanned to nothing in the player while indexing happily in the importer.
-//! Both lists also omitted `aifc` — AIFF-C, the variant that carries `sowt`,
-//! `fl32`/`fl64` and `ulaw`/`alaw` — despite five committed `.aifc` fixtures
-//! and a decoder that has always handled them.
+//! It had drifted before: the importer's list once omitted `aifc` — AIFF-C,
+//! the variant that carries `sowt`, `fl32`/`fl64` and `ulaw`/`alaw` — despite
+//! five committed `.aifc` fixtures and a decoder that has always handled them.
 //!
 //! # The source of truth
 //!
 //! The **committed fixtures**. If this workspace ships an audio fixture of some
 //! format, it decodes that format on purpose, and a scanner that skips its
 //! extension is wrong. That makes the gate self-maintaining: adding a fixture
-//! for a newly supported container fails here until both lists name it, which
+//! for a newly supported container fails here until the list names it, which
 //! is exactly the reminder that was missing.
 //!
 //! Non-audio files in those directories (reference PCM, conformance vectors,
@@ -32,14 +27,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The two lists under test: (crate path, source file, const name).
-const LISTS: &[(&str, &str)] = &[
-    ("soul-audio-import", "crates/soul-audio-import/src/lib.rs"),
-    (
-        "soul-audio-service",
-        "crates/soul-audio-service/src/library.rs",
-    ),
-];
+/// The list under test: (crate path, source file).
+const LISTS: &[(&str, &str)] = &[("soul-audio-import", "crates/soul-audio-import/src/lib.rs")];
 
 /// Extensions in the fixture directories that are **not** audio containers we
 /// scan for: reference decodes, conformance vectors, tooling, docs.
@@ -149,28 +138,8 @@ fn every_fixture_format_is_scannable() {
     );
 }
 
-/// The two lists must also agree with **each other**. A file the importer
-/// indexes but the player's scan ignores (or the reverse) is invisible in
-/// exactly one place, which is harder to diagnose than being unsupported
-/// everywhere.
-#[test]
-fn the_import_and_service_lists_agree() {
-    let import = parse_supported(LISTS[0].1);
-    let service = parse_supported(LISTS[1].1);
-
-    let only_import: Vec<&String> = import.difference(&service).collect();
-    let only_service: Vec<&String> = service.difference(&import).collect();
-
-    assert!(
-        only_import.is_empty() && only_service.is_empty(),
-        "the two scan lists disagree:\n  importer only: {only_import:?}\n  \
-         service only: {only_service:?}\n  Both decide which files a user sees; \
-         they must accept the same set."
-    );
-}
-
 /// The gate's own parsing, pinned: a scanner that silently stops finding things
-/// would make both tests above pass on an empty set.
+/// would make the test above pass on an empty set.
 #[test]
 fn the_parser_and_fixture_scan_find_what_they_claim() {
     let fixtures = fixture_extensions();

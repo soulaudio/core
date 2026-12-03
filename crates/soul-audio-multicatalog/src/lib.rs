@@ -339,6 +339,19 @@ impl MultiCatalog {
         try_pack(source, local).ok()
     }
 
+    /// Resolve an album uid to a compound [`AlbumId`] in ONE source — the album
+    /// analog of [`resolve_locator_in`](Self::resolve_locator_in). The member
+    /// linear-scans its album uids ([`Catalog::album_id_for_uid`]); the local
+    /// id is packed with `source`. `None` when `source` is unknown or no album
+    /// in it carries `album_uid`. The aggregate [`Catalog::album_id_for_uid`]
+    /// is always `None` (a bare uid is ambiguous across sources) — a caller
+    /// that knows the source (via its `source_uid`) resolves through here.
+    #[must_use]
+    pub fn album_id_for_uid_in(&self, source: u32, album_uid: Uid) -> Option<AlbumId> {
+        let local = self.member(source).ok()?.album_id_for_uid(album_uid)?;
+        try_pack(source, local).ok()
+    }
+
     /// Number of materialized axes (diagnostics/tests).
     #[doc(hidden)]
     #[must_use]
@@ -802,6 +815,12 @@ impl Catalog for MultiCatalog {
     /// Always `None`: a bare uid is ambiguous across sources. Use
     /// [`MultiCatalog::resolve_persistent`].
     fn id_for_uid(&self, _uid: Uid) -> Option<TrackId> {
+        None
+    }
+
+    /// Always `None`: a bare album uid is ambiguous across sources. Use
+    /// [`MultiCatalog::album_id_for_uid_in`] with the known source.
+    fn album_id_for_uid(&self, _uid: Uid) -> Option<AlbumId> {
         None
     }
 

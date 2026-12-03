@@ -10,7 +10,6 @@ members = [
   "crates/soul-audio-dsp",
   "crates/soul-audio-playlist",
   "crates/soul-audio-desktop",
-  "crates/soul-audio-service",
   "crates/soul-audio-cli",
   "crates/soul-audio-firmware",
   "crates/soul-audio-tags",
@@ -22,6 +21,7 @@ members = [
   "crates/soul-audio-multicatalog",
   "crates/soul-audio-repository",
   "crates/soul-audio-library",
+  "crates/soul-audio-media",
   "crates/architecture-tests",
   "xtask",
 ]
@@ -35,7 +35,6 @@ default-members = [
   "crates/soul-audio-dsp",
   "crates/soul-audio-playlist",
   "crates/soul-audio-desktop",
-  "crates/soul-audio-service",
   "crates/soul-audio-cli",
   "crates/soul-audio-tags",
   "crates/soul-audio-catalog",
@@ -46,6 +45,7 @@ default-members = [
   "crates/soul-audio-multicatalog",
   "crates/soul-audio-repository",
   "crates/soul-audio-library",
+  "crates/soul-audio-media",
   "crates/architecture-tests",
   "xtask",
 ]

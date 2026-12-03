@@ -553,6 +553,15 @@ pub trait Catalog {
     fn album_uid(&self, _album: AlbumId) -> Option<Uid> {
         None
     }
+    /// The current [`AlbumId`] of an album uid — the album analog of
+    /// [`id_for_uid`](Self::id_for_uid). `None` for a uid no album carries,
+    /// including [`NO_UID`]. Unlike the track reverse lookup there is no sorted
+    /// album uid-index on disk, so the concrete reader linear-scans the album
+    /// uids (album counts are small); uids are unique per source, so the first
+    /// album whose stored uid matches is returned.
+    fn album_id_for_uid(&self, _uid: Uid) -> Option<AlbumId> {
+        None
+    }
     /// MusicBrainz release id.
     fn album_mbid(&self, _album: AlbumId) -> Option<Mbid> {
         None

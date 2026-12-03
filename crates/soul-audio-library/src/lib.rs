@@ -992,6 +992,36 @@ impl Library {
     pub fn duration_of(&self, id: u32) -> Option<f64> {
         self.read(|repo| duration_in(repo.catalog(), id))
     }
+
+    /// Resolve `(source_uid, album_uid)` to the current compound [`AlbumId`],
+    /// or `None`. Selects the member whose `source_uid` matches (from the
+    /// library's own source list), then asks it to resolve `album_uid` to a
+    /// local id ([`Catalog::album_id_for_uid`]) and packs the source index into
+    /// the compound id via [`MultiCatalog::album_id_for_uid_in`] — the same
+    /// source-high/local-low packing track ids use. Durable across a re-bake
+    /// that renumbers album ids (the uid is stable; the AlbumId is not).
+    ///
+    /// `None` for a `source_uid`/`album_uid` of `0`, a source this library has
+    /// not loaded, a uid no album in that source carries, or a `source_uid`
+    /// shared by several loaded sources (a copied root is ambiguous, so it
+    /// never resolves — mirroring [`resolve_playlist`](Self::resolve_playlist)'s
+    /// track refs).
+    #[must_use]
+    pub fn album_id_for(&self, source_uid: u64, album_uid: u32) -> Option<u32> {
+        if source_uid == 0 || album_uid == 0 {
+            return None;
+        }
+        let mut owners = self
+            .source_uids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &u)| u == source_uid);
+        let (source, _) = owners.next()?;
+        if owners.next().is_some() {
+            return None; // ambiguous: several loaded sources share this source_uid
+        }
+        self.read(|repo| repo.catalog().album_id_for_uid_in(source as u32, album_uid))
+    }
 }
 
 /// Track `id`'s tag-derived duration (seconds) when known (`> 0`), reading

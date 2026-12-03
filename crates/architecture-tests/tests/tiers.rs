@@ -51,13 +51,13 @@ const MANIFEST: &[(&str, Tier)] = &[
     ("soul-audio-firmware", Tier::Firmware),
     // --- Std adapters (desktop/server) ---
     ("soul-audio-desktop", Tier::StdAdapter),
-    ("soul-audio-service", Tier::StdAdapter),
     ("soul-audio-cli", Tier::StdAdapter),
     ("soul-audio-import", Tier::StdAdapter),
     ("soul-audio-organize", Tier::StdAdapter),
     ("soul-audio-artbake", Tier::StdAdapter),
     ("soul-audio-multicatalog", Tier::StdAdapter),
     ("soul-audio-library", Tier::StdAdapter),
+    ("soul-audio-media", Tier::StdAdapter),
     // reserved (planned) — enforced the moment they land in the workspace:
     ("soul-audio-remote", Tier::StdAdapter),
     ("soul-audio-server", Tier::StdAdapter),
