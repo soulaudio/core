@@ -737,6 +737,19 @@ impl Library {
         })
     }
 
+    /// [`locator_of`](Self::locator_of) against an already-locked catalog, so a batch
+    /// (e.g. [`resolve_locators`](Self::resolve_locators)) resolves every id under ONE
+    /// lock instead of re-locking the repository per track. Mirrors
+    /// [`locate_in`](Self::locate_in) vs [`locate`](Self::locate).
+    fn locator_in(&self, cat: &MultiCatalog, id: u32) -> Option<TrackLocator> {
+        let located = self.locate_in(cat, id)?;
+        let root = self.roots.get(located.source)?;
+        let path = root.join(located.rel);
+        Some(TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        })
+    }
+
     /// Resolve durable locators back to **current** track ids, surviving a
     /// rescan that renumbered them. Exact-locator (`Local` path) match only;
     /// `None` for anything that doesn't match (a missing file, a moved file,
@@ -747,16 +760,23 @@ impl Library {
     /// (O(locators) memory, not O(catalog)).
     #[must_use]
     pub fn resolve_locators(&self, locs: &[TrackLocator]) -> Vec<Option<u32>> {
-        resolve_locator_ids(
-            locs,
-            (0..self.counts.len()).flat_map(move |source| {
-                (0..self.counts[source] as u32).filter_map(move |local| {
-                    let id = pack(source as u32, local);
-                    let loc = self.locator_of(id)?;
-                    Some((loc.key(), id))
-                })
-            }),
-        )
+        // ONE repository lock for the whole catalog stream, like `resolve_playlist`. The old
+        // form called `locator_of` per track, and each re-locked the `Mutex<Repository>` via
+        // `path_of`/`locate` - O(catalog) lock acquire/release for a single resolve. Holding
+        // one lock also gives a consistent catalog for the whole match (no mid-stream swap).
+        self.read(|repo| {
+            let cat = repo.catalog();
+            resolve_locator_ids(
+                locs,
+                (0..self.counts.len()).flat_map(move |source| {
+                    (0..self.counts[source] as u32).filter_map(move |local| {
+                        let id = pack(source as u32, local);
+                        let loc = self.locator_in(cat, id)?;
+                        Some((loc.key(), id))
+                    })
+                }),
+            )
+        })
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`]
