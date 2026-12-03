@@ -1025,7 +1025,7 @@ const NORM_REV: u32 = 2;
 /// Today baked bytes live only in memory (a fresh process re-bakes once), so
 /// this is a safety belt for any on-disk byte cache (e.g. a server that persists
 /// baked sources): such a cache MUST key on this, and it also future-proofs the
-/// in-memory reuse fingerprint. Low 32 bits = [`NORM_REV`]; high bits = the
+/// in-memory reuse fingerprint. Low 32 bits = `NORM_REV`; high bits = the
 /// `.soulidx` [`FORMAT_VERSION`](soul_audio_index::FORMAT_VERSION), so a format
 /// bump invalidates reuse automatically.
 pub const BAKE_OUTPUT_VERSION: u64 =
