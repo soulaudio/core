@@ -104,7 +104,7 @@
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
     FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
@@ -873,6 +873,27 @@ pub struct FileStamp {
     pub size: u64,
 }
 
+/// Fingerprint of the walk's side (non-audio) files - each path + its stamp, in walk order.
+/// A changed/added/removed cover, scan, or cue sheet moves this even though no audio file
+/// changed, so a warm-rescan bytes-reuse can tell the bake's side inputs are unchanged.
+fn hash_side_files(side: &[(PathBuf, FileStamp)]) -> u64 {
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x0000_0100_0000_01b3) // FNV-1a prime
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for (path, stamp) in side {
+        for b in path.to_string_lossy().bytes() {
+            h = mix(h, u64::from(b));
+        }
+        h = mix(h, 0);
+        h = mix(h, stamp.mtime_ns as u64);
+        h = mix(h, (stamp.mtime_ns >> 64) as u64);
+        h = mix(h, stamp.size);
+    }
+    h
+}
+
 fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
     let mtime_ns = meta
         .modified()
@@ -1337,6 +1358,11 @@ pub struct ScanOutcome {
     /// (empty = no cover). Bytes are not read: pass this to [`load_covers`],
     /// which takes the first candidate that can be read.
     pub covers: Vec<Vec<CoverChoice>>,
+    /// Fingerprint of the non-audio (side) files the walk saw: path + stamp of every
+    /// cover / booklet scan / cue sheet. Side files feed the bake (cover art ids, scan
+    /// sides, cue segments) WITHOUT re-extracting an audio file, so the audio diff alone
+    /// does not catch a side-file change - a warm-rescan bytes-reuse must also compare this.
+    pub side_hash: u64,
 }
 
 /// How often (ms) an over-target worker re-checks whether a concurrency permit has
@@ -1359,6 +1385,7 @@ fn run_adaptive_pool<T, F>(
     n: usize,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     work: F,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<T>
@@ -1403,9 +1430,13 @@ where
                             }
                         }
                         let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
+                        // Cooperative cancellation: stop pulling new work the moment a cancel
+                        // is signalled (a config change superseding this scan, or an explicit
+                        // Stop). Each worker finishes at most its current item, so the pool
+                        // winds down within one file - releasing the store lock promptly.
+                        if i >= n || cancel.load(Ordering::Relaxed) {
                             active.fetch_sub(1, Ordering::Relaxed);
-                            break; // no work left — release the permit and finish
+                            break; // no work left (or cancelled) — release the permit and finish
                         }
                         local.push((i, work(i)));
                         done.fetch_add(1, Ordering::Relaxed);
@@ -1415,11 +1446,14 @@ where
                 })
             })
             .collect();
-        // Report progress from this thread while the workers run.
+        // Report progress from this thread while the workers run. Also stop on cancel: a
+        // cancelled scan never completes all `n` items, so `done` would never reach `n` and
+        // this loop would spin forever - break so the workers can be joined and the pool
+        // wound down.
         loop {
             let d = done.load(Ordering::Relaxed);
             progress(d.min(n), n);
-            if d >= n {
+            if d >= n || cancel.load(Ordering::Relaxed) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -1430,10 +1464,10 @@ where
             }
         }
     });
-    slots
-        .into_iter()
-        .map(|o| o.expect("every index produced a result"))
-        .collect()
+    // On cancel the workers stop early, leaving some slots empty; return only the completed
+    // items (the caller discards a cancelled scan's partial output). Without a cancel every
+    // slot is filled, so this is the full, in-order result.
+    slots.into_iter().flatten().collect()
 }
 
 /// Extract `paths` in parallel, honouring a live concurrency `target` (see
@@ -1445,12 +1479,14 @@ fn parallel_extract(
     paths: &[PathBuf],
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<RawTrack> {
     run_adaptive_pool(
         paths.len(),
         max_threads,
         target,
+        cancel,
         |i| extract_raw(&paths[i]),
         progress,
     )
@@ -1465,6 +1501,10 @@ fn parallel_extract(
 /// I/O-bound reads). `progress` fires through the [`Discovering`](ScanPhase::Discovering)
 /// then [`Extracting`](ScanPhase::Extracting) phases. For a parallelism that adapts
 /// *while the scan runs*, use [`scan_incremental_throttled`].
+/// A cancel flag that is never set, for the one-shot [`scan_incremental`] /
+/// [`scan_incremental_with`] entry points that have no cancellation story.
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+
 pub fn scan_incremental(
     root: &Path,
     prior: &ScanCache,
@@ -1493,7 +1533,9 @@ pub fn scan_incremental_with(
         prior,
         threads,
         &AtomicUsize::new(threads),
+        &NEVER_CANCEL,
         progress,
+        None,
         segmenter,
     )
 }
@@ -1508,9 +1550,60 @@ pub fn scan_incremental_throttled(
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
-    scan_incremental_inner(root, prior, max_threads, target, progress, Segmenter::NONE)
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        None,
+        Segmenter::NONE,
+    )
+}
+
+/// Like [`scan_incremental_throttled`], but STREAMING a fresh import: for a COLD folder
+/// (no prior identity) it extracts in walk-order batches and, after each batch, bakes a
+/// preview `.soulidx` of the tracks indexed SO FAR and hands the bytes to `on_partial`, so
+/// a UI can fill in album-by-album WITHIN a single big folder as the scan runs. A cold
+/// folder has nothing to reconcile, so a prefix bakes safely (fresh walk-order uids); the
+/// returned [`ScanOutcome`] is the authoritative, complete result (identical to
+/// [`scan_incremental_throttled`]). A WARM folder emits no previews (its id reconciliation
+/// needs the whole file set): the caller keeps folder-level streaming for that case.
+pub fn scan_incremental_throttled_streaming(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+    on_partial: &mut dyn FnMut(Vec<u8>),
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        Some(on_partial),
+        Segmenter::NONE,
+    )
+}
+
+/// Count the importable audio files under `root`, reading no tags: just the
+/// directory walk (list folders, count by extension). Used to pre-compute a grand
+/// total across several roots before a streaming scan, so a multi-root scan can show
+/// one combined total instead of a per-root count that restarts at each folder. An
+/// unreadable root counts `0` (its own scan surfaces the error).
+#[must_use]
+pub fn audio_file_count(root: &Path) -> usize {
+    let mut cx = walk::WalkCtx::default();
+    let _ = walk::walk(root, &mut cx, 0, &mut |_| {});
+    cx.out.audio.len()
 }
 
 /// Whether the file now at a path still holds the recording its identity
@@ -1526,12 +1619,22 @@ fn same_audio(t: &TrackIdentity, r: &RawTrack) -> bool {
     }
 }
 
+/// Roughly how many preview bakes a cold streaming scan emits across one folder (the
+/// folder is extracted in this many walk-order batches). A balance: enough that a large
+/// import visibly fills in, few enough that the repeated preview bakes stay cheap. Each
+/// preview re-bakes the growing prefix, so the total preview work is ~`STEPS/2 x` the
+/// tracks; keeping this modest keeps that multiple small.
+const PREVIEW_STEPS: usize = 5;
+
+#[allow(clippy::too_many_arguments)]
 fn scan_incremental_inner(
     root: &Path,
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
+    on_partial: Option<&mut dyn FnMut(Vec<u8>)>,
     segmenter: Segmenter<'_>,
 ) -> std::io::Result<ScanOutcome> {
     // 1. Discovery: walk (sorted, deterministic); stamps come from the
@@ -1590,14 +1693,72 @@ fn scan_incremental_inner(
     removed.sort();
 
     // 3. Extract the new/changed files in parallel, then line every file's
-    //    RawTrack up in walk order.
-    let extracted = parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
-        progress(ScanProgress {
-            phase: ScanPhase::Extracting,
-            done,
-            total,
-        });
-    });
+    //    RawTrack up in walk order. A COLD folder with an `on_partial` callback extracts
+    //    in walk-order batches, baking a preview of the tracks indexed so far after each
+    //    one, so a fresh import fills in album-by-album WITHIN the folder. A cold folder
+    //    has no prior identity to reconcile, so a prefix bakes safely (fresh walk-order
+    //    uids); the authoritative full build below is unchanged (same `extracted`).
+    // Emit within-folder previews when the WHOLE folder is being (re-)read: a pristine
+    // import OR a folder whose cache went stale so every file re-extracts. Then the
+    // extracted set IS the folder in walk order (nothing served from cache mid-way), so a
+    // preview bake of the tracks-so-far is a valid, growing prefix of the folder. A partial
+    // re-read (a warm folder with a few changed files) is skipped: its extracted set is a
+    // subset, not a prefix, so a preview would show the wrong tracks. The preview is
+    // display-only (fresh walk-order uids); the authoritative build below reconciles ids
+    // against the prior as usual, so this is safe even when a stale prior exists.
+    let full_extract = !current.is_empty() && to_extract.len() == current.len();
+    let extracted: Vec<RawTrack> = match on_partial.filter(|_| full_extract) {
+        Some(cb) => {
+            let total = to_extract.len();
+            // Aim for roughly `PREVIEW_STEPS` previews across the folder.
+            let batch = total.div_ceil(PREVIEW_STEPS).max(1);
+            let mut all: Vec<RawTrack> = Vec::with_capacity(total);
+            for chunk in to_extract.chunks(batch) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let base = all.len();
+                let part = parallel_extract(chunk, max_threads, target, cancel, &mut |d, _| {
+                    progress(ScanProgress {
+                        phase: ScanPhase::Extracting,
+                        done: base + d,
+                        total,
+                    });
+                });
+                all.extend(part);
+                // Preview the tracks so far (skip the last batch: the final build covers it).
+                if all.len() < total {
+                    let (input, _dirs) = build_catalog(&all, root);
+                    if let Ok(bytes) = soul_audio_index::build::write_index(&input) {
+                        cb(bytes);
+                    }
+                }
+            }
+            all
+        }
+        None => parallel_extract(
+            &to_extract,
+            max_threads,
+            target,
+            cancel,
+            &mut |done, total| {
+                progress(ScanProgress {
+                    phase: ScanPhase::Extracting,
+                    done,
+                    total,
+                });
+            },
+        ),
+    };
+    // Cancellation: a partial extraction is NOT a valid scan, bail before building the
+    // catalog so the caller keeps the prior library untouched. The caller classifies this
+    // by the cancel flag it set, not as a real scan error.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "scan cancelled",
+        ));
+    }
     stats.files_opened += to_extract.len();
     let mut fresh: HashMap<&Path, RawTrack> = to_extract
         .iter()
@@ -2004,8 +2165,10 @@ fn scan_incremental_inner(
     // Per file: its first baked track.
     let mut first_of = Vec::with_capacity(current.len());
     let mut live: HashSet<u32> = HashSet::with_capacity(current.len());
-    for (i, (p, stamp)) in current.iter().enumerate() {
-        let r = &raw[i];
+    // Consume `raw` (owned `RawTrack` per file) so each track's record can be MOVED into the
+    // metadata cache below instead of cloned - one fewer deep `RawTrack` clone (title/artist/
+    // album/...) per file on every rescan. `raw` is read only by index here and not after.
+    for (i, ((p, stamp), r)) in current.iter().zip(raw).enumerate() {
         first_of.push(tracks_raw.len());
         let mut fresh_uid = |u: u32, id: &mut Identity| -> std::io::Result<u32> {
             if u == 0 || !live.insert(u) {
@@ -2045,7 +2208,7 @@ fn scan_incremental_inner(
                 for (s, c) in table.iter().enumerate() {
                     let (u, au) = seg_uids[i][s];
                     let u = fresh_uid(u, &mut id)?;
-                    let v = virtual_track(r, &c.spec);
+                    let v = virtual_track(&r, &c.spec);
                     entry.segments.push(SegmentIdentity {
                         uid: u,
                         start_sample: c.spec.start_sample,
@@ -2066,7 +2229,7 @@ fn scan_incremental_inner(
             p.clone(),
             MetaEntry {
                 stamp: *stamp,
-                raw: r.clone(),
+                raw: r,
                 segments: segs[i].clone().unwrap_or_default(),
             },
         );
@@ -2138,6 +2301,7 @@ fn scan_incremental_inner(
     }
     input.journal = id.moves_log.iter().cloned().collect();
 
+    let side_hash = hash_side_files(&walked.side);
     Ok(ScanOutcome {
         input,
         cache: ScanCache {
@@ -2156,6 +2320,7 @@ fn scan_incremental_inner(
         journal_mark,
         stats,
         covers,
+        side_hash,
     })
 }
 
@@ -3087,7 +3252,7 @@ mod date_tests {
 #[cfg(test)]
 mod pool_tests {
     use super::run_adaptive_pool;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// A work closure that records peak concurrency: bump an active counter, note
@@ -3117,6 +3282,7 @@ mod pool_tests {
             n,
             16, // ceiling well above the target
             &target,
+            &AtomicBool::new(false),
             concurrency_probe(&active, &peak, Duration::from_millis(1)),
             &mut |_, _| {},
         );
@@ -3148,6 +3314,7 @@ mod pool_tests {
                 n,
                 16,
                 &target,
+                &AtomicBool::new(false),
                 concurrency_probe(&active, &peak, Duration::from_millis(2)),
                 &mut |_, _| {},
             );
@@ -3191,7 +3358,14 @@ mod pool_tests {
                 active.fetch_sub(1, Ordering::SeqCst);
                 i
             };
-            let out = run_adaptive_pool(n, 16, &target, probe, &mut |_, _| {});
+            let out = run_adaptive_pool(
+                n,
+                16,
+                &target,
+                &AtomicBool::new(false),
+                probe,
+                &mut |_, _| {},
+            );
             assert_eq!(out, (0..n).collect::<Vec<_>>());
         });
         let peak_after = peak_after.load(Ordering::SeqCst);
@@ -3204,7 +3378,14 @@ mod pool_tests {
     #[test]
     fn empty_input_is_a_no_op() {
         let target = AtomicUsize::new(4);
-        let out = run_adaptive_pool(0, 8, &target, |i| i, &mut |_, _| {});
+        let out = run_adaptive_pool(
+            0,
+            8,
+            &target,
+            &AtomicBool::new(false),
+            |i| i,
+            &mut |_, _| {},
+        );
         assert!(out.is_empty());
     }
 }

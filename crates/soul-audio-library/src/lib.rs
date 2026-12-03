@@ -99,12 +99,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
 use soul_audio_catalog::{Catalog, CatalogError, LoudnessRec};
-use soul_audio_import::{CoverChoice, Move, ScanCache, ScanProgress, SkippedGroup, journal};
+use soul_audio_import::{
+    CoverChoice, Move, ScanCache, ScanPhase, ScanProgress, SkippedGroup, journal,
+};
 use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
 use soul_audio_playlist::{
     CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, TrackLocator, TrackRef,
@@ -130,6 +132,62 @@ type MemReader = IndexReader<CachedSource<FromStd<Cursor<IndexBlob>>, 0>>;
 
 fn reader_for(blob: IndexBlob) -> MemReader {
     IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob))))
+}
+
+/// Build a read-only [`Library`] snapshot from `(root, baked bytes)` entries - the
+/// streaming scan's point-in-time preview. Readers are rebuilt from the IMMUTABLE blobs,
+/// so the snapshot is always consistent (never a half-written index), per the
+/// immutable-segment / atomic-swap discipline.
+fn partial_library(entries: &[(PathBuf, IndexBlob)]) -> Library {
+    let mut roots = Vec::with_capacity(entries.len());
+    let mut counts = Vec::with_capacity(entries.len());
+    let mut source_uids = Vec::with_capacity(entries.len());
+    let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+        Vec::with_capacity(entries.len());
+    for (root, blob) in entries {
+        let reader = reader_for(blob.clone());
+        roots.push(root.clone());
+        counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+        source_uids.push(soul_audio_catalog::Catalog::source_uid(&reader));
+        members.push(Box::new(reader));
+    }
+    Library {
+        roots,
+        counts,
+        source_uids,
+        catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+    }
+}
+
+/// A stable fingerprint of the loudness stamped across a bake's tracks: each track's audio
+/// key folded with its metrics (bit-exact). Equal fingerprint means the same loudness was
+/// applied, so a warm rescan can prove the baked loudness is unchanged before reusing the
+/// prior bytes. Deterministic within a run (where it is compared); never persisted.
+/// A cancel flag that is never set, for the non-cancellable [`scan_many_incremental`]
+/// wrapper (tests + one-shot callers). The real cancellable path threads the store's flag.
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn loudness_fingerprint(tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>) -> u64 {
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x0000_0100_0000_01b3) // FNV-1a prime
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for (audio_key, loudness) in tracks {
+        h = mix(h, audio_key);
+        match loudness {
+            Some(m) => {
+                h = mix(h, 0xA5A5_A5A5);
+                h = mix(h, u64::from(m.integrated_lufs.to_bits()));
+                h = mix(h, u64::from(m.lra.to_bits()));
+                h = mix(h, u64::from(m.true_peak_dbtp.to_bits()));
+                h = mix(h, u64::from(m.plr.to_bits()));
+                h = mix(h, u64::from(m.dr.to_bits()));
+            }
+            None => h = mix(h, 0),
+        }
+    }
+    h
 }
 
 /// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
@@ -163,10 +221,20 @@ pub struct Located {
 /// [`CatalogError::Truncated`]. `None` on any other read error or invalid
 /// UTF-8.
 fn read_string(mut f: impl FnMut(&mut [u8]) -> Result<usize, CatalogError>) -> Option<String> {
-    let mut buf = vec![0u8; 256];
+    // Stack scratch for the common case (a path/name under 256 bytes): the accessors are
+    // pure re-callable reads, so only a pathologically long value spills to the heap loop
+    // below. Saves a 256-byte heap alloc per call - twice per track on the locate/path_of
+    // hot path (playback, art, resolve_locators over the whole catalog).
+    let mut stack = [0u8; 256];
+    match f(&mut stack) {
+        Ok(n) => return core::str::from_utf8(&stack[..n]).ok().map(String::from),
+        Err(CatalogError::Truncated) => {}
+        Err(_) => return None,
+    }
+    let mut buf = vec![0u8; 512];
     loop {
         match f(&mut buf) {
-            Ok(n) => return String::from_utf8(buf[..n].to_vec()).ok(),
+            Ok(n) => return core::str::from_utf8(&buf[..n]).ok().map(String::from),
             Err(CatalogError::Truncated) => {
                 let next = (buf.len() * 2).min(64 * 1024);
                 if next == buf.len() {
@@ -230,8 +298,15 @@ pub struct RootScan {
     /// The updated warm cache: its identity is persisted durably before the bake
     /// is published; the metadata half makes the next scan a warm diff.
     pub cache: ScanCache,
-    /// The freshly baked `.soulidx` bytes for this root (shared [`IndexBlob`]).
+    /// The baked `.soulidx` bytes for this root (shared [`IndexBlob`]) - freshly baked,
+    /// OR the prior bytes reused verbatim when nothing in this root changed (see
+    /// [`scan_many_incremental_reusing`](Library::scan_many_incremental_reusing)).
     pub bytes: IndexBlob,
+    /// Combined fingerprint of the two bake inputs the audio diff does NOT prove unchanged:
+    /// the stamped loudness (audio-key -> metrics) and the walk's side files (covers / scans
+    /// / cue sheets). Carried so the next warm rescan can tell both are unchanged and reuse
+    /// `bytes`. (The field name is historical; it covers loudness AND sides.)
+    pub loudness_hash: u64,
     /// Files present in the prior cache but gone from disk, sorted.
     pub removed: Vec<PathBuf>,
     /// Vanished tracks matched to a new path (uid kept), sorted by new path.
@@ -360,6 +435,38 @@ impl Library {
         progress: &mut dyn FnMut(ScanProgress),
         loudness: &HashMap<u64, LoudnessRec>,
     ) -> anyhow::Result<IncrementalBuild> {
+        Self::scan_many_incremental_reusing(
+            roots,
+            priors,
+            max_threads,
+            target,
+            &NEVER_CANCEL,
+            progress,
+            loudness,
+            &[],
+        )
+    }
+
+    /// Like [`scan_many_incremental`](Self::scan_many_incremental) but given each root's
+    /// PRIOR baked `(bytes, loudness_hash)` (aligned with `roots`; `None` = no prior / cold).
+    /// A root whose scan changed NOTHING - no file added/changed/removed, no identity
+    /// move/ghost/relink, no journal line read - AND whose stamped loudness hashes the same
+    /// as the prior bake reuses the prior bytes verbatim, skipping the O(n log n) index bake.
+    /// This is the common watcher-noise rescan (a non-audio change inside a watched root):
+    /// the walk still runs, but the rebuild/bake does not. Reuse is byte-exact - the inputs
+    /// that determine the bake (the track records + the stamped loudness) are proven equal -
+    /// so the published library is identical to a re-bake, just cheaper.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_many_incremental_reusing(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+        prior_bakes: &[Option<(IndexBlob, u64)>],
+    ) -> anyhow::Result<IncrementalBuild> {
         let max_threads = max_threads.max(1);
         let mut counts = Vec::with_capacity(roots.len());
         let mut source_uids = Vec::with_capacity(roots.len());
@@ -373,6 +480,7 @@ impl Library {
                 &prior,
                 max_threads,
                 target,
+                cancel,
                 progress,
             )?;
             // Stamp any known per-track loudness into the record so the baked `.soulidx`
@@ -390,11 +498,38 @@ impl Library {
                     }
                 }
             }
-            // A bake failure for a root is a scan error for that root, surfaced like
-            // an unreadable root.
-            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
-                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
-                .into();
+            // Combined bake fingerprint: the stamped loudness folded with the walk's
+            // side-file hash. The audio diff alone misses a side-file-only change (a new
+            // booklet scan, a retouched cover, an edited cue), which still moves the bake, so
+            // reuse requires both this fingerprint and the empty diff to agree.
+            let loudness_hash = (loudness_fingerprint(
+                outcome
+                    .input
+                    .tracks
+                    .iter()
+                    .map(|t| (t.audio_key, t.loudness)),
+            ) ^ outcome.side_hash)
+                .wrapping_mul(0x0000_0100_0000_01b3);
+            // Nothing in the root changed: no file touched, no identity reconciled, no
+            // journal read -> the input is byte-identical to the prior bake's input.
+            let unchanged = outcome.added.is_empty()
+                && outcome.changed.is_empty()
+                && outcome.removed.is_empty()
+                && outcome.moves.is_empty()
+                && outcome.ghosts.is_empty()
+                && outcome.relinked.is_empty()
+                && outcome.journal_mark.is_empty();
+            // Reuse the prior bytes verbatim when the input AND the stamped loudness are both
+            // proven unchanged; otherwise bake. A bake failure for a root is a scan error for
+            // that root, surfaced like an unreadable root.
+            let bytes: IndexBlob = match prior_bakes.get(i).and_then(Option::as_ref) {
+                Some((prior_bytes, prior_hash)) if unchanged && *prior_hash == loudness_hash => {
+                    prior_bytes.clone()
+                }
+                _ => soul_audio_import::bake_input(&outcome.input)
+                    .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                    .into(),
+            };
             // Keep the baked bytes so an unaffected root can be reused verbatim on a
             // scoped rescan; the reader and the carried-back copy SHARE one allocation
             // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
@@ -410,6 +545,7 @@ impl Library {
                 source_uid,
                 cache: outcome.cache,
                 bytes,
+                loudness_hash,
                 removed: outcome.removed,
                 moves: outcome.moves,
                 ghosts: outcome.ghosts,
@@ -426,6 +562,170 @@ impl Library {
         // list only the roots that had any, keeping "did this scan remove/skip
         // anything?" an `is_empty()` rather than a search. (`bytes` clone is an `Arc`
         // refcount bump.)
+        let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
+        let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
+        let removed = root_scans
+            .iter()
+            .filter(|r| !r.removed.is_empty())
+            .map(|r| (r.root.clone(), r.removed.clone()))
+            .collect();
+        let skipped = root_scans
+            .iter()
+            .filter(|r| !r.skipped.is_empty())
+            .map(|r| (r.root.clone(), r.skipped.clone()))
+            .collect();
+        Ok(IncrementalBuild {
+            library: Library {
+                roots: roots.to_vec(),
+                counts,
+                source_uids,
+                catalog: Mutex::new(Repository::from_catalog(MultiCatalog::new(members))),
+            },
+            caches,
+            removed,
+            skipped,
+            bytes: all_bytes,
+            roots: root_scans,
+        })
+    }
+
+    /// Like [`scan_many_incremental`](Self::scan_many_incremental), but
+    /// STREAMING: it publishes a readable [`Library`] snapshot after each root
+    /// finishes baking (via `on_partial`), so a UI can fill in folder-by-folder
+    /// during a scan instead of waiting for the whole scan to complete, and it
+    /// reports `progress` against ONE grand total across every root (counted up
+    /// front) rather than a per-root count that restarts at each folder.
+    ///
+    /// The partials follow the immutable-segment / atomic-swap discipline: each is
+    /// built from the already-baked, immutable per-root blobs, so a reader only ever
+    /// sees a consistent point-in-time aggregate, never a half-written one. The
+    /// returned [`IncrementalBuild`] is identical to the non-streaming scan's (the
+    /// authoritative result the caller commits); `on_partial` is a view-only preview
+    /// along the way. Within a single root this is still atomic at the folder
+    /// boundary (the per-root identity reconciliation needs the folder's whole file
+    /// set); finer, within-folder streaming is a separate cold-scan-only path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_many_incremental_streaming(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+        on_partial: &mut dyn FnMut(Library),
+    ) -> anyhow::Result<IncrementalBuild> {
+        let max_threads = max_threads.max(1);
+        // Grand total: the audio-file count across every root, up front, so the bar
+        // is one combined figure that never restarts per folder (a cheap listing, no
+        // tags). Per-root counts drive the running offset between folders.
+        let per_root_total: Vec<usize> = roots
+            .iter()
+            .map(|r| soul_audio_import::audio_file_count(r))
+            .collect();
+        let grand_total: usize = per_root_total.iter().sum();
+        let mut done_base = 0usize;
+
+        let mut counts = Vec::with_capacity(roots.len());
+        let mut source_uids = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
+        let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
+        for (i, root) in roots.iter().enumerate() {
+            let prior = priors.get(i).cloned().unwrap_or_default();
+            // Map this root's own `done`/`total` onto the ONE grand total, MONOTONICALLY:
+            // the total is already known (the pre-count), so discovery (finding files)
+            // holds the bar at the roots finished so far rather than counting up a second
+            // denominator, and only extraction (analyzing each track) advances it. The bar
+            // fills once, smoothly, to the grand total - not "count the folders, then reset
+            // and count the files". Clamped so a warm root (fewer files re-read than it has)
+            // never reports past the total.
+            // Snapshot the folders finished so far, so a within-folder preview can publish
+            // the aggregate (completed folders + this folder's current prefix).
+            let done_entries: Vec<(PathBuf, IndexBlob)> = root_scans
+                .iter()
+                .map(|r| (r.root.clone(), r.bytes.clone()))
+                .collect();
+            let mut outcome = {
+                let base = done_base;
+                let mut global = |p: ScanProgress| {
+                    let done = match p.phase {
+                        ScanPhase::Discovering => base,
+                        ScanPhase::Extracting => (base + p.done).min(grand_total),
+                    };
+                    progress(ScanProgress {
+                        phase: p.phase,
+                        done,
+                        total: grand_total,
+                    });
+                };
+                // Within-folder streaming: a COLD folder hands back a preview bake of the
+                // tracks indexed so far; publish the aggregate (done folders + this prefix)
+                // so a fresh import fills in album-by-album inside one folder. A warm folder
+                // emits no previews (the import gates it), so this behaves like one-shot.
+                let mut on_prefix = |bytes: Vec<u8>| {
+                    let mut entries = done_entries.clone();
+                    entries.push((root.clone(), bytes.into()));
+                    on_partial(partial_library(&entries));
+                };
+                soul_audio_import::scan_incremental_throttled_streaming(
+                    root,
+                    &prior,
+                    max_threads,
+                    target,
+                    cancel,
+                    &mut global,
+                    &mut on_prefix,
+                )?
+            };
+            done_base += per_root_total[i];
+            if !loudness.is_empty() {
+                for t in &mut outcome.input.tracks {
+                    if t.audio_key != 0
+                        && let Some(m) = loudness.get(&t.audio_key)
+                    {
+                        t.loudness = Some(*m);
+                    }
+                }
+            }
+            let loudness_hash = loudness_fingerprint(
+                outcome
+                    .input
+                    .tracks
+                    .iter()
+                    .map(|t| (t.audio_key, t.loudness)),
+            );
+            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
+                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                .into();
+            let reader = reader_for(bytes.clone());
+            let source_uid = soul_audio_catalog::Catalog::source_uid(&reader);
+            counts.push(soul_audio_catalog::Catalog::track_count(&reader) as usize);
+            source_uids.push(source_uid);
+            members.push(Box::new(reader));
+            root_scans.push(RootScan {
+                root: root.clone(),
+                source_uid,
+                cache: outcome.cache,
+                bytes,
+                loudness_hash,
+                removed: outcome.removed,
+                moves: outcome.moves,
+                ghosts: outcome.ghosts,
+                relinked: outcome.relinked,
+                journal_ignored: outcome.journal_ignored,
+                journal_mark: outcome.journal_mark,
+                skipped: outcome.skipped,
+                covers: outcome.covers,
+            });
+            // Folder-level publish: the growing aggregate including this just-finished
+            // folder (its final, authoritative bytes - supersedes its last preview).
+            let done_now: Vec<(PathBuf, IndexBlob)> = root_scans
+                .iter()
+                .map(|r| (r.root.clone(), r.bytes.clone()))
+                .collect();
+            on_partial(partial_library(&done_now));
+        }
         let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
         let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
         let removed = root_scans
@@ -557,6 +857,19 @@ impl Library {
         })
     }
 
+    /// [`locator_of`](Self::locator_of) against an already-locked catalog, so a batch
+    /// (e.g. [`resolve_locators`](Self::resolve_locators)) resolves every id under ONE
+    /// lock instead of re-locking the repository per track. Mirrors
+    /// [`locate_in`](Self::locate_in) vs [`locate`](Self::locate).
+    fn locator_in(&self, cat: &MultiCatalog, id: u32) -> Option<TrackLocator> {
+        let located = self.locate_in(cat, id)?;
+        let root = self.roots.get(located.source)?;
+        let path = root.join(located.rel);
+        Some(TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        })
+    }
+
     /// Resolve durable locators back to **current** track ids, surviving a
     /// rescan that renumbered them. Exact-locator (`Local` path) match only;
     /// `None` for anything that doesn't match (a missing file, a moved file,
@@ -567,16 +880,23 @@ impl Library {
     /// (O(locators) memory, not O(catalog)).
     #[must_use]
     pub fn resolve_locators(&self, locs: &[TrackLocator]) -> Vec<Option<u32>> {
-        resolve_locator_ids(
-            locs,
-            (0..self.counts.len()).flat_map(move |source| {
-                (0..self.counts[source] as u32).filter_map(move |local| {
-                    let id = pack(source as u32, local);
-                    let loc = self.locator_of(id)?;
-                    Some((loc.key(), id))
-                })
-            }),
-        )
+        // ONE repository lock for the whole catalog stream, like `resolve_playlist`. The old
+        // form called `locator_of` per track, and each re-locked the `Mutex<Repository>` via
+        // `path_of`/`locate` - O(catalog) lock acquire/release for a single resolve. Holding
+        // one lock also gives a consistent catalog for the whole match (no mid-stream swap).
+        self.read(|repo| {
+            let cat = repo.catalog();
+            resolve_locator_ids(
+                locs,
+                (0..self.counts.len()).flat_map(move |source| {
+                    (0..self.counts[source] as u32).filter_map(move |local| {
+                        let id = pack(source as u32, local);
+                        let loc = self.locator_in(cat, id)?;
+                        Some((loc.key(), id))
+                    })
+                }),
+            )
+        })
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`]
@@ -1060,6 +1380,266 @@ mod tests {
         assert_eq!(
             build2.removed,
             vec![(root.clone(), vec![root.join("a.wav")])]
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_streaming_fills_folder_by_folder_with_one_grand_total() {
+        let a = tmpdir("ws3_stream_a");
+        std::fs::write(a.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(a.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let b = tmpdir("ws3_stream_b");
+        std::fs::write(b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
+        let roots = vec![a.clone(), b.clone()];
+        let target = AtomicUsize::new(1);
+
+        // Record each published partial's track count, and every (done, total) progress saw.
+        let mut partial_lens: Vec<usize> = Vec::new();
+        let mut progress_totals: Vec<usize> = Vec::new();
+        let mut progress_dones: Vec<usize> = Vec::new();
+        let build = Library::scan_many_incremental_streaming(
+            &roots,
+            &[], // cold
+            1,
+            &target,
+            &AtomicBool::new(false),
+            &mut |p| {
+                progress_totals.push(p.total);
+                progress_dones.push(p.done);
+            },
+            &HashMap::new(),
+            &mut |lib| partial_lens.push(lib.len()),
+        )
+        .unwrap();
+
+        // The final build is identical to the non-streaming scan.
+        let target2 = AtomicUsize::new(1);
+        let plain =
+            Library::scan_many_incremental(&roots, &[], 1, &target2, &mut |_| {}, &HashMap::new())
+                .unwrap();
+        assert_eq!(build.library.len(), plain.library.len(), "3 tracks total");
+        assert_eq!(build.library.source_counts(), plain.library.source_counts());
+
+        // The library fills in as it scans, monotonically, up to 3. Folder A's tracks are
+        // published (checkpoint at 2) before folder B's (final 3). With within-folder
+        // previews the sequence may include intermediate counts (e.g. [1, 2, 3]); the
+        // invariants are: never shrinks, folder A completes before B, ends at the full 3.
+        assert!(
+            partial_lens.windows(2).all(|w| w[0] <= w[1]),
+            "library grows, never shrinks: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.contains(&2),
+            "folder A (2 tracks) is published before folder B: {partial_lens:?}"
+        );
+        assert_eq!(
+            partial_lens.last(),
+            Some(&3),
+            "the final publish is the whole library: {partial_lens:?}"
+        );
+
+        // Every progress tick reports the SAME grand total (3 across both folders), not
+        // a per-folder count that restarts at each one.
+        assert!(!progress_totals.is_empty(), "progress fired");
+        assert!(
+            progress_totals.iter().all(|&t| t == 3),
+            "one grand total across all folders: {progress_totals:?}"
+        );
+        // ...and `done` only ever advances (never resets between the discovery and
+        // extraction phases), filling once to the grand total.
+        assert!(
+            progress_dones.windows(2).all(|w| w[0] <= w[1]),
+            "progress is monotonic, no folders-then-files reset: {progress_dones:?}"
+        );
+        assert_eq!(
+            progress_dones.last(),
+            Some(&3),
+            "the bar fills to the grand total: {progress_dones:?}"
+        );
+    }
+
+    #[test]
+    fn scan_many_incremental_streaming_fills_within_a_single_cold_folder() {
+        let root = tmpdir("ws3_within_folder");
+        // 16 tracks in ONE folder, so the cold scan emits several within-folder previews
+        // (PREVIEW_STEPS ~ 8), not just a single publish at the end.
+        for n in 0..16 {
+            std::fs::write(root.join(format!("{n:02}.wav")), wav(48_000, 48_000)).unwrap();
+        }
+        let target = AtomicUsize::new(1);
+        let mut partial_lens: Vec<usize> = Vec::new();
+        let build = Library::scan_many_incremental_streaming(
+            std::slice::from_ref(&root),
+            &[], // cold
+            1,
+            &target,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &HashMap::new(),
+            &mut |lib| partial_lens.push(lib.len()),
+        )
+        .unwrap();
+
+        assert_eq!(build.library.len(), 16, "all 16 tracks in the final build");
+        // A SINGLE folder is published more than once as it fills, with intermediate
+        // counts BELOW the full 16 (within-folder previews), growing monotonically to 16.
+        assert!(
+            partial_lens.len() > 1,
+            "a single folder publishes more than once as it fills: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.iter().any(|&n| n > 0 && n < 16),
+            "within-folder previews appear below the full count: {partial_lens:?}"
+        );
+        assert!(
+            partial_lens.windows(2).all(|w| w[0] <= w[1]),
+            "previews grow monotonically, never shrink: {partial_lens:?}"
+        );
+        assert_eq!(
+            partial_lens.last(),
+            Some(&16),
+            "the last publish is the whole folder: {partial_lens:?}"
+        );
+    }
+
+    /// BENCHMARK: the overhead a STREAMING scan adds over a plain one - the periodic
+    /// within-folder preview bakes. Two identical folders so each scan reads cold files.
+    /// `SOUL_BENCH_N` sets the track count (default 1000). Prints both times + the overhead.
+    #[test]
+    #[ignore = "benchmark: streaming scan overhead vs non-streaming; run with --ignored --nocapture"]
+    fn bench_streaming_scan_overhead() {
+        let n: usize = std::env::var("SOUL_BENCH_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let threads = 8;
+        let make = |tag: &str| {
+            let dir = tmpdir(tag);
+            for i in 0..n {
+                // Small headers: the scan reads metadata, not audio, so this times the
+                // walk + extract + BAKE path (what streaming adds to), not decoding.
+                std::fs::write(dir.join(format!("{i:06}.wav")), wav(48_000, 4_800)).unwrap();
+            }
+            dir
+        };
+        let dir_plain = make("bench_stream_plain");
+        let dir_stream = make("bench_stream_streaming");
+
+        let t = std::time::Instant::now();
+        let target = AtomicUsize::new(threads);
+        let plain = Library::scan_many_incremental(
+            std::slice::from_ref(&dir_plain),
+            &[],
+            threads,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let plain_ms = t.elapsed().as_millis();
+
+        let mut previews = 0usize;
+        let t = std::time::Instant::now();
+        let target2 = AtomicUsize::new(threads);
+        let streamed = Library::scan_many_incremental_streaming(
+            std::slice::from_ref(&dir_stream),
+            &[],
+            threads,
+            &target2,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &HashMap::new(),
+            &mut |_| previews += 1,
+        )
+        .unwrap();
+        let stream_ms = t.elapsed().as_millis();
+
+        assert_eq!(plain.library.len(), n, "all tracks scanned (plain)");
+        assert_eq!(streamed.library.len(), n, "streaming scans the same set");
+        let overhead = if plain_ms > 0 {
+            (stream_ms as f64 - plain_ms as f64) / plain_ms as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\nstreaming scan overhead (n={n} tracks, {threads} threads):\n  \
+             non-streaming: {plain_ms} ms\n  \
+             streaming:     {stream_ms} ms  ({previews} within-folder previews)\n  \
+             overhead:      {overhead:+.1}%  ({:+} ms)\n",
+            stream_ms as i128 - plain_ms as i128
+        );
+        let _ = std::fs::remove_dir_all(&dir_plain);
+        let _ = std::fs::remove_dir_all(&dir_stream);
+    }
+
+    /// BENCHMARK: the streaming overhead on a REAL library (`SOUL_REAL_LIBRARY`, default
+    /// `E:/audio-library`) - real tag extraction, not synthetic. Warms the OS file cache
+    /// first so both timed scans read warm: the delta is then the preview-bake cost alone,
+    /// not disk I/O. This is the number that decides whether deeper preview-bake work pays
+    /// off: if real extraction dominates, the proportional streaming cost is small.
+    #[test]
+    #[ignore = "benchmark: streaming overhead on the real library; run with --ignored --nocapture"]
+    fn bench_streaming_scan_overhead_real() {
+        let root = PathBuf::from(
+            std::env::var("SOUL_REAL_LIBRARY").unwrap_or_else(|_| "E:/audio-library".into()),
+        );
+        if !root.exists() {
+            eprintln!("skip: {root:?} not present (set SOUL_REAL_LIBRARY)");
+            return;
+        }
+        let threads = 8;
+        let roots = std::slice::from_ref(&root);
+        let empty = HashMap::new();
+        // Warm the OS file cache so the two timed passes both read warm.
+        let _ = Library::scan_many_incremental(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &mut |_| {},
+            &empty,
+        );
+
+        let t = std::time::Instant::now();
+        let plain = Library::scan_many_incremental(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &mut |_| {},
+            &empty,
+        )
+        .unwrap();
+        let plain_ms = t.elapsed().as_millis();
+
+        let mut partials = 0usize;
+        let t = std::time::Instant::now();
+        let streamed = Library::scan_many_incremental_streaming(
+            roots,
+            &[],
+            threads,
+            &AtomicUsize::new(threads),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &empty,
+            &mut |_| partials += 1,
+        )
+        .unwrap();
+        let stream_ms = t.elapsed().as_millis();
+
+        let n = plain.library.len();
+        assert_eq!(n, streamed.library.len(), "both scans see the same tracks");
+        let overhead = if plain_ms > 0 {
+            (stream_ms as f64 - plain_ms as f64) / plain_ms as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\nREAL streaming overhead ({n} tracks, {threads} threads, warm I/O):\n  \
+             non-streaming: {plain_ms} ms\n  \
+             streaming:     {stream_ms} ms  ({partials} partials)\n  \
+             overhead:      {overhead:+.1}%  ({:+} ms)\n",
+            stream_ms as i128 - plain_ms as i128
         );
     }
 
