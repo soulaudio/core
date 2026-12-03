@@ -4,6 +4,8 @@
 //! timestamp parsing is sealed to this crate (see architecture-tests).
 #![forbid(unsafe_code)]
 
+mod decode;
 mod model;
 
+pub use decode::decode_bytes;
 pub use model::{LyricLine, LyricWord, Lyrics, LyricsKind, LyricsMeta};
