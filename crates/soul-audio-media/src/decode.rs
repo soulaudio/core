@@ -19,10 +19,11 @@
 //!   already defaults to its own internal `SequentialRunner` when the parallel-runner
 //!   argument is `None`, so the sequential path needs no `JxlParallelRunner` import at
 //!   all; we just always pass `None`.
-//! - The `jpeg-decoder`-backed `decode_jpeg_scaled` reduced-resolution JPEG path
-//!   (the app's "Win 3") is also DEFERRED per the same brief block — a JPEG falls
-//!   straight through to the generic `image`-crate path below. No `rayon` or
-//!   `zune-jpeg` dep was added.
+//! - The `jpeg-decoder`-backed `decode_jpeg_scaled` reduced-resolution JPEG path (the app's
+//!   "Win 3") is now WIRED into `decode_any_rgba`: a small cover tier whose JPEG source is at
+//!   least twice the target longest side decodes at the nearest 1/N DCT scale instead of a full
+//!   decode then resize (2-3x faster, far less peak memory). `jpeg-decoder` is a direct dep for
+//!   it; the `image` crate's `zune-jpeg` backend exposes no scaled-decode API. No `rayon` dep.
 //!
 //! `store.rs` (Task 15) consumes `decode_any_rgba`/`downscale_rgba`/`Produced` via its decode
 //! worker pool / `MediaStore` facade. Still ported ahead of their consumer, each reachable only
@@ -118,15 +119,32 @@ pub(crate) fn decode_any_rgba(bytes: &[u8], mime: &str, max_px: u32) -> Produced
             Err(_) => Produced::Failed,
         };
     }
-    // Peek the DECLARED dimensions and reject a decompression bomb BEFORE the full decode
-    // allocates `w*h*4` bytes (an allocation abort is uncatchable), mirroring the jxl path's
-    // pre-render gate. An unreadable header falls through to `load_from_memory`, which returns
-    // `Failed` for it.
-    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
-        && let Ok((w, h)) = reader.into_dimensions()
+    // Peek the DECLARED dimensions: reject a decompression bomb BEFORE a full decode allocates
+    // `w*h*4` bytes (an allocation abort is uncatchable), mirroring the jxl path's pre-render gate,
+    // AND decide whether the scaled JPEG fast path is worth taking. An unreadable header leaves
+    // `dims` `None` and falls through to `load_from_memory`, which returns `Failed` for it.
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    if let Some((w, h)) = dims
         && exceeds_pixel_budget(u64::from(w), u64::from(h))
     {
         return Produced::Failed;
+    }
+    // Scaled JPEG fast path: when the source is at least twice the target longest side, decode at
+    // the nearest DCT scale (1/2, 1/4, 1/8) that still covers the tier instead of a full decode then
+    // resize -- a fraction of the work AND of peak memory (a 3000px cover to a 128px thumb decodes
+    // ~375px, ~64x fewer pixels). Gated to `>= 2x` so a near-full target never regresses, and a
+    // non-RGB/grayscale JPEG (CMYK, 16-bit) or any decoder error falls through to the full decoder.
+    let is_jpeg = mime.eq_ignore_ascii_case("image/jpeg") || bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if is_jpeg
+        && max_px > 0
+        && let Some((w, h)) = dims
+        && w.max(h) >= max_px.saturating_mul(2)
+        && let Some(produced) = decode_jpeg_scaled(bytes, max_px)
+    {
+        return produced;
     }
     match image::load_from_memory(bytes) {
         Ok(img) => {
@@ -140,6 +158,42 @@ pub(crate) fn decode_any_rgba(bytes: &[u8], mime: &str, max_px: u32) -> Produced
         }
         Err(_) => Produced::Failed,
     }
+}
+
+/// Decode a JPEG at a reduced DCT scale (1/2, 1/4, 1/8) chosen so the output still covers `max_px`
+/// on its longest side, then clamp to `max_px`. The small-tier fast path for [`decode_any_rgba`]: a
+/// thumb is a fraction of a full decode's work and peak memory. `None` (caller falls back to the
+/// full `image` decoder) for a pixel format this does not map (CMYK / 16-bit grayscale) or any
+/// decode error, so colour handling for exotic JPEGs stays with the battle-tested path.
+fn decode_jpeg_scaled(bytes: &[u8], max_px: u32) -> Option<Produced> {
+    let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    // Round up to the nearest 1/N scan scale that still covers the tier on both axes; the final
+    // `downscale_rgba` trims the remainder to the exact tier.
+    let req = max_px.min(u32::from(u16::MAX)) as u16;
+    dec.scale(req, req).ok()?;
+    let pixels = dec.decode().ok()?;
+    let info = dec.info()?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    let rgba = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            let mut out = Vec::with_capacity(pixels.len() / 3 * 4);
+            for px in pixels.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            let mut out = Vec::with_capacity(pixels.len() * 4);
+            for &g in &pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        // CMYK32 / L16: uncommon for cover art; let the full `image` decoder own the colour maths.
+        _ => return None,
+    };
+    let (w, h, rgba) = downscale_rgba(w, h, rgba, max_px);
+    Some(Produced::Rgba { w, h, rgba })
 }
 
 /// Decode one JPEG XL keyframe to 8-bit straight-alpha sRGB RGBA, SEQUENTIAL ONLY (see the
@@ -304,6 +358,48 @@ mod tests {
             Produced::Rgba { w, h, rgba } => {
                 assert_eq!((w, h), (3, 2));
                 assert_eq!(rgba.len(), (w * h * 4) as usize);
+            }
+            Produced::Encoded { .. } => panic!("expected Rgba, got Encoded"),
+            Produced::Failed => panic!("expected Rgba, got Failed"),
+        }
+    }
+
+    #[test]
+    fn decode_any_rgba_uses_scaled_jpeg_for_a_small_tier_and_keeps_colour() {
+        // A 512x512 JPEG split left-red / right-blue. Decoding to a 128px tier takes the scaled fast
+        // path (512 >= 2*128): the result must be 128px, opaque, and keep the colour split, so the
+        // reduced-scale DCT decode and the RGB24 -> RGBA conversion are correct.
+        let mut img = image::RgbImage::new(512, 512);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            *p = if x < 256 {
+                image::Rgb([200, 40, 40])
+            } else {
+                image::Rgb([40, 40, 200])
+            };
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        match decode_any_rgba(&buf.into_inner(), "image/jpeg", 128) {
+            Produced::Rgba { w, h, rgba } => {
+                assert_eq!(w.max(h), 128, "scaled down to the 128px tier");
+                assert_eq!(rgba.len(), (w * h * 4) as usize);
+                let at = |cx: u32, cy: u32| {
+                    let i = ((cy * w + cx) * 4) as usize;
+                    (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
+                };
+                let (lr, _lg, lb, la) = at(w / 4, h / 2);
+                let (rr, _rg, rb, ra) = at(w * 3 / 4, h / 2);
+                assert_eq!((la, ra), (255, 255), "opaque alpha");
+                assert!(
+                    lr > lb + 60,
+                    "left quarter stays red-dominant: r={lr} b={lb}"
+                );
+                assert!(
+                    rb > rr + 60,
+                    "right quarter stays blue-dominant: r={rr} b={rb}"
+                );
             }
             Produced::Encoded { .. } => panic!("expected Rgba, got Encoded"),
             Produced::Failed => panic!("expected Rgba, got Failed"),

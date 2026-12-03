@@ -23,6 +23,11 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
 ] }
 jxl = "0.8"
+# Reduced-resolution JPEG decode (1/2, 1/4, 1/8 DCT scaling) for the small cover tiers: a thumb is
+# the nearest 1/N decode, not a full decode then resize -- a fraction of the work AND peak memory
+# for a large source. Pure Rust (keeps the crate C-free and DAP-portable); the `image` crate's
+# zune-jpeg backend has no scaled-decode API, so this is a direct dep used only on the fast path.
+jpeg-decoder = "0.3"
 thumbhash = "0.1"
 libm = "0.2"
 anyhow = "1"
