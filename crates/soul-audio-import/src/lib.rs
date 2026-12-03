@@ -2100,8 +2100,10 @@ fn scan_incremental_inner(
     // Per file: its first baked track.
     let mut first_of = Vec::with_capacity(current.len());
     let mut live: HashSet<u32> = HashSet::with_capacity(current.len());
-    for (i, (p, stamp)) in current.iter().enumerate() {
-        let r = &raw[i];
+    // Consume `raw` (owned `RawTrack` per file) so each track's record can be MOVED into the
+    // metadata cache below instead of cloned - one fewer deep `RawTrack` clone (title/artist/
+    // album/...) per file on every rescan. `raw` is read only by index here and not after.
+    for (i, ((p, stamp), r)) in current.iter().zip(raw).enumerate() {
         first_of.push(tracks_raw.len());
         let mut fresh_uid = |u: u32, id: &mut Identity| -> std::io::Result<u32> {
             if u == 0 || !live.insert(u) {
@@ -2141,7 +2143,7 @@ fn scan_incremental_inner(
                 for (s, c) in table.iter().enumerate() {
                     let (u, au) = seg_uids[i][s];
                     let u = fresh_uid(u, &mut id)?;
-                    let v = virtual_track(r, &c.spec);
+                    let v = virtual_track(&r, &c.spec);
                     entry.segments.push(SegmentIdentity {
                         uid: u,
                         start_sample: c.spec.start_sample,
@@ -2162,7 +2164,7 @@ fn scan_incremental_inner(
             p.clone(),
             MetaEntry {
                 stamp: *stamp,
-                raw: r.clone(),
+                raw: r,
                 segments: segs[i].clone().unwrap_or_default(),
             },
         );
