@@ -159,6 +159,33 @@ fn partial_library(entries: &[(PathBuf, IndexBlob)]) -> Library {
     }
 }
 
+/// A stable fingerprint of the loudness stamped across a bake's tracks: each track's audio
+/// key folded with its metrics (bit-exact). Equal fingerprint means the same loudness was
+/// applied, so a warm rescan can prove the baked loudness is unchanged before reusing the
+/// prior bytes. Deterministic within a run (where it is compared); never persisted.
+fn loudness_fingerprint(tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>) -> u64 {
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x0000_0100_0000_01b3) // FNV-1a prime
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for (audio_key, loudness) in tracks {
+        h = mix(h, audio_key);
+        match loudness {
+            Some(m) => {
+                h = mix(h, 0xA5A5_A5A5);
+                h = mix(h, u64::from(m.integrated_lufs.to_bits()));
+                h = mix(h, u64::from(m.lra.to_bits()));
+                h = mix(h, u64::from(m.true_peak_dbtp.to_bits()));
+                h = mix(h, u64::from(m.plr.to_bits()));
+                h = mix(h, u64::from(m.dr.to_bits()));
+            }
+            None => h = mix(h, 0),
+        }
+    }
+    h
+}
+
 /// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
 /// check a baked blob's version without constructing a reader themselves.
 #[must_use]
@@ -267,8 +294,13 @@ pub struct RootScan {
     /// The updated warm cache: its identity is persisted durably before the bake
     /// is published; the metadata half makes the next scan a warm diff.
     pub cache: ScanCache,
-    /// The freshly baked `.soulidx` bytes for this root (shared [`IndexBlob`]).
+    /// The baked `.soulidx` bytes for this root (shared [`IndexBlob`]) - freshly baked,
+    /// OR the prior bytes reused verbatim when nothing in this root changed (see
+    /// [`scan_many_incremental_reusing`](Library::scan_many_incremental_reusing)).
     pub bytes: IndexBlob,
+    /// Fingerprint of the loudness this bake stamped (audio-key -> metrics). Carried so the
+    /// next warm rescan can tell the applied loudness is unchanged and reuse `bytes`.
+    pub loudness_hash: u64,
     /// Files present in the prior cache but gone from disk, sorted.
     pub removed: Vec<PathBuf>,
     /// Vanished tracks matched to a new path (uid kept), sorted by new path.
@@ -397,6 +429,36 @@ impl Library {
         progress: &mut dyn FnMut(ScanProgress),
         loudness: &HashMap<u64, LoudnessRec>,
     ) -> anyhow::Result<IncrementalBuild> {
+        Self::scan_many_incremental_reusing(
+            roots,
+            priors,
+            max_threads,
+            target,
+            progress,
+            loudness,
+            &[],
+        )
+    }
+
+    /// Like [`scan_many_incremental`](Self::scan_many_incremental) but given each root's
+    /// PRIOR baked `(bytes, loudness_hash)` (aligned with `roots`; `None` = no prior / cold).
+    /// A root whose scan changed NOTHING - no file added/changed/removed, no identity
+    /// move/ghost/relink, no journal line read - AND whose stamped loudness hashes the same
+    /// as the prior bake reuses the prior bytes verbatim, skipping the O(n log n) index bake.
+    /// This is the common watcher-noise rescan (a non-audio change inside a watched root):
+    /// the walk still runs, but the rebuild/bake does not. Reuse is byte-exact - the inputs
+    /// that determine the bake (the track records + the stamped loudness) are proven equal -
+    /// so the published library is identical to a re-bake, just cheaper.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_many_incremental_reusing(
+        roots: &[PathBuf],
+        priors: &[ScanCache],
+        max_threads: usize,
+        target: &AtomicUsize,
+        progress: &mut dyn FnMut(ScanProgress),
+        loudness: &HashMap<u64, LoudnessRec>,
+        prior_bakes: &[Option<(IndexBlob, u64)>],
+    ) -> anyhow::Result<IncrementalBuild> {
         let max_threads = max_threads.max(1);
         let mut counts = Vec::with_capacity(roots.len());
         let mut source_uids = Vec::with_capacity(roots.len());
@@ -427,11 +489,35 @@ impl Library {
                     }
                 }
             }
-            // A bake failure for a root is a scan error for that root, surfaced like
-            // an unreadable root.
-            let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
-                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
-                .into();
+            // Fingerprint the stamped loudness (over the now-final input) so this bake and
+            // the next warm rescan can tell the applied loudness is unchanged.
+            let loudness_hash = loudness_fingerprint(
+                outcome
+                    .input
+                    .tracks
+                    .iter()
+                    .map(|t| (t.audio_key, t.loudness)),
+            );
+            // Nothing in the root changed: no file touched, no identity reconciled, no
+            // journal read -> the input is byte-identical to the prior bake's input.
+            let unchanged = outcome.added.is_empty()
+                && outcome.changed.is_empty()
+                && outcome.removed.is_empty()
+                && outcome.moves.is_empty()
+                && outcome.ghosts.is_empty()
+                && outcome.relinked.is_empty()
+                && outcome.journal_mark.is_empty();
+            // Reuse the prior bytes verbatim when the input AND the stamped loudness are both
+            // proven unchanged; otherwise bake. A bake failure for a root is a scan error for
+            // that root, surfaced like an unreadable root.
+            let bytes: IndexBlob = match prior_bakes.get(i).and_then(Option::as_ref) {
+                Some((prior_bytes, prior_hash)) if unchanged && *prior_hash == loudness_hash => {
+                    prior_bytes.clone()
+                }
+                _ => soul_audio_import::bake_input(&outcome.input)
+                    .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
+                    .into(),
+            };
             // Keep the baked bytes so an unaffected root can be reused verbatim on a
             // scoped rescan; the reader and the carried-back copy SHARE one allocation
             // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
@@ -447,6 +533,7 @@ impl Library {
                 source_uid,
                 cache: outcome.cache,
                 bytes,
+                loudness_hash,
                 removed: outcome.removed,
                 moves: outcome.moves,
                 ghosts: outcome.ghosts,
@@ -586,6 +673,13 @@ impl Library {
                     }
                 }
             }
+            let loudness_hash = loudness_fingerprint(
+                outcome
+                    .input
+                    .tracks
+                    .iter()
+                    .map(|t| (t.audio_key, t.loudness)),
+            );
             let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
                 .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
                 .into();
@@ -599,6 +693,7 @@ impl Library {
                 source_uid,
                 cache: outcome.cache,
                 bytes,
+                loudness_hash,
                 removed: outcome.removed,
                 moves: outcome.moves,
                 ghosts: outcome.ghosts,
