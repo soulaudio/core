@@ -4,10 +4,15 @@
 use crate::lrc::parse_lrc;
 use crate::model::{LyricLine, Lyrics, LyricsKind, LyricsMeta};
 
+/// Build [`Lyrics`] from an embedded text block (Vorbis `LYRICS` / ID3 `USLT` /
+/// MP4 `©lyr`). The block may itself be LRC, so it is parsed with [`parse_lrc`],
+/// degrading to plain lyrics when it carries no timestamps.
 pub fn from_embedded_text(text: &str) -> Lyrics {
     parse_lrc(text)
 }
 
+/// Build line-synced [`Lyrics`] from ID3 `SYLT` `(time_ms, text)` pairs. The
+/// pairs are sorted by time; an empty input yields `Plain` lyrics.
 pub fn from_sylt_pairs(mut pairs: Vec<(u32, String)>) -> Lyrics {
     pairs.sort_by_key(|(t, _)| *t);
     let lines = pairs

@@ -155,6 +155,7 @@ fn verify() -> Result<(), String> {
         &["doc", "--no-deps", "-p", "soul-audio-organize"][..],
         &["doc", "--no-deps", "-p", "soul-audio-catalog"][..],
         &["doc", "--no-deps", "-p", "soul-audio-multicatalog"][..],
+        &["doc", "--no-deps", "-p", "soul-audio-lyrics"][..],
         &[
             "doc",
             "--no-deps",

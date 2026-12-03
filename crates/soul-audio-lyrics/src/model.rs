@@ -17,6 +17,7 @@ pub enum LyricsKind {
 pub struct LyricLine {
     /// Start time in milliseconds, or `None` for a plain/untimed line.
     pub time_ms: Option<u32>,
+    /// The line's display text (for Enhanced-LRC, the word texts concatenated).
     pub text: String,
     /// Word timing for Enhanced-LRC lines; `None` otherwise.
     pub words: Option<Vec<LyricWord>>,
@@ -25,15 +26,20 @@ pub struct LyricLine {
 /// A word with its start time (Enhanced-LRC).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricWord {
+    /// Start time of this word in milliseconds.
     pub time_ms: u32,
+    /// The word's text (the span up to the next word stamp).
     pub text: String,
 }
 
 /// LRC metadata tags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LyricsMeta {
+    /// The `[ti:]` title tag, if present.
     pub title: Option<String>,
+    /// The `[ar:]` artist tag, if present.
     pub artist: Option<String>,
+    /// The `[al:]` album tag, if present.
     pub album: Option<String>,
 }
 
@@ -42,14 +48,17 @@ pub struct LyricsMeta {
 pub struct Lyrics {
     /// Lines sorted by `time_ms` (ties stable); plain lyrics keep source order.
     pub lines: Vec<LyricLine>,
+    /// Whether these lyrics are plain, line-synced, or word-synced.
     pub kind: LyricsKind,
     /// The `[offset:+/-ms]` tag (milliseconds). Consumers apply it to `time_ms`;
     /// the stored line times stay raw so parsing is inspectable/testable.
     pub offset_ms: i32,
+    /// The parsed LRC metadata tags (`[ti:]/[ar:]/[al:]`).
     pub meta: LyricsMeta,
 }
 
 impl Lyrics {
+    /// Whether the lyrics carry timestamps (line- or word-synced, not plain).
     pub fn is_synced(&self) -> bool {
         matches!(self.kind, LyricsKind::LineSynced | LyricsKind::WordSynced)
     }

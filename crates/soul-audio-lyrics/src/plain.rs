@@ -2,6 +2,8 @@
 
 use crate::model::{LyricLine, Lyrics, LyricsKind, LyricsMeta};
 
+/// Parse plain (untimed) lyric text into a [`Lyrics`] with one `Plain` line per
+/// non-empty source line. Trailing whitespace is trimmed and blank lines dropped.
 pub fn parse_plain(text: &str) -> Lyrics {
     let lines = text
         .lines()
