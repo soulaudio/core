@@ -1012,6 +1012,25 @@ pub const SCAN_CACHE_VERSION: u32 = 6;
 /// log: the first core-owned binary format.
 pub const IDENTITY_VERSION: u32 = 1;
 
+/// Metadata-normalization revision (genre / artist canonicalization). Bump on
+/// any change that alters normalized output for the same raw tags.
+/// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208).
+const NORM_REV: u32 = 2;
+
+/// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
+/// `.soulidx` format version, or a change to metadata normalization. The
+/// scan-reuse fingerprint folds this in, so a baked blob produced by an older
+/// build is never reused across such a change.
+///
+/// Today baked bytes live only in memory (a fresh process re-bakes once), so
+/// this is a safety belt for any on-disk byte cache (e.g. a server that persists
+/// baked sources): such a cache MUST key on this, and it also future-proofs the
+/// in-memory reuse fingerprint. Low 32 bits = [`NORM_REV`]; high bits = the
+/// `.soulidx` [`FORMAT_VERSION`](soul_audio_index::FORMAT_VERSION), so a format
+/// bump invalidates reuse automatically.
+pub const BAKE_OUTPUT_VERSION: u64 =
+    ((soul_audio_index::FORMAT_VERSION as u64) << 32) | NORM_REV as u64;
+
 /// The identity of one live track: its uid and album uid, plus what
 /// reconciliation needs to recognise its audio after a move (key, duration,
 /// MBID) — kept here so identity works without the metadata cache.
@@ -1655,7 +1674,7 @@ pub fn scan_incremental_throttled_streaming(
 #[must_use]
 pub fn audio_file_count(root: &Path) -> usize {
     let mut cx = walk::WalkCtx::default();
-    let _ = walk::walk(root, &mut cx, 0, &mut |_| {});
+    let _ = walk::walk(root, &mut cx, 0, &NEVER_CANCEL, &mut |_| {});
     cx.out.audio.len()
 }
 
@@ -1694,7 +1713,7 @@ fn scan_incremental_inner(
     //    listing. A file whose metadata cannot be read is treated as not
     //    present (it may become a ghost with reason `Unreadable`).
     let mut cx = WalkCtx::default();
-    walk::walk(root, &mut cx, 0, progress)?;
+    walk::walk(root, &mut cx, 0, cancel, progress)?;
     let WalkCtx {
         out: mut walked,
         skips,
@@ -3608,7 +3627,7 @@ mod cover_parity_tests {
         let new = load_covers(&out.covers);
         // The albums' dirs and representative tracks, as the scan saw them.
         let mut cx = WalkCtx::default();
-        walk::walk(root, &mut cx, 0, &mut |_| {}).unwrap();
+        walk::walk(root, &mut cx, 0, &NEVER_CANCEL, &mut |_| {}).unwrap();
         let raw: Vec<RawTrack> = cx
             .out
             .audio

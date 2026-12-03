@@ -190,6 +190,22 @@ fn loudness_fingerprint(tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>
     h
 }
 
+/// The scan-reuse fingerprint for one root: the stamped loudness folded with the
+/// walk's side-file hash and [`soul_audio_import::BAKE_OUTPUT_VERSION`] (so a
+/// `.soulidx` format or metadata-normalization change invalidates reuse). The
+/// audio diff alone misses a side-file-only change (a new booklet scan, a
+/// retouched cover, an edited cue), which still moves the bake, so reuse requires
+/// both this fingerprint and an empty diff to agree. BOTH the streaming and the
+/// reusing scan paths MUST compute this identically, or a full rescan and a later
+/// scoped rescan disagree on the stored hash and the root re-bakes needlessly.
+fn bake_fingerprint(
+    tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>,
+    side_hash: u64,
+) -> u64 {
+    (loudness_fingerprint(tracks) ^ side_hash ^ soul_audio_import::BAKE_OUTPUT_VERSION)
+        .wrapping_mul(0x0000_0100_0000_01b3)
+}
+
 /// The `.soulidx` format version of `blob`, or `None` if unreadable. Lets consumers
 /// check a baked blob's version without constructing a reader themselves.
 #[must_use]
@@ -498,18 +514,14 @@ impl Library {
                     }
                 }
             }
-            // Combined bake fingerprint: the stamped loudness folded with the walk's
-            // side-file hash. The audio diff alone misses a side-file-only change (a new
-            // booklet scan, a retouched cover, an edited cue), which still moves the bake, so
-            // reuse requires both this fingerprint and the empty diff to agree.
-            let loudness_hash = (loudness_fingerprint(
+            let loudness_hash = bake_fingerprint(
                 outcome
                     .input
                     .tracks
                     .iter()
                     .map(|t| (t.audio_key, t.loudness)),
-            ) ^ outcome.side_hash)
-                .wrapping_mul(0x0000_0100_0000_01b3);
+                outcome.side_hash,
+            );
             // Nothing in the root changed: no file touched, no identity reconciled, no
             // journal read -> the input is byte-identical to the prior bake's input.
             let unchanged = outcome.added.is_empty()
@@ -688,12 +700,13 @@ impl Library {
                     }
                 }
             }
-            let loudness_hash = loudness_fingerprint(
+            let loudness_hash = bake_fingerprint(
                 outcome
                     .input
                     .tracks
                     .iter()
                     .map(|t| (t.audio_key, t.loudness)),
+                outcome.side_hash,
             );
             let bytes: IndexBlob = soul_audio_import::bake_input(&outcome.input)
                 .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?

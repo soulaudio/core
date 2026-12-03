@@ -1068,6 +1068,63 @@ mod tests {
         );
     }
 
+    /// Regression: a full (STREAMING) rescan and a later scoped (REUSING) rescan
+    /// must compute an identical reuse fingerprint. Both now go through
+    /// `bake_fingerprint`; before that unification the streaming path stored a
+    /// differently-derived hash, so a no-change scoped rescan after a manual
+    /// Rescan always mismatched and re-baked needlessly.
+    #[test]
+    fn streaming_then_scoped_nochange_rescan_reuses_bytes() {
+        let root = tmpdir("rescan_stream_then_scoped");
+        std::fs::write(root.join("a1.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("a2.wav"), wav(48_000, 48_000)).unwrap();
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        let affected: HashSet<PathBuf> = [root.clone()].into_iter().collect();
+
+        // Full/manual rescan through the STREAMING path (affected: None).
+        store
+            .rescan_streaming(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        let before = bytes_for(&store, &root);
+
+        // A scoped rescan that finds nothing changed must REUSE (not re-bake),
+        // which only holds if the streaming path stored the same fingerprint the
+        // reusing path computes.
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                Some(&affected),
+                &HashMap::new(),
+                1,
+                &target,
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&bytes_for(&store, &root), &before),
+            "streaming-baked then scoped-unchanged must reuse (the two paths must agree on the fingerprint)"
+        );
+    }
+
     #[test]
     fn rescan_persist_failure_holds_prior_bytes_and_lists_not_saved() {
         let root_a = tmpdir("rescan_fail_a");
