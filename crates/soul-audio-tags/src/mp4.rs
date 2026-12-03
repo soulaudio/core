@@ -62,6 +62,7 @@ const COVR: [u8; 4] = *b"covr";
 const WRT: [u8; 4] = [0xA9, b'w', b'r', b't']; // ©wrt
 const SOAR: [u8; 4] = *b"soar"; // sort artist
 const SOAA: [u8; 4] = *b"soaa"; // sort album artist
+const LYR: [u8; 4] = [0xA9, b'l', b'y', b'r']; // ©lyr (embedded lyric text)
 
 /// Read one atom header at the (caller-positioned) current stream position
 /// `pos`, bounded by the enclosing container's absolute end
@@ -163,6 +164,7 @@ fn raw_key_str(key: [u8; 4]) -> &'static str {
         DAY => "©day",
         GEN => "©gen",
         WRT => "©wrt",
+        LYR => "©lyr",
         TRKN => "trkn",
         DISK => "disk",
         COVR => "covr",
@@ -172,7 +174,10 @@ fn raw_key_str(key: [u8; 4]) -> &'static str {
 
 /// A UTF-8 text `data` atom (type-indicator `1`): decode `payload_len` bytes
 /// into `scratch` and hand it to `sink` under `key`'s mapped [`Field`].
-/// Unrecognized keys are silently skipped (nothing sensible to map).
+/// `©lyr` carries the embedded lyric text, which maps to no single [`Field`]
+/// (the owned sink keys lyrics off the raw key, like Vorbis `LYRICS`), so it
+/// is surfaced with a `None` field. Any other unrecognized key is silently
+/// skipped (nothing sensible to map).
 fn handle_text_key<S: embedded_io::Read>(
     src: &mut S,
     key: [u8; 4],
@@ -180,13 +185,14 @@ fn handle_text_key<S: embedded_io::Read>(
     scratch: &mut [u8],
     sink: &mut impl TagSink,
 ) -> Result<(), TagError> {
-    let Some(field) = field_for_key(key) else {
+    let field = field_for_key(key);
+    if field.is_none() && key != LYR {
         return Ok(());
-    };
+    }
     let cap = payload_len.min(scratch.len() as u64) as usize;
     read_exact(src, &mut scratch[..cap])?;
     let text = utf8_prefix(&scratch[..cap]);
-    sink.text(Some(field), raw_key_str(key), text);
+    sink.text(field, raw_key_str(key), text);
     Ok(())
 }
 
@@ -918,6 +924,34 @@ mod tests {
             c.fields
                 .iter()
                 .any(|(f, _, v)| *f == Some(Field::Title) && v == "Test Title")
+        );
+    }
+
+    #[test]
+    fn mp4_lyr_surfaces_lyric_text_to_the_sink() {
+        // `©lyr` carries the embedded lyric text; it maps to no single Field,
+        // so it surfaces with a `None` field under the raw key "©lyr".
+        let entries = ilst(&[text_entry(&LYR, "[00:01.00]Hi")]);
+        let moov_body = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&mvhd_v0(44_100, 1000));
+            v.extend_from_slice(&udta(&meta(&entries)));
+            v
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&atom(b"ftyp", b"M4A \0\0\0\0M4A mp42isom"));
+        bytes.extend_from_slice(&atom(b"moov", &moov_body));
+
+        let mut src = SliceSource::new(&bytes);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_mp4(&mut src, &mut scratch, &mut c).unwrap();
+        assert!(
+            c.fields
+                .iter()
+                .any(|(f, k, v)| f.is_none() && k == "\u{00a9}lyr" && v == "[00:01.00]Hi"),
+            "©lyr -> (None, \"©lyr\", text): {:?}",
+            c.fields
         );
     }
 

@@ -57,6 +57,7 @@ const MANIFEST: &[(&str, Tier)] = &[
     ("soul-audio-artbake", Tier::StdAdapter),
     ("soul-audio-multicatalog", Tier::StdAdapter),
     ("soul-audio-library", Tier::StdAdapter),
+    ("soul-audio-lyrics", Tier::StdAdapter), // pure lyric parsing (std: String + charset decode)
     ("soul-audio-media", Tier::StdAdapter),
     // reserved (planned) — enforced the moment they land in the workspace:
     ("soul-audio-remote", Tier::StdAdapter),

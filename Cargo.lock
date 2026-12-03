@@ -2570,9 +2570,11 @@ dependencies = [
  "soul-audio-catalog",
  "soul-audio-import",
  "soul-audio-index",
+ "soul-audio-lyrics",
  "soul-audio-multicatalog",
  "soul-audio-playlist",
  "soul-audio-repository",
+ "soul-audio-tags",
 ]
 
 [[package]]
@@ -2581,6 +2583,14 @@ version = "0.1.0"
 dependencies = [
  "soul-audio-core",
  "soul-audio-desktop",
+]
+
+[[package]]
+name = "soul-audio-lyrics"
+version = "0.1.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
 ]
 
 [[package]]

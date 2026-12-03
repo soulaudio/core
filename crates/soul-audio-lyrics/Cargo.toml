@@ -1,0 +1,15 @@
+[package]
+name = "soul-audio-lyrics"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure lyric parsing: LRC / Enhanced-LRC / plain / embedded text into a timed-line model."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+encoding_rs = "0.8"
+chardetng = "0.1"

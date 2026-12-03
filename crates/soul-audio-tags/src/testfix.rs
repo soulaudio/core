@@ -64,6 +64,24 @@ pub(crate) fn ufid_frame(owner: &str, id: &str) -> Vec<u8> {
     b
 }
 
+/// Build a v2.3 `USLT` unsynchronised-lyrics frame (UTF-8): encoding byte
+/// `0x03`, a 3-byte language code, a NUL-terminated descriptor, then the
+/// lyric text.
+pub(crate) fn uslt_frame(lang: &[u8; 3], descriptor: &str, lyrics: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x03); // UTF-8
+    body.extend_from_slice(lang);
+    body.extend_from_slice(descriptor.as_bytes());
+    body.push(0); // NUL terminating the descriptor
+    body.extend_from_slice(lyrics.as_bytes());
+    let mut b = Vec::new();
+    b.extend_from_slice(b"USLT");
+    b.extend_from_slice(&(body.len() as u32).to_be_bytes()); // v2.3 plain size
+    b.extend_from_slice(&[0, 0]); // flags
+    b.extend_from_slice(&body);
+    b
+}
+
 /// Build an `APIC` frame (UTF-8 encoding, MIME string, picture type, empty
 /// description, then raw image bytes).
 pub(crate) fn apic(mime: &str, ptype: u8, data: &[u8]) -> Vec<u8> {

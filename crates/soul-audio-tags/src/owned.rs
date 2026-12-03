@@ -43,11 +43,15 @@ pub struct Tags {
     pub genre: Option<String>,
     pub composer: Option<String>,
     pub pictures: Vec<Picture>,
-    /// An embedded lyrics tag is present (Vorbis `LYRICS` / `UNSYNCEDLYRICS`;
-    /// ID3 `USLT` and MP4 `©lyr` are not read yet).
+    /// An embedded lyrics tag is present (Vorbis `LYRICS` / `UNSYNCEDLYRICS`,
+    /// ID3 `USLT`, or MP4 `©lyr`). ID3 `SYLT` (binary synced) is not read.
     pub has_lyrics: bool,
     /// The embedded lyrics carry `[mm:ss` line timestamps.
     pub lyrics_synced: bool,
+    /// The raw embedded lyric text (synced LRC or plain) when present, from
+    /// Vorbis `LYRICS` / `UNSYNCEDLYRICS`, ID3 `USLT`, or MP4 `©lyr`. `None`
+    /// when untagged.
+    pub lyrics_text: Option<String>,
     /// ReplayGain/R128 track gain, in dB. `None` if untagged.
     pub track_gain_db: Option<f32>,
     /// ReplayGain/R128 album gain, in dB. `None` if untagged.
@@ -97,14 +101,21 @@ impl TagSink for OwnedTags {
     /// and general tagging convention (the first value is the canonical
     /// single one; later repeats are considered supplementary).
     fn text(&mut self, field: Option<Field>, raw_key: &str, value: &str) {
+        // Embedded lyrics arrive with a `None` field, keyed by the source's raw
+        // key: Vorbis `LYRICS`/`UNSYNCEDLYRICS`, ID3 `USLT`, MP4 `©lyr`. The
+        // booleans accumulate (OR); the raw text block (synced LRC or plain) is
+        // stored verbatim (a later block, were one present, wins).
         if field.is_none()
             && (raw_key.eq_ignore_ascii_case("LYRICS")
-                || raw_key.eq_ignore_ascii_case("UNSYNCEDLYRICS"))
+                || raw_key.eq_ignore_ascii_case("UNSYNCEDLYRICS")
+                || raw_key.eq_ignore_ascii_case("USLT")
+                || raw_key == "\u{00a9}lyr")
         {
             self.tags.has_lyrics = true;
             self.tags.lyrics_synced |= crate::side::lyrics_flags(value.as_bytes())
                 & soul_audio_catalog::LYRICS_SYNCED
                 != 0;
+            self.tags.lyrics_text = Some(value.into());
         }
         let Some(field) = field else { return };
         match field {
@@ -785,5 +796,35 @@ mod tests {
         ])))
         .unwrap();
         assert!(t.has_lyrics && t.lyrics_synced);
+    }
+
+    #[test]
+    fn read_owned_captures_vorbis_synced_lyrics_text() {
+        // A FLAC carrying a synced LRC `LYRICS` block surfaces the raw lyric
+        // text on `lyrics_text`, alongside `has_lyrics` and the `lyrics_synced`
+        // bit the `[mm:ss` timestamp sets. FLAC is the real target: the library.
+        let (t, _) = read_owned(&mut SliceSource::new(&flac_fixture(&[
+            "LYRICS=[00:01.00]Hi",
+        ])))
+        .unwrap();
+        assert_eq!(t.lyrics_text.as_deref(), Some("[00:01.00]Hi"));
+        assert!(t.has_lyrics && t.lyrics_synced);
+    }
+
+    #[test]
+    fn owned_sink_captures_lyrics_text_from_every_source_key() {
+        // The owned sink stores `lyrics_text` for each embedded-lyric source:
+        // Vorbis `LYRICS`/`UNSYNCEDLYRICS`, ID3 `USLT`, MP4 `©lyr` (each arrives
+        // with a `None` field and is recognized by its raw key).
+        for key in ["LYRICS", "UNSYNCEDLYRICS", "USLT", "\u{00a9}lyr"] {
+            let mut sink = OwnedTags::default();
+            sink.text(None, key, "[00:01.00]Hi");
+            assert_eq!(
+                sink.tags.lyrics_text.as_deref(),
+                Some("[00:01.00]Hi"),
+                "{key}"
+            );
+            assert!(sink.tags.has_lyrics && sink.tags.lyrics_synced, "{key}");
+        }
     }
 }

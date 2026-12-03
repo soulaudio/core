@@ -17,6 +17,10 @@
 //!   interpreted; such a frame's body would be parsed as raw text/binary,
 //!   which is wrong but *safe* (bounded reads, no panics). These flags are
 //!   essentially unused in the wild.
+//! - `SYLT` (synchronised lyrics: a binary frame of timestamp+text pairs) is
+//!   deferred to a follow-up. Only `USLT` (the unsynchronised lyric text) is
+//!   surfaced here; the synced-LRC path the player needs is carried by Vorbis
+//!   `LYRICS` on FLAC, the real target library.
 
 use crate::locate;
 use crate::util::{
@@ -627,6 +631,38 @@ fn write_u32(out: &mut [u8], mut v: u32) -> usize {
     i
 }
 
+/// `USLT` (unsynchronised lyrics): `encoding · language(3) · descriptor
+/// (NUL-terminated, in that encoding) · lyric text (in that encoding)`. The
+/// language and descriptor are skipped; only the lyric text is surfaced, under
+/// a `None` field and the raw key `"USLT"` (the owned sink keys lyrics off the
+/// raw key, as it does for Vorbis `LYRICS`). Decoding reuses the same
+/// encoding-byte dispatch (`decode_text`) every text frame uses (no bespoke
+/// UTF-16 handling). `SYLT` (the binary synced-lyrics frame) is a documented
+/// deferral (see the module doc); it is not handled here.
+fn handle_uslt<S: embedded_io::Read>(
+    src: &mut S,
+    raw_len: usize,
+    scratch: &mut [u8],
+    sink: &mut impl TagSink,
+) -> Result<(), TagError> {
+    // Need at least the encoding byte + 3-byte language to be a valid USLT.
+    if raw_len < 4 {
+        return Ok(());
+    }
+    let mut enc = [0u8; 1];
+    read_exact(src, &mut enc)?;
+    let mut lang = [0u8; 3];
+    read_exact(src, &mut lang)?; // ISO-639-2 language code, not modeled (skipped)
+    let mut budget = raw_len - 4;
+    // The descriptor is a NUL-terminated string in the frame's encoding; skip
+    // it to reach the lyric text, then decode whatever remains of the budget.
+    let desc_consumed = skip_encoded_string(src, enc[0], budget)?;
+    budget -= desc_consumed;
+    let text = decode_text(src, enc[0], budget, scratch)?;
+    sink.text(None, "USLT", text);
+    Ok(())
+}
+
 fn handle_frame<S: SeekSource>(
     src: &mut S,
     ver_major: u8,
@@ -639,6 +675,7 @@ fn handle_frame<S: SeekSource>(
         "TXXX" | "TXX" => handle_txxx(src, raw_len, scratch, sink),
         "UFID" | "UFI" => handle_ufid(src, raw_len, scratch, sink),
         "RVA2" => handle_rva2(src, raw_len, scratch, sink),
+        "USLT" => handle_uslt(src, raw_len, scratch, sink),
         "TRCK" | "TRK" => handle_num_total(src, raw_len, id, Field::TrackNumber, scratch, sink),
         "TPOS" | "TPA" => handle_num_total(src, raw_len, id, Field::DiscNumber, scratch, sink),
         "APIC" | "PIC" => handle_apic(src, ver_major, raw_len, sink),
@@ -1408,6 +1445,41 @@ mod tests {
             &buf[off..][..4],
             b"\xFF\xD8\xFF\xEE",
             "data_offset must point at the image bytes"
+        );
+    }
+
+    #[test]
+    fn id3v2_uslt_surfaces_lyric_text_to_the_sink() {
+        // USLT: encoding + 3-byte language + NUL-terminated descriptor + text.
+        // The language and (here empty) descriptor are skipped; only the lyric
+        // text surfaces, under a `None` field and the raw key "USLT".
+        let tag = id3v23(&[uslt_frame(b"eng", "", "[00:01.00]Hi")]);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_id3v2(&mut SliceSource::new(&tag), &mut scratch, &mut c).unwrap();
+        assert!(
+            c.fields
+                .iter()
+                .any(|(f, k, v)| f.is_none() && k == "USLT" && v == "[00:01.00]Hi"),
+            "USLT -> (None, \"USLT\", text): {:?}",
+            c.fields
+        );
+    }
+
+    #[test]
+    fn id3v2_uslt_skips_a_non_empty_descriptor() {
+        // A real USLT descriptor ("Chorus") precedes the lyric text; it must be
+        // skipped so only the text itself is surfaced.
+        let tag = id3v23(&[uslt_frame(b"eng", "Chorus", "just words")]);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_id3v2(&mut SliceSource::new(&tag), &mut scratch, &mut c).unwrap();
+        assert!(
+            c.fields
+                .iter()
+                .any(|(f, k, v)| f.is_none() && k == "USLT" && v == "just words"),
+            "descriptor skipped, text surfaced: {:?}",
+            c.fields
         );
     }
 

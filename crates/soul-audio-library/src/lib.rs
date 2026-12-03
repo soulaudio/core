@@ -1010,6 +1010,84 @@ impl Library {
         self.read(|repo| duration_in(repo.catalog(), id))
     }
 
+    /// Whether track `id` has any lyrics: a paired `.lrc`/`.txt` side file, or
+    /// an embedded lyric tag. Cheap: catalog-only, it reads neither the audio
+    /// file nor the side file (the embedded case trusts the baked flag).
+    #[must_use]
+    pub fn has_lyrics(&self, id: u32) -> bool {
+        self.read(|repo| {
+            let cat = repo.catalog();
+            cat.lyrics_for(id).is_some()
+                || cat
+                    .track(id)
+                    .is_ok_and(|t| t.flags & soul_audio_catalog::FLAG_HAS_EMBEDDED_LYRICS != 0)
+        })
+    }
+
+    /// The parsed lyrics for track `id`: the paired `.lrc`/`.txt` side file
+    /// (read off disk, decoded, parsed) when present, else the track's embedded
+    /// lyric text. `None` when neither exists. This is the one place the library
+    /// reads a side file's bytes, so `std::fs` stays local to this method.
+    #[must_use]
+    pub fn lyrics_for(&self, id: u32) -> Option<soul_audio_lyrics::Lyrics> {
+        // 1. Sidecar: the paired side file's `/`-separated name relative to the
+        // album root, resolved under one locked read. `path_of` re-locks, so it
+        // runs only after this closure releases the lock (the mutex is not reentrant).
+        let rel = self.read(|repo| -> Option<String> {
+            let side = repo.catalog().lyrics_for(id)?;
+            let mut buf = [0u8; 1024];
+            let n = repo.catalog().resolve_str(side.name, &mut buf).ok()?;
+            core::str::from_utf8(&buf[..n]).ok().map(str::to_owned)
+        });
+        // The import pairs a lyrics side file to its track by SAME FOLDER + stem, so the
+        // `.lrc` sits in the track's OWN directory. `rel` (from `SideFileRec.name`) is
+        // relative to the ALBUM ROOT, which for a multi-disc album is a parent of the
+        // track's disc subfolder; joining `rel` whole onto the track's dir would double the
+        // disc subfolder (`Box/CD1/CD1/...`). Join only the side file's FILE NAME (the last
+        // `/`-component of `rel`) onto the track's directory, where the paired file actually
+        // lives. Correct for both flat and disc-subfolder layouts.
+        if let Some(rel) = rel
+            && let Some(track_path) = self.path_of(id)
+            && let Some(track_dir) = track_path.parent()
+        {
+            let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
+            let p = track_dir.join(fname);
+            if let Ok(bytes) = std::fs::read(&p) {
+                let text = soul_audio_lyrics::decode_bytes(&bytes);
+                let is_txt = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+                return Some(if is_txt {
+                    soul_audio_lyrics::parse_plain(&text)
+                } else {
+                    soul_audio_lyrics::parse_lrc(&text)
+                });
+            }
+        }
+        // 2. Embedded fallback: the track's own lyric tag, read via the owned
+        // tag reader. Opened only when the catalog flags embedded lyrics, so a
+        // plain track never pays a tag read. Copies the open idiom
+        // `soul-audio-media`'s `embedded_cover` uses (File -> FromStd -> read_owned).
+        let has_embedded = self.read(|repo| {
+            repo.catalog()
+                .track(id)
+                .is_ok_and(|t| t.flags & soul_audio_catalog::FLAG_HAS_EMBEDDED_LYRICS != 0)
+        });
+        if has_embedded
+            && let Some(track_path) = self.path_of(id)
+            && let Ok(file) = std::fs::File::open(&track_path)
+        {
+            let mut src = FromStd::new(file);
+            if let Ok((tags, _facts)) = soul_audio_tags::read_owned(&mut src)
+                && let Some(text) = tags.lyrics_text
+            {
+                return Some(soul_audio_lyrics::from_embedded_text(&text));
+            }
+        }
+        None
+    }
+
     /// Resolve `(source_uid, album_uid)` to the current compound [`AlbumId`],
     /// or `None`. Selects the member whose `source_uid` matches (from the
     /// library's own source list), then asks it to resolve `album_uid` to a
@@ -1785,5 +1863,180 @@ mod tests {
             build1.library.read(|repo| repo.catalog().loudness(0)),
             Some(rec)
         );
+    }
+
+    #[test]
+    fn lyrics_for_reads_a_paired_sidecar_lrc_and_has_lyrics_tracks_it() {
+        // The scan root itself is never an album root (a side file directly
+        // under it is unattributed), so the track + its sidecar live in a real
+        // album subfolder. The `.lrc` pairs to the track by file stem.
+        let root = tmpdir("ws6_lyrics_sidecar");
+        let album = root.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01 Song.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("01 Song.lrc"), b"[00:01.00]Hi").unwrap();
+        // A second track in the same album with NO paired lyrics.
+        std::fs::write(album.join("02 Other.wav"), wav(48_000, 48_000)).unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let song = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("01 Song.wav")))
+            .expect("01 Song.wav is in the library");
+        let other = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("02 Other.wav")))
+            .expect("02 Other.wav is in the library");
+
+        // The sidecar is tracked (catalog-only, no file read) and parses.
+        assert!(lib.has_lyrics(song), "paired .lrc counts as lyrics");
+        let lyrics = lib.lyrics_for(song).expect("the sidecar parses to lyrics");
+        assert_eq!(lyrics.kind, soul_audio_lyrics::LyricsKind::LineSynced);
+        assert_eq!(lyrics.lines[0].text, "Hi");
+        assert_eq!(lyrics.lines[0].time_ms, Some(1000));
+
+        // A track with neither a sidecar nor an embedded-lyrics flag has none.
+        assert!(!lib.has_lyrics(other), "no sidecar, no embedded flag");
+        assert!(lib.lyrics_for(other).is_none());
+    }
+
+    #[test]
+    fn lyrics_for_reads_a_sidecar_in_a_disc_subfolder_of_the_album_root() {
+        // A box set: the importer folds `CD1`/`CD2` into ONE album `Set`
+        // (folder-pattern based, no tags needed), so a `.lrc` in `CD2` has a
+        // catalog `name` RELATIVE TO THE ALBUM ROOT that carries the disc
+        // subfolder (`CD2/01 Song.lrc`) - it contains a `/`. The join must use
+        // only the file name against the TRACK'S own dir; the earlier
+        // whole-`name` join doubled the disc folder (`Set/CD2/CD2/...`) and
+        // silently found nothing. This is the case that exercises the fix.
+        let root = tmpdir("ws6_lyrics_multidisc");
+        let cd1 = root.join("Set").join("CD1");
+        let cd2 = root.join("Set").join("CD2");
+        std::fs::create_dir_all(&cd1).unwrap();
+        std::fs::create_dir_all(&cd2).unwrap();
+        // Distinct audio lengths so the two tracks keep distinct audio keys.
+        std::fs::write(cd1.join("01 Song.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(cd2.join("01 Song.wav"), wav(48_000, 96_000)).unwrap();
+        std::fs::write(cd2.join("01 Song.lrc"), b"[00:02.00]Disc two").unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        // Both discs hold `01 Song.wav`; pick each by its disc component.
+        let find = |disc: &str| {
+            let want = Path::new(disc).join("01 Song.wav");
+            (0..lib.len() as u32)
+                .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with(&want)))
+                .unwrap_or_else(|| panic!("{disc}/01 Song.wav is in the library"))
+        };
+        let cd2_id = find("CD2");
+        let cd1_id = find("CD1");
+
+        // The CD2 sidecar loads despite the subfolder-bearing relative name.
+        assert!(lib.has_lyrics(cd2_id), "CD2 sidecar counts as lyrics");
+        let lyrics = lib
+            .lyrics_for(cd2_id)
+            .expect("the disc-subfolder sidecar parses to lyrics");
+        assert_eq!(lyrics.kind, soul_audio_lyrics::LyricsKind::LineSynced);
+        assert_eq!(lyrics.lines[0].text, "Disc two");
+        assert_eq!(lyrics.lines[0].time_ms, Some(2000));
+
+        // Pairing is per disc folder: CD1's track has no sidecar of its own.
+        assert!(!lib.has_lyrics(cd1_id), "CD1 track has no paired sidecar");
+        assert!(lib.lyrics_for(cd1_id).is_none());
+    }
+
+    #[test]
+    fn lyrics_for_reads_a_plain_txt_sidecar_via_parse_plain() {
+        // A stem-paired `.txt` is classified as (plain) lyrics by the importer,
+        // and the `.txt` extension routes it through `parse_plain`, not LRC.
+        let root = tmpdir("ws6_lyrics_txt");
+        let album = root.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01 Song.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("01 Song.txt"), b"plain words\nsecond line").unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let song = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("01 Song.wav")))
+            .expect("01 Song.wav is in the library");
+
+        assert!(lib.has_lyrics(song), "paired .txt counts as lyrics");
+        let lyrics = lib
+            .lyrics_for(song)
+            .expect("the .txt parses to plain lyrics");
+        assert_eq!(lyrics.kind, soul_audio_lyrics::LyricsKind::Plain);
+        assert_eq!(lyrics.lines[0].text, "plain words");
+        assert!(
+            lyrics.lines.iter().all(|l| l.time_ms.is_none()),
+            "plain lyrics carry no timestamps"
+        );
+    }
+
+    /// Minimal FLAC bytes: STREAMINFO + a VORBIS_COMMENT (last block) carrying
+    /// the given `KEY=VALUE` comments - enough for the importer's tag read, no
+    /// audio frames. Copied from `soul-audio-import`'s `tests/pipeline.rs`
+    /// (`flac_with_comments`): no fixture builder for an embedded-lyrics FLAC is
+    /// reachable cross-crate (every one is a private `#[cfg(test)]`/`tests/`
+    /// helper), so the lightest viable embedded fixture is this local copy.
+    fn flac_with_comments(comments: &[&str]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"fLaC");
+        // STREAMINFO (type 0), 34-byte body, not last.
+        v.push(0x00);
+        v.extend_from_slice(&[0, 0, 34]);
+        let mut si = [0u8; 34];
+        let (sr, ch, bps, total): (u32, u32, u32, u64) = (44_100, 2, 16, 88_200);
+        si[10] = (sr >> 12) as u8;
+        si[11] = (sr >> 4) as u8;
+        si[12] =
+            (((sr & 0xF) as u8) << 4) | ((((ch - 1) & 0x7) as u8) << 1) | (((bps - 1) >> 4) as u8);
+        si[13] = ((((bps - 1) & 0xF) as u8) << 4) | (((total >> 32) & 0xF) as u8);
+        si[14] = (total >> 24) as u8;
+        si[15] = (total >> 16) as u8;
+        si[16] = (total >> 8) as u8;
+        si[17] = total as u8;
+        v.extend_from_slice(&si);
+        // VORBIS_COMMENT (type 4), LAST block (0x80 | 4 = 0x84).
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&6u32.to_le_bytes());
+        vc.extend_from_slice(b"vendor");
+        vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            vc.extend_from_slice(c.as_bytes());
+        }
+        v.push(0x84);
+        v.extend_from_slice(&(vc.len() as u32).to_be_bytes()[1..]);
+        v.extend_from_slice(&vc);
+        v
+    }
+
+    #[test]
+    fn lyrics_for_falls_back_to_embedded_tag_when_no_sidecar() {
+        // A FLAC carrying an embedded synced `LYRICS` tag and NO `.lrc` sidecar:
+        // the sidecar branch finds nothing, so `lyrics_for` opens the file via
+        // the owned tag reader (`read_owned`) and parses `tags.lyrics_text`.
+        // This is the only coverage of the embedded path (and the reason the
+        // crate depends on `soul-audio-tags`).
+        let root = tmpdir("ws6_lyrics_embedded");
+        let album = root.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(
+            album.join("01 Song.flac"),
+            flac_with_comments(&["ALBUM=Album", "TITLE=Song", "LYRICS=[00:03.00]Embedded hi"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let song = (0..lib.len() as u32)
+            .find(|&id| lib.path_of(id).is_some_and(|p| p.ends_with("01 Song.flac")))
+            .expect("01 Song.flac is in the library");
+
+        // The embedded-lyrics flag is baked, so `has_lyrics` is true with no sidecar...
+        assert!(lib.has_lyrics(song), "embedded LYRICS tag counts as lyrics");
+        // ...and `lyrics_for` reads + parses the embedded text via `read_owned`.
+        let lyrics = lib
+            .lyrics_for(song)
+            .expect("the embedded tag parses to lyrics");
+        assert_eq!(lyrics.kind, soul_audio_lyrics::LyricsKind::LineSynced);
+        assert_eq!(lyrics.lines[0].text, "Embedded hi");
+        assert_eq!(lyrics.lines[0].time_ms, Some(3000));
     }
 }

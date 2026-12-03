@@ -15,6 +15,9 @@ soul-audio-multicatalog = { path = "../soul-audio-multicatalog" }
 soul-audio-catalog = { path = "../soul-audio-catalog", features = ["std"] }
 soul-audio-playlist = { path = "../soul-audio-playlist" }
 soul-audio-import = { path = "../soul-audio-import" }
+soul-audio-lyrics = { path = "../soul-audio-lyrics" }
+# `std` for `read_owned` (the owned/alloc tag reader) in the embedded-lyrics fallback.
+soul-audio-tags = { path = "../soul-audio-tags", features = ["std"] }
 embedded-io-adapters = { workspace = true, features = ["std"] }
 anyhow = "1"
 
