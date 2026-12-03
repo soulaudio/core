@@ -312,14 +312,18 @@ impl Interner {
     /// Intern a genre by raw tag `name`, returning its dense id. The name is
     /// canonicalized (see [`genre_norm`]) into a matching key plus a display
     /// name: dedupe is by the key, so variant spellings fold into one entity,
-    /// and `genres` stores the display name on first sight.
+    /// and `genres` stores the display name on first sight. A multi-value tag
+    /// ("Hip-Hop/Rap") is split and its PRIMARY (first-listed) genre is kept;
+    /// the single genre id per track is unchanged by this.
     fn genre(&mut self, name: &str) -> u32 {
         // Canonicalize to a (matching key, display) pair: the key dedupes so
         // variant spellings ("Hip-Hop" / "Hip Hop" / "hiphop") fold into one
-        // entity, while the display is the clean name shown to the user.
+        // entity, while the display is the clean name shown to the user. A
+        // multi-value string is split on `; / ,` and the first component wins,
+        // so compound buckets ("Hip-Hop/Rap") dissolve into real genres.
         // `extract_raw` already substitutes "Unknown Genre" for blank input;
-        // `canonicalize` is defensive and falls back to the same bucket.
-        let (key, display) = match genre_norm::canonicalize(name) {
+        // `primary_genre` is defensive and falls back to the same bucket.
+        let (key, display) = match genre_norm::primary_genre(name) {
             Some(g) => (g.key, g.display),
             None => ("unknown genre".to_owned(), "Unknown Genre".to_owned()),
         };
