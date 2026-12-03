@@ -99,7 +99,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use embedded_io_adapters::std::FromStd;
@@ -163,6 +163,10 @@ fn partial_library(entries: &[(PathBuf, IndexBlob)]) -> Library {
 /// key folded with its metrics (bit-exact). Equal fingerprint means the same loudness was
 /// applied, so a warm rescan can prove the baked loudness is unchanged before reusing the
 /// prior bytes. Deterministic within a run (where it is compared); never persisted.
+/// A cancel flag that is never set, for the non-cancellable [`scan_many_incremental`]
+/// wrapper (tests + one-shot callers). The real cancellable path threads the store's flag.
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+
 fn loudness_fingerprint(tracks: impl Iterator<Item = (u64, Option<LoudnessRec>)>) -> u64 {
     #[inline]
     fn mix(h: u64, v: u64) -> u64 {
@@ -436,6 +440,7 @@ impl Library {
             priors,
             max_threads,
             target,
+            &NEVER_CANCEL,
             progress,
             loudness,
             &[],
@@ -457,6 +462,7 @@ impl Library {
         priors: &[ScanCache],
         max_threads: usize,
         target: &AtomicUsize,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(ScanProgress),
         loudness: &HashMap<u64, LoudnessRec>,
         prior_bakes: &[Option<(IndexBlob, u64)>],
@@ -474,6 +480,7 @@ impl Library {
                 &prior,
                 max_threads,
                 target,
+                cancel,
                 progress,
             )?;
             // Stamp any known per-track loudness into the record so the baked `.soulidx`
@@ -597,11 +604,13 @@ impl Library {
     /// along the way. Within a single root this is still atomic at the folder
     /// boundary (the per-root identity reconciliation needs the folder's whole file
     /// set); finer, within-folder streaming is a separate cold-scan-only path.
+    #[allow(clippy::too_many_arguments)]
     pub fn scan_many_incremental_streaming(
         roots: &[PathBuf],
         priors: &[ScanCache],
         max_threads: usize,
         target: &AtomicUsize,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(ScanProgress),
         loudness: &HashMap<u64, LoudnessRec>,
         on_partial: &mut dyn FnMut(Library),
@@ -664,6 +673,7 @@ impl Library {
                     &prior,
                     max_threads,
                     target,
+                    cancel,
                     &mut global,
                     &mut on_prefix,
                 )?
@@ -1362,6 +1372,7 @@ mod tests {
             &[], // cold
             1,
             &target,
+            &AtomicBool::new(false),
             &mut |p| {
                 progress_totals.push(p.total);
                 progress_dones.push(p.done);
@@ -1432,6 +1443,7 @@ mod tests {
             &[], // cold
             1,
             &target,
+            &AtomicBool::new(false),
             &mut |_| {},
             &HashMap::new(),
             &mut |lib| partial_lens.push(lib.len()),
@@ -1504,6 +1516,7 @@ mod tests {
             &[],
             threads,
             &target2,
+            &AtomicBool::new(false),
             &mut |_| {},
             &HashMap::new(),
             &mut |_| previews += 1,
@@ -1576,6 +1589,7 @@ mod tests {
             &[],
             threads,
             &AtomicUsize::new(threads),
+            &AtomicBool::new(false),
             &mut |_| {},
             &empty,
             &mut |_| partials += 1,

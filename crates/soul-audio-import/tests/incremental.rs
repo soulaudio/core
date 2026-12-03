@@ -136,9 +136,15 @@ fn throttled_scan_bakes_identical_index_under_a_changing_target() {
             std::thread::sleep(std::time::Duration::from_millis(4));
             target.store(2, Ordering::SeqCst);
         });
-        let mut out =
-            scan_incremental_throttled(&root, &ScanCache::default(), 16, &target, &mut noop)
-                .unwrap();
+        let mut out = scan_incremental_throttled(
+            &root,
+            &ScanCache::default(),
+            16,
+            &target,
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut noop,
+        )
+        .unwrap();
         out.input.source_uid = 0;
         assert_eq!(
             write_index(&out.input).unwrap(),

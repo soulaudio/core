@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use soul_audio_catalog::LoudnessRec;
 use soul_audio_import::{Ghost, Metadata, ScanCache, ScanProgress, SkippedGroup, journal};
@@ -278,6 +278,7 @@ impl LibraryStore {
     /// right before persisting: if it returns `false` the result is discarded and
     /// nothing is mutated (a concurrent config change raced this scan).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn rescan(
         &mut self,
         to_scan: &[PathBuf],
@@ -286,6 +287,7 @@ impl LibraryStore {
         loudness: &HashMap<u64, LoudnessRec>,
         max_threads: usize,
         target: &AtomicUsize,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(ScanProgress),
         still_current: &dyn Fn() -> bool,
         persister: &dyn ScanStatePersister,
@@ -297,6 +299,7 @@ impl LibraryStore {
             &priors,
             max_threads,
             target,
+            cancel,
             progress,
             loudness,
             &prior_bakes,
@@ -345,6 +348,7 @@ impl LibraryStore {
         loudness: &HashMap<u64, LoudnessRec>,
         max_threads: usize,
         target: &AtomicUsize,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(ScanProgress),
         on_partial: &mut dyn FnMut(Library),
         still_current: &dyn Fn() -> bool,
@@ -357,6 +361,7 @@ impl LibraryStore {
                 &priors,
                 max_threads,
                 target,
+                cancel,
                 progress,
                 loudness,
                 on_partial,
@@ -369,6 +374,7 @@ impl LibraryStore {
                 &priors,
                 max_threads,
                 target,
+                cancel,
                 progress,
                 loudness,
                 &prior_bakes,
@@ -887,6 +893,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -927,6 +934,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -947,6 +955,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -987,6 +996,7 @@ mod tests {
                     loud,
                     1,
                     &target,
+                    &AtomicBool::new(false),
                     &mut |_| {},
                     &|| true,
                     &RecordingPersister::default(),
@@ -1079,6 +1089,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -1098,6 +1109,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &failing,
@@ -1137,6 +1149,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -1155,6 +1168,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &persister,
@@ -1186,6 +1200,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| true,
                 &RecordingPersister::default(),
@@ -1204,6 +1219,7 @@ mod tests {
                 &HashMap::new(),
                 1,
                 &target,
+                &AtomicBool::new(false),
                 &mut |_| {},
                 &|| false,
                 &persister,
@@ -1224,6 +1240,57 @@ mod tests {
         assert_eq!(store.source_bytes(), bytes_before);
     }
 
+    #[test]
+    fn a_cancelled_rescan_aborts_the_scan_and_commits_nothing() {
+        let root = tmpdir("rescan_cancel");
+        for n in 0..4 {
+            std::fs::write(root.join(format!("{n}.wav")), wav(48_000, 48_000)).unwrap();
+        }
+        let mut store = LibraryStore::new();
+        let to_scan = vec![root.clone()];
+        let configured = configured_set(&to_scan);
+        let target = AtomicUsize::new(1);
+        // Cancel BEFORE the scan: the extractor stops at its first poll, so the scan
+        // returns an error and nothing is baked or published (the library stays empty).
+        let cancel = AtomicBool::new(true);
+        let result = store.rescan(
+            &to_scan,
+            &configured,
+            None,
+            &HashMap::new(),
+            1,
+            &target,
+            &cancel,
+            &mut |_| {},
+            &|| true,
+            &RecordingPersister::default(),
+        );
+        assert!(result.is_err(), "a cancelled scan aborts with an error");
+        assert_eq!(
+            store.snapshot().read(|r| r.catalog().track_count()),
+            0,
+            "nothing was committed"
+        );
+
+        // With the cancel cleared, the same rescan completes normally.
+        let cancel = AtomicBool::new(false);
+        store
+            .rescan(
+                &to_scan,
+                &configured,
+                None,
+                &HashMap::new(),
+                1,
+                &target,
+                &cancel,
+                &mut |_| {},
+                &|| true,
+                &RecordingPersister::default(),
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().read(|r| r.catalog().track_count()), 4);
+    }
+
     // --- purge_ghosts / relink ------------------------------------------
 
     /// Scan `root` once, then delete `gone` and rescan so `gone` becomes a
@@ -1242,6 +1309,7 @@ mod tests {
                     &HashMap::new(),
                     1,
                     &target,
+                    &AtomicBool::new(false),
                     &mut |_| {},
                     &|| true,
                     &RecordingPersister::default(),
@@ -1303,6 +1371,7 @@ mod tests {
                     &HashMap::new(),
                     1,
                     &target,
+                    &AtomicBool::new(false),
                     &mut |_| {},
                     &|| true,
                     &RecordingPersister::default(),

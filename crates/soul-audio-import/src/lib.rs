@@ -104,7 +104,7 @@
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
     FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
@@ -1385,6 +1385,7 @@ fn run_adaptive_pool<T, F>(
     n: usize,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     work: F,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<T>
@@ -1429,9 +1430,13 @@ where
                             }
                         }
                         let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
+                        // Cooperative cancellation: stop pulling new work the moment a cancel
+                        // is signalled (a config change superseding this scan, or an explicit
+                        // Stop). Each worker finishes at most its current item, so the pool
+                        // winds down within one file - releasing the store lock promptly.
+                        if i >= n || cancel.load(Ordering::Relaxed) {
                             active.fetch_sub(1, Ordering::Relaxed);
-                            break; // no work left — release the permit and finish
+                            break; // no work left (or cancelled) — release the permit and finish
                         }
                         local.push((i, work(i)));
                         done.fetch_add(1, Ordering::Relaxed);
@@ -1441,11 +1446,14 @@ where
                 })
             })
             .collect();
-        // Report progress from this thread while the workers run.
+        // Report progress from this thread while the workers run. Also stop on cancel: a
+        // cancelled scan never completes all `n` items, so `done` would never reach `n` and
+        // this loop would spin forever - break so the workers can be joined and the pool
+        // wound down.
         loop {
             let d = done.load(Ordering::Relaxed);
             progress(d.min(n), n);
-            if d >= n {
+            if d >= n || cancel.load(Ordering::Relaxed) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -1456,10 +1464,10 @@ where
             }
         }
     });
-    slots
-        .into_iter()
-        .map(|o| o.expect("every index produced a result"))
-        .collect()
+    // On cancel the workers stop early, leaving some slots empty; return only the completed
+    // items (the caller discards a cancelled scan's partial output). Without a cancel every
+    // slot is filled, so this is the full, in-order result.
+    slots.into_iter().flatten().collect()
 }
 
 /// Extract `paths` in parallel, honouring a live concurrency `target` (see
@@ -1471,12 +1479,14 @@ fn parallel_extract(
     paths: &[PathBuf],
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<RawTrack> {
     run_adaptive_pool(
         paths.len(),
         max_threads,
         target,
+        cancel,
         |i| extract_raw(&paths[i]),
         progress,
     )
@@ -1491,6 +1501,10 @@ fn parallel_extract(
 /// I/O-bound reads). `progress` fires through the [`Discovering`](ScanPhase::Discovering)
 /// then [`Extracting`](ScanPhase::Extracting) phases. For a parallelism that adapts
 /// *while the scan runs*, use [`scan_incremental_throttled`].
+/// A cancel flag that is never set, for the one-shot [`scan_incremental`] /
+/// [`scan_incremental_with`] entry points that have no cancellation story.
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+
 pub fn scan_incremental(
     root: &Path,
     prior: &ScanCache,
@@ -1519,6 +1533,7 @@ pub fn scan_incremental_with(
         prior,
         threads,
         &AtomicUsize::new(threads),
+        &NEVER_CANCEL,
         progress,
         None,
         segmenter,
@@ -1535,6 +1550,7 @@ pub fn scan_incremental_throttled(
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> std::io::Result<ScanOutcome> {
     scan_incremental_inner(
@@ -1542,6 +1558,7 @@ pub fn scan_incremental_throttled(
         prior,
         max_threads,
         target,
+        cancel,
         progress,
         None,
         Segmenter::NONE,
@@ -1561,6 +1578,7 @@ pub fn scan_incremental_throttled_streaming(
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
     on_partial: &mut dyn FnMut(Vec<u8>),
 ) -> std::io::Result<ScanOutcome> {
@@ -1569,6 +1587,7 @@ pub fn scan_incremental_throttled_streaming(
         prior,
         max_threads,
         target,
+        cancel,
         progress,
         Some(on_partial),
         Segmenter::NONE,
@@ -1607,11 +1626,13 @@ fn same_audio(t: &TrackIdentity, r: &RawTrack) -> bool {
 /// tracks; keeping this modest keeps that multiple small.
 const PREVIEW_STEPS: usize = 5;
 
+#[allow(clippy::too_many_arguments)]
 fn scan_incremental_inner(
     root: &Path,
     prior: &ScanCache,
     max_threads: usize,
     target: &AtomicUsize,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
     on_partial: Option<&mut dyn FnMut(Vec<u8>)>,
     segmenter: Segmenter<'_>,
@@ -1693,8 +1714,11 @@ fn scan_incremental_inner(
             let batch = total.div_ceil(PREVIEW_STEPS).max(1);
             let mut all: Vec<RawTrack> = Vec::with_capacity(total);
             for chunk in to_extract.chunks(batch) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let base = all.len();
-                let part = parallel_extract(chunk, max_threads, target, &mut |d, _| {
+                let part = parallel_extract(chunk, max_threads, target, cancel, &mut |d, _| {
                     progress(ScanProgress {
                         phase: ScanPhase::Extracting,
                         done: base + d,
@@ -1712,14 +1736,29 @@ fn scan_incremental_inner(
             }
             all
         }
-        None => parallel_extract(&to_extract, max_threads, target, &mut |done, total| {
-            progress(ScanProgress {
-                phase: ScanPhase::Extracting,
-                done,
-                total,
-            });
-        }),
+        None => parallel_extract(
+            &to_extract,
+            max_threads,
+            target,
+            cancel,
+            &mut |done, total| {
+                progress(ScanProgress {
+                    phase: ScanPhase::Extracting,
+                    done,
+                    total,
+                });
+            },
+        ),
     };
+    // Cancellation: a partial extraction is NOT a valid scan, bail before building the
+    // catalog so the caller keeps the prior library untouched. The caller classifies this
+    // by the cancel flag it set, not as a real scan error.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "scan cancelled",
+        ));
+    }
     stats.files_opened += to_extract.len();
     let mut fresh: HashMap<&Path, RawTrack> = to_extract
         .iter()
@@ -3213,7 +3252,7 @@ mod date_tests {
 #[cfg(test)]
 mod pool_tests {
     use super::run_adaptive_pool;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// A work closure that records peak concurrency: bump an active counter, note
@@ -3243,6 +3282,7 @@ mod pool_tests {
             n,
             16, // ceiling well above the target
             &target,
+            &AtomicBool::new(false),
             concurrency_probe(&active, &peak, Duration::from_millis(1)),
             &mut |_, _| {},
         );
@@ -3274,6 +3314,7 @@ mod pool_tests {
                 n,
                 16,
                 &target,
+                &AtomicBool::new(false),
                 concurrency_probe(&active, &peak, Duration::from_millis(2)),
                 &mut |_, _| {},
             );
@@ -3317,7 +3358,14 @@ mod pool_tests {
                 active.fetch_sub(1, Ordering::SeqCst);
                 i
             };
-            let out = run_adaptive_pool(n, 16, &target, probe, &mut |_, _| {});
+            let out = run_adaptive_pool(
+                n,
+                16,
+                &target,
+                &AtomicBool::new(false),
+                probe,
+                &mut |_, _| {},
+            );
             assert_eq!(out, (0..n).collect::<Vec<_>>());
         });
         let peak_after = peak_after.load(Ordering::SeqCst);
@@ -3330,7 +3378,14 @@ mod pool_tests {
     #[test]
     fn empty_input_is_a_no_op() {
         let target = AtomicUsize::new(4);
-        let out = run_adaptive_pool(0, 8, &target, |i| i, &mut |_, _| {});
+        let out = run_adaptive_pool(
+            0,
+            8,
+            &target,
+            &AtomicBool::new(false),
+            |i| i,
+            &mut |_, _| {},
+        );
         assert!(out.is_empty());
     }
 }
