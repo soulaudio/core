@@ -5,7 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod lrc;
 mod model;
+mod plain;
 
 pub use decode::decode_bytes;
+pub use lrc::parse_lrc;
 pub use model::{LyricLine, LyricWord, Lyrics, LyricsKind, LyricsMeta};
+pub use plain::parse_plain;
