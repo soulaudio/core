@@ -1007,7 +1007,11 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// flags.
 /// v6 (.soulidx v9 identity): the cache split into [`Identity`] and
 /// [`Metadata`]; metadata entries are `{stamp, raw}`.
-pub const SCAN_CACHE_VERSION: u32 = 6;
+/// v7 (cue segmentation): forces every file to re-extract so a single-file
+/// cue image with an embedded CUESHEET is segmented into virtual tracks on
+/// the first scan after upgrade (segmentation happens at extraction time,
+/// not from cached metadata).
+pub const SCAN_CACHE_VERSION: u32 = 7;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1717,6 +1721,32 @@ pub fn scan_incremental_throttled_streaming(
         progress,
         Some(on_partial),
         Segmenter::NONE,
+    )
+}
+
+/// As [`scan_incremental_throttled_streaming`], but with a caller-supplied
+/// [`Segmenter`] (e.g. [`cue_segmenter`]) so a single-file cue image becomes
+/// virtual tracks during a streaming scan.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_incremental_throttled_streaming_with(
+    root: &Path,
+    prior: &ScanCache,
+    max_threads: usize,
+    target: &AtomicUsize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+    on_partial: &mut dyn FnMut(Vec<u8>),
+    segmenter: Segmenter<'_>,
+) -> std::io::Result<ScanOutcome> {
+    scan_incremental_inner(
+        root,
+        prior,
+        max_threads,
+        target,
+        cancel,
+        progress,
+        Some(on_partial),
+        segmenter,
     )
 }
 

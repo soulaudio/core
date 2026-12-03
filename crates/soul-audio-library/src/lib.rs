@@ -491,13 +491,14 @@ impl Library {
         let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
         for (i, root) in roots.iter().enumerate() {
             let prior = priors.get(i).cloned().unwrap_or_default();
-            let mut outcome = soul_audio_import::scan_incremental_throttled(
+            let mut outcome = soul_audio_import::scan_incremental_throttled_with(
                 root,
                 &prior,
                 max_threads,
                 target,
                 cancel,
                 progress,
+                soul_audio_import::cue_segmenter(),
             )?;
             // Stamp any known per-track loudness into the record so the baked `.soulidx`
             // carries it (for a rebake-persistent column); the metadata scan itself
@@ -680,7 +681,7 @@ impl Library {
                     entries.push((root.clone(), bytes.into()));
                     on_partial(partial_library(&entries));
                 };
-                soul_audio_import::scan_incremental_throttled_streaming(
+                soul_audio_import::scan_incremental_throttled_streaming_with(
                     root,
                     &prior,
                     max_threads,
@@ -688,6 +689,7 @@ impl Library {
                     cancel,
                     &mut global,
                     &mut on_prefix,
+                    soul_audio_import::cue_segmenter(),
                 )?
             };
             done_base += per_root_total[i];
@@ -1394,6 +1396,81 @@ mod tests {
             build2.removed,
             vec![(root.clone(), vec![root.join("a.wav")])]
         );
+    }
+
+    /// `scan_many_incremental` now wires `soul_audio_import::cue_segmenter()`
+    /// (not `Segmenter::NONE`): a single-file cue image reaching the library
+    /// through the production incremental scan path splits into virtual
+    /// tracks, and the library's `Catalog` (`MultiCatalog`, forwarding to the
+    /// per-source reader) reports each one as segmented. One 3-second WAV
+    /// (`Album.wav`) plus a sidecar `Album.cue` naming 3 one-second AUDIO
+    /// tracks; a single root so compound ids equal local ids (`pack(0, n) ==
+    /// n`), letting `0..3` index the tracks directly.
+    #[test]
+    fn a_cue_image_scans_into_virtual_tracks() {
+        let root = tmpdir("ws3_cue_image");
+        std::fs::write(root.join("Album.wav"), wav(48_000, 3 * 48_000)).unwrap();
+        std::fs::write(
+            root.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            build.library.len(),
+            3,
+            "the single-file cue image splits into 3 virtual tracks, not 1 whole-file track"
+        );
+
+        build.library.read(|repo| {
+            let cat = repo.catalog();
+            for id in 0..3u32 {
+                assert!(
+                    cat.is_segmented(id),
+                    "track {id} is a virtual track of the cue image"
+                );
+                let seg = cat
+                    .segment(id)
+                    .unwrap_or_else(|| panic!("track {id} reports is_segmented but no segment"));
+                assert_eq!(seg.cue_track, (id + 1) as u8);
+            }
+            // Boundaries: 0 -> 48_000, 48_000 -> 96_000, 96_000 -> EOF (0).
+            assert_eq!(
+                (
+                    cat.segment(0).unwrap().start_sample,
+                    cat.segment(0).unwrap().end_sample
+                ),
+                (0, 48_000)
+            );
+            assert_eq!(
+                (
+                    cat.segment(1).unwrap().start_sample,
+                    cat.segment(1).unwrap().end_sample
+                ),
+                (48_000, 96_000)
+            );
+            assert_eq!(
+                (
+                    cat.segment(2).unwrap().start_sample,
+                    cat.segment(2).unwrap().end_sample
+                ),
+                (96_000, 0)
+            );
+        });
     }
 
     #[test]
