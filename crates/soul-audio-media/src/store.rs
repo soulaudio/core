@@ -62,6 +62,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use soul_audio_catalog::Catalog;
 use soul_audio_library::Library;
 
 use crate::custom::CustomStore;
@@ -297,11 +298,17 @@ impl MediaStore {
     /// disk-cached (generated covers) or whose stamp is not yet computed.
     fn stamp_for(&self, req: &MediaRequest) -> Option<u64> {
         match req {
-            // Keyed by the track id (like the app's `TrackEmbedded`): stable
-            // within a bake, no UI-thread art read.
-            MediaRequest::TrackCover(id) => Some(u64::from(*id)),
-            // An artist avatar keys by its cover-track id, same reasoning.
-            MediaRequest::ArtistAvatar { cover_id, .. } => Some(u64::from(*cover_id)),
+            // Keyed by the track's retag/move-STABLE content audio key, not its id:
+            // v9 renumbers track ids on every re-bake (inserting/removing one file
+            // shifts every later id), so an id-keyed disk thumb would be served for a
+            // DIFFERENT track after a rescan -- every row in Tracks showing a wrong /
+            // stale cover. Degrade to the id only for a track with no content key
+            // (ephemeral build / remote / pre-v9), matching how the loudness cache keys.
+            MediaRequest::TrackCover(id) => Some(audio_key_or_id(&self.lib, *id)),
+            // An artist avatar keys by its cover-track's stable audio key, same reasoning.
+            MediaRequest::ArtistAvatar { cover_id, .. } => {
+                Some(audio_key_or_id(&self.lib, *cover_id))
+            }
             // A scan keys by the `index`-th IMAGE side's already-computed
             // XXH3-64 content key (in-memory, from the catalog), via the SAME
             // `nth_image_side` helper `retrieve::scan_local` resolves the
@@ -322,17 +329,17 @@ impl MediaStore {
                     .read(|repo| nth_image_side(repo.catalog(), album, *index))?;
                 Some(mix_stamp(side.content_key, side.size, side.mtime_s))
             }
-            // A LOCAL album keys by its representative track id (stable per bake,
-            // consistent with the embedded-cover keying, and no UI-thread file
-            // read). A REMOTE album (absent from `lib`) yields `None`, so it is
-            // not disk-cached — acceptable for Phase 1.
+            // A LOCAL album keys by its representative track's STABLE audio key (same
+            // reasoning as `TrackCover`, so a rescan that renumbers ids can't serve a
+            // stale album thumb), degrading to the track id when it has no content key.
+            // A REMOTE album (absent from `lib`) yields `None`, so it is not disk-cached.
             MediaRequest::AlbumCover {
                 source_uid,
                 album_uid,
             } => {
                 let album = self.lib.album_id_for(*source_uid, *album_uid)?;
                 let track = self.lib.read(|repo| repo.albums().track(album, 0)).ok()?;
-                Some(u64::from(track))
+                Some(audio_key_or_id(&self.lib, track))
             }
             // A custom file keys by a cheap (size, mtime) stat, so an in-place
             // replacement re-keys (and `forget` drops the memoized stamp so this
@@ -700,6 +707,21 @@ fn disk_stamp(content_stamp: u64, target: u32) -> u64 {
     content_stamp ^ u64::from(size_bucket(target)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// The disk-cache content stamp for a track-id-addressed cover (`TrackCover`,
+/// `ArtistAvatar`, a local `AlbumCover`'s representative track): the track's
+/// retag/move-STABLE content audio key when it has one, else the volatile id as a
+/// last resort (an ephemeral build / remote / pre-v9 track with `audio_key == 0`).
+///
+/// Keying by the audio key (not the id) is what stops a rescan -- which renumbers
+/// every track id -- from making `try_disk` serve a previous bake's thumb for the
+/// track that inherited the id. The one memoized `lib.read` mirrors the `Scan` arm.
+fn audio_key_or_id(lib: &Library, id: u32) -> u64 {
+    lib.read(|repo| repo.catalog().audio_key(id))
+        .map(|k| k.0)
+        .filter(|&k| k != 0)
+        .unwrap_or_else(|| u64::from(id))
+}
+
 /// Invalidation stamp (ported from `key::mix_stamp`): core's content hash when
 /// present, else a cheap (size, mtime) mix.
 fn mix_stamp(content_key: u64, size: u64, mtime_s: u32) -> u64 {
@@ -729,6 +751,10 @@ mod tests {
     const SRC: u64 = 0xABCD_0000_0000_0001;
     const UID_A: u32 = 42;
     const UID_B: u32 = 77;
+    /// Distinct, non-zero STABLE audio keys for the two tracks, so a test can assert the disk
+    /// stamp follows them (not the volatile track id).
+    const AUDIO_KEY_A: u64 = 0x00A1_0000_0000_00A1;
+    const AUDIO_KEY_B: u64 = 0x00B2_0000_0000_00B2;
 
     /// A Full-tier request size (> 512 device px), so decodes are NOT disk-cached
     /// — the cleanest way to observe the progressive mem path and `forget`.
@@ -823,6 +849,7 @@ mod tests {
                 track_no: 1,
                 file_name: "01 - A.flac".into(),
                 uid: 1,
+                audio_key: AUDIO_KEY_A,
                 ..Default::default()
             },
             TrackInput {
@@ -833,6 +860,7 @@ mod tests {
                 track_no: 1,
                 file_name: "01 - B.opus".into(),
                 uid: 2,
+                audio_key: AUDIO_KEY_B,
                 ..Default::default()
             },
         ];
@@ -868,6 +896,32 @@ mod tests {
     fn track_id(lib: &Library, album_uid: u32) -> u32 {
         let album = lib.album_id_for(SRC, album_uid).unwrap();
         lib.read(|repo| repo.albums().track(album, 0)).unwrap()
+    }
+
+    /// REGRESSION (wrong covers after a rescan): the disk-cache content stamp for a track-id-
+    /// addressed cover follows the track's STABLE audio key, not its volatile id. v9 renumbers
+    /// ids on every re-bake, so an id-keyed stamp would let `try_disk` serve a previous bake's
+    /// thumb for whatever track inherited the id -- the "every Tracks row shows a wrong cover"
+    /// bug. A track with no content key (`audio_key == 0`) degrades to the id.
+    #[test]
+    fn the_disk_stamp_follows_the_stable_audio_key_not_the_volatile_track_id() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = build_library(root.path());
+        let id_a = track_id(&lib, UID_A);
+        let id_b = track_id(&lib, UID_B);
+        assert_eq!(
+            audio_key_or_id(&lib, id_a),
+            AUDIO_KEY_A,
+            "a track's cover stamp is its stable audio key, not its id ({id_a})",
+        );
+        assert_eq!(audio_key_or_id(&lib, id_b), AUDIO_KEY_B);
+        assert_ne!(
+            AUDIO_KEY_A,
+            u64::from(id_a),
+            "the audio key must actually differ from the id for this test to mean anything",
+        );
+        // A track with no content key (none exists here -> an unknown id) degrades to the id.
+        assert_eq!(audio_key_or_id(&lib, 9999), 9999);
     }
 
     fn store_over(root: &Path, cache: &Path, custom: &Path) -> MediaStore {
