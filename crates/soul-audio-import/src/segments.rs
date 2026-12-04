@@ -26,6 +26,10 @@ pub struct SegmentSpec {
     pub title: String,
     /// The track's artist; `None` = the image's.
     pub performer: Option<String>,
+    /// The cue sheet's disc `TITLE`; `None` = keep the image's own album.
+    pub album: Option<String>,
+    /// The cue sheet's disc `PERFORMER`; `None` = keep the image's own album artist.
+    pub album_artist: Option<String>,
     /// `soul_audio_catalog::SEGMENT_*` bits.
     pub flags: u8,
     /// The cue sheet file (absolute); `None` for an embedded CUESHEET. A
@@ -219,6 +223,13 @@ pub(crate) fn virtual_track(image: &RawTrack, spec: &SegmentSpec) -> RawTrack {
         // Re-derive the track credit from the segment performer: the cloned
         // image credit is the whole file's, not this cue track's.
         v.track_credits = crate::artist_credit::credits_from(Some(p), &[]);
+    }
+    if let Some(a) = &spec.album {
+        v.album_name = a.clone();
+    }
+    if let Some(aa) = &spec.album_artist {
+        v.album_artist_name = aa.clone();
+        v.album_artist_sort = None;
     }
     v.track_no = u16::from(spec.cue_track);
     v.duration_ms = segment_duration_ms(spec, image);

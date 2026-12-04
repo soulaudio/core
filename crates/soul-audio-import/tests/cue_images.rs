@@ -132,6 +132,45 @@ fn cuesheet_block_body(tracks: &[(u8, u64)], lead_out_sample: u64) -> Vec<u8> {
     v
 }
 
+/// A minimal, untagged WAV (RIFF/WAVE, `fmt ` + `data`, 44.1kHz/16-bit
+/// stereo, no `LIST`/`INFO` or `id3 ` chunk at all): no TITLE/ALBUM/ARTIST
+/// anywhere on the file itself, so any album/artist the baked virtual tracks
+/// carry must have come from the cue sheet.
+fn wav_untagged(seconds: u64) -> Vec<u8> {
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let sample_rate: u32 = 44_100;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let mut fmt_body = Vec::new();
+    fmt_body.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    fmt_body.extend_from_slice(&channels.to_le_bytes());
+    fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+    fmt_body.extend_from_slice(&byte_rate.to_le_bytes());
+    fmt_body.extend_from_slice(&block_align.to_le_bytes());
+    fmt_body.extend_from_slice(&bits_per_sample.to_le_bytes());
+    let mut fmt_chunk = b"fmt ".to_vec();
+    fmt_chunk.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+    fmt_chunk.extend_from_slice(&fmt_body);
+
+    let frames = sample_rate as u64 * seconds;
+    let data_body = vec![0u8; (frames * u64::from(block_align)) as usize];
+    let mut data_chunk = b"data".to_vec();
+    data_chunk.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+    data_chunk.extend_from_slice(&data_body);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(&fmt_chunk);
+    body.extend_from_slice(&data_chunk);
+
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v.extend_from_slice(&body);
+    v
+}
+
 fn root(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("import-cue-images-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
@@ -427,4 +466,46 @@ fn a_sidecar_cue_wins_over_an_embedded_cuesheet() {
         ["Sidecar One", "Sidecar Two"],
         "a sidecar .cue beside the image outranks its FLAC-embedded CUESHEET"
     );
+}
+
+#[test]
+fn a_cue_disc_title_and_performer_name_the_album_of_an_untagged_image() {
+    // Regression for the "Unknown" album bug: a cue-image whose underlying
+    // file carries NO tags at all must still get its album/album artist from
+    // the cue sheet's disc-level TITLE/PERFORMER, not fall back to empty.
+    let r = root("disc-album");
+    put(&r, "Album/Album.wav", &wav_untagged(300));
+    put(
+        &r,
+        "Album/Album.cue",
+        b"TITLE \"Cue Split Demo\"\n\
+          PERFORMER \"Test Artist\"\n\
+          FILE \"Album.wav\" WAVE\n\
+          TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+          TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n\
+          TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 04:00:00\n",
+    );
+    let s =
+        scan_incremental_with(&r, &ScanCache::default(), 2, &mut |_| {}, cue_segmenter()).unwrap();
+    assert_eq!(
+        s.input
+            .tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["One", "Two", "Three"],
+        "the untagged image still splits into its 3 virtual tracks"
+    );
+    for t in &s.input.tracks {
+        let album = &s.input.albums[t.album as usize];
+        assert_eq!(
+            album.title, "Cue Split Demo",
+            "the virtual track's album must come from the cue disc TITLE, not be empty/Unknown"
+        );
+        let album_artist = s.input.artists[album.album_artist as usize].as_str();
+        assert_eq!(
+            album_artist, "Test Artist",
+            "the virtual track's album artist must come from the cue disc PERFORMER"
+        );
+    }
 }

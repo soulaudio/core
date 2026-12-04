@@ -37,7 +37,13 @@ fn cut_cue_image(path: &Path, raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
         if sheet.files.len() != 1 {
             return None;
         }
-        return file_to_segments(&sheet.files[0], raw.sample_rate(), Some(cue_path));
+        return file_to_segments(
+            &sheet.files[0],
+            raw.sample_rate(),
+            Some(cue_path),
+            sheet.title.as_deref(),
+            sheet.performer.as_deref(),
+        );
     }
     embedded_segments(raw)
 }
@@ -59,7 +65,13 @@ fn embedded_segments(raw: &RawTrack) -> Option<Vec<SegmentSpec>> {
     if let Some(text) = raw.cuesheet()
         && let Ok(sheet) = cue::parse(text)
         && sheet.files.len() == 1
-        && let Some(segs) = file_to_segments(&sheet.files[0], raw.sample_rate(), None)
+        && let Some(segs) = file_to_segments(
+            &sheet.files[0],
+            raw.sample_rate(),
+            None,
+            sheet.title.as_deref(),
+            sheet.performer.as_deref(),
+        )
     {
         return Some(segs);
     }
@@ -94,6 +106,8 @@ fn segments_from_embedded_tracks(tracks: &[EmbeddedCueTrack]) -> Option<Vec<Segm
             cue_track: t.number,
             title: format!("Track {:02}", t.number),
             performer: None,
+            album: None,
+            album_artist: None,
             flags,
             cue: None,
         });
@@ -172,6 +186,8 @@ pub(crate) fn file_to_segments(
     file: &CueFile,
     sample_rate: u32,
     cue: Option<PathBuf>,
+    album: Option<&str>,
+    album_artist: Option<&str>,
 ) -> Option<Vec<SegmentSpec>> {
     let ranges = file.ranges(sample_rate, None);
     if ranges.is_empty() {
@@ -203,6 +219,8 @@ pub(crate) fn file_to_segments(
             cue_track: u8::try_from(track.number).ok()?, // >255 -> bail to whole-file
             title,
             performer: track.performer.clone(),
+            album: album.map(str::to_owned),
+            album_artist: album_artist.map(str::to_owned),
             flags,
             cue: cue.clone(),
         });
@@ -232,7 +250,7 @@ mod tests {
             TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n\
             TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 04:00:00\n",
         );
-        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        let segs = file_to_segments(&s.files[0], 44_100, None, None, None).unwrap();
         assert_eq!(segs.len(), 3);
         assert_eq!((segs[0].start_sample, segs[0].end_sample), (0, 5_292_000));
         assert_eq!(
@@ -251,7 +269,7 @@ mod tests {
             TRACK 01 AUDIO\n  INDEX 00 00:00:00\n  INDEX 01 00:02:00\n\
             TRACK 02 AUDIO\n  INDEX 01 02:00:00\n", // t1 starts at 2s of audio
         );
-        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        let segs = file_to_segments(&s.files[0], 44_100, None, None, None).unwrap();
         assert_eq!(
             segs[0].start_sample, 0,
             "leading HTOA audio folded into track 1, never dropped"
@@ -265,14 +283,14 @@ mod tests {
     #[test]
     fn missing_title_becomes_track_nn() {
         let s = sheet("FILE \"a.flac\" WAVE\nTRACK 01 AUDIO\n  INDEX 01 00:00:00\n");
-        let segs = file_to_segments(&s.files[0], 44_100, None).unwrap();
+        let segs = file_to_segments(&s.files[0], 44_100, None, None, None).unwrap();
         assert_eq!(segs[0].title, "Track 01");
     }
 
     #[test]
     fn no_audio_tracks_returns_none() {
         let s = sheet("FILE \"a.bin\" BINARY\nTRACK 01 MODE1/2352\n  INDEX 01 00:00:00\n");
-        assert!(file_to_segments(&s.files[0], 44_100, None).is_none());
+        assert!(file_to_segments(&s.files[0], 44_100, None, None, None).is_none());
     }
 
     #[test]
@@ -283,7 +301,42 @@ mod tests {
             TRACK 01 AUDIO\n  INDEX 01 00:00:00\n\
             TRACK 02 AUDIO\n  INDEX 01 01:00:00\n",
         );
-        let segs = file_to_segments(&s.files[0], 48_000, None).unwrap();
+        let segs = file_to_segments(&s.files[0], 48_000, None, None, None).unwrap();
         assert_eq!(segs[0].end_sample, 2_880_000);
+    }
+
+    #[test]
+    fn disc_album_and_album_artist_are_set_on_every_segment() {
+        let s = sheet(
+            "FILE \"a.flac\" WAVE\n\
+            TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+            TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 02:00:00\n",
+        );
+        let segs = file_to_segments(
+            &s.files[0],
+            44_100,
+            None,
+            Some("The Album"),
+            Some("The Artist"),
+        )
+        .unwrap();
+        assert!(
+            segs.iter()
+                .all(|seg| seg.album.as_deref() == Some("The Album")),
+            "every segment carries the cue sheet's disc album"
+        );
+        assert!(
+            segs.iter()
+                .all(|seg| seg.album_artist.as_deref() == Some("The Artist")),
+            "every segment carries the cue sheet's disc album artist"
+        );
+    }
+
+    #[test]
+    fn no_disc_album_leaves_segments_without_one() {
+        let s = sheet("FILE \"a.flac\" WAVE\nTRACK 01 AUDIO\n  INDEX 01 00:00:00\n");
+        let segs = file_to_segments(&s.files[0], 44_100, None, None, None).unwrap();
+        assert_eq!(segs[0].album, None);
+        assert_eq!(segs[0].album_artist, None);
     }
 }

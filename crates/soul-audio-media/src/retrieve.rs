@@ -404,8 +404,10 @@ fn mime_from_ext(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io::Cursor;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
 
     use soul_audio_catalog::{SideDetail, SideKind, SideRole};
     use soul_audio_index::build::{
@@ -473,6 +475,44 @@ mod tests {
     fn write(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A minimal, untagged WAV (RIFF/WAVE, `fmt ` + `data`, 44.1kHz/16-bit
+    /// stereo): just enough bytes for the importer's WAV reader to extract
+    /// stream facts and an audio key, no TITLE/ALBUM/ARTIST tags at all.
+    fn wav_untagged(seconds: u64) -> Vec<u8> {
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let sample_rate: u32 = 44_100;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let mut fmt_body = Vec::new();
+        fmt_body.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt_body.extend_from_slice(&channels.to_le_bytes());
+        fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt_body.extend_from_slice(&byte_rate.to_le_bytes());
+        fmt_body.extend_from_slice(&block_align.to_le_bytes());
+        fmt_body.extend_from_slice(&bits_per_sample.to_le_bytes());
+        let mut fmt_chunk = b"fmt ".to_vec();
+        fmt_chunk.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+        fmt_chunk.extend_from_slice(&fmt_body);
+
+        let frames = sample_rate as u64 * seconds;
+        let data_body = vec![0u8; (frames * u64::from(block_align)) as usize];
+        let mut data_chunk = b"data".to_vec();
+        data_chunk.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+        data_chunk.extend_from_slice(&data_body);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(&fmt_chunk);
+        body.extend_from_slice(&data_chunk);
+
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(&body);
+        v
     }
 
     /// Bytes decode as some raster image.
@@ -967,5 +1007,76 @@ mod tests {
             .source,
             ArtSource::Embedded
         );
+    }
+
+    /// Headless confirmation for a user report of "no cover" on a cue-image
+    /// album with an external `front.png`: scan a REAL single-file cue image
+    /// (via [`Library::scan_many_incremental`], which wires
+    /// `soul_audio_import::cue_segmenter()` so the image actually becomes
+    /// virtual tracks, not a whole-file track), then resolve `TrackCover` for
+    /// one of its virtual track ids through the same display path the app
+    /// uses. Static analysis says this should resolve via `external_cover`
+    /// scanning the track's own folder; this test proves it rather than
+    /// asserting it.
+    #[test]
+    fn track_cover_resolves_the_external_file_for_a_virtual_cue_track() {
+        let tmp = tempfile::tempdir().unwrap();
+        let album_dir = tmp.path().join("Album");
+        let wav_path = album_dir.join("Album.wav");
+        write(&wav_path, &wav_untagged(3));
+        write(
+            &album_dir.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        );
+        write(&album_dir.join("front.png"), &png_bytes(4, 4));
+
+        let build = soul_audio_library::Library::scan_many_incremental(
+            &[tmp.path().to_path_buf()],
+            &[], // no prior ScanCache per root => a cold scan
+            1,
+            &AtomicUsize::new(1),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let lib = build.library;
+
+        // Find a virtual track id: every segment of the image shares the
+        // image's own path, so any id whose path is the WAV is a virtual
+        // track (a cue image is never ALSO a whole-file track).
+        let track_id = (0..64u32)
+            .find(|&id| lib.path_of(id).as_deref() == Some(wav_path.as_path()))
+            .expect("the cue image must have produced at least one virtual track");
+
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+        let got = retrieve(
+            &MediaRequest::TrackCover(track_id),
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got.produced {
+            Produced::Encoded { bytes, .. } => {
+                assert_eq!(got.source, ArtSource::External);
+                assert!(is_decodable(&bytes), "external cover must decode");
+                assert_eq!(bytes, std::fs::read(album_dir.join("front.png")).unwrap());
+            }
+            Produced::Failed => panic!(
+                "cover resolution FAILED for a virtual cue track: track_cover -> cover_bytes \
+                 -> external_cover did not find Album/front.png beside the virtual track's \
+                 own path ({wav_path:?}) -- this IS the reported bug, not a GUI-launch artifact"
+            ),
+            Produced::Rgba { .. } => {
+                panic!(
+                    "unexpected Rgba variant for a local external cover (TrackCover never generates pixels)"
+                )
+            }
+        }
     }
 }

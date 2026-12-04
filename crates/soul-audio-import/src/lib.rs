@@ -3297,6 +3297,8 @@ mod serde_tests {
                 cue_track: n,
                 title: format!("Part {n}"),
                 performer: None,
+                album: None,
+                album_artist: None,
                 flags: 0,
                 cue: None,
             };
