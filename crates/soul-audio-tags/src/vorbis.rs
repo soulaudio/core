@@ -21,10 +21,14 @@ pub fn map_vorbis_key(key: &str) -> Option<Field> {
         Some(Field::Title)
     } else if key.eq_ignore_ascii_case("ARTIST") {
         Some(Field::Artist)
+    } else if key.eq_ignore_ascii_case("ARTISTS") {
+        Some(Field::Artists)
     } else if key.eq_ignore_ascii_case("ALBUM") {
         Some(Field::Album)
     } else if key.eq_ignore_ascii_case("ALBUMARTIST") {
         Some(Field::AlbumArtist)
+    } else if key.eq_ignore_ascii_case("ALBUMARTISTS") {
+        Some(Field::AlbumArtists)
     } else if key.eq_ignore_ascii_case("ARTISTSORT") {
         Some(Field::ArtistSort)
     } else if key.eq_ignore_ascii_case("ALBUMARTISTSORT") {

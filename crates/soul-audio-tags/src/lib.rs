@@ -71,6 +71,12 @@ pub enum Field {
     Artist,
     Album,
     AlbumArtist,
+    /// Explicit multi-value artist list (Vorbis `ARTISTS`, the Picard
+    /// convention): one occurrence per credited artist entity. Preferred over
+    /// splitting the singular [`Field::Artist`] display string.
+    Artists,
+    /// Explicit multi-value album-artist list (Vorbis `ALBUMARTISTS`).
+    AlbumArtists,
     TrackNumber,
     TrackTotal,
     DiscNumber,

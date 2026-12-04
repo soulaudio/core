@@ -32,6 +32,17 @@ pub struct Tags {
     pub album_artist: Option<String>,
     pub artist_sort: Option<String>,
     pub album_artist_sort: Option<String>,
+    /// Every singular `ARTIST` value in order (repeated Vorbis fields or an
+    /// ID3v2.4 NUL-list each arrive as one value). `artist` above is the first
+    /// (the display string); this is the full list for the repeated case.
+    pub artist_values: Vec<String>,
+    /// The explicit plural `ARTISTS` tag values (the Picard convention), in
+    /// order. Preferred over splitting the singular `artist` string.
+    pub artists_multi: Vec<String>,
+    /// Every singular `ALBUMARTIST` value in order.
+    pub album_artist_values: Vec<String>,
+    /// The explicit plural `ALBUMARTISTS` tag values, in order.
+    pub album_artists_multi: Vec<String>,
     pub track: Option<u32>,
     pub track_total: Option<u32>,
     pub disc: Option<u32>,
@@ -124,12 +135,20 @@ impl TagSink for OwnedTags {
             }
             Field::Artist => {
                 self.tags.artist.get_or_insert_with(|| value.into());
+                self.tags.artist_values.push(value.into());
+            }
+            Field::Artists => {
+                self.tags.artists_multi.push(value.into());
             }
             Field::Album => {
                 self.tags.album.get_or_insert_with(|| value.into());
             }
             Field::AlbumArtist => {
                 self.tags.album_artist.get_or_insert_with(|| value.into());
+                self.tags.album_artist_values.push(value.into());
+            }
+            Field::AlbumArtists => {
+                self.tags.album_artists_multi.push(value.into());
             }
             Field::ArtistSort => {
                 self.tags.artist_sort.get_or_insert_with(|| value.into());
