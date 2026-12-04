@@ -116,6 +116,7 @@ use soul_audio_index::build::{
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
 
+pub mod artist_credit;
 mod cover;
 mod cue_decode;
 mod cue_segment;
