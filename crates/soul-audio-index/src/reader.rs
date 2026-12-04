@@ -60,6 +60,7 @@ struct Sections {
     album_artist_recs: Sec,
     track_genres: Sec,
     track_genre_recs: Sec,
+    album_flags: Sec,
 }
 
 impl Sections {
@@ -97,6 +98,7 @@ impl Sections {
             tag::ALBUM_ARTIST_RECS => self.album_artist_recs = s,
             tag::TRACK_GENRES => self.track_genres = s,
             tag::TRACK_GENRE_RECS => self.track_genre_recs = s,
+            tag::ALBUM_FLAGS => self.album_flags = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -131,6 +133,7 @@ impl Sections {
             tag::ALBUM_ARTIST_RECS => self.album_artist_recs,
             tag::TRACK_GENRES => self.track_genres,
             tag::TRACK_GENRE_RECS => self.track_genre_recs,
+            tag::ALBUM_FLAGS => self.album_flags,
             _ => return None,
         };
         s.present().then_some(s)
@@ -280,6 +283,8 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
         sec.track_genre_recs,
         rows_at_most(sec.track_genre_recs, u64::MAX, GENRE_REC_ROW),
     );
+    // Dense per-album flags: exactly one byte per album.
+    sec.album_flags = keep(sec.album_flags, exact(sec.album_flags, h.album_count, 1));
 }
 
 fn read_exact_at<S: SeekSource>(
@@ -1157,6 +1162,12 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
 
     fn album_uid(&self, album: AlbumId) -> Option<Uid> {
         self.opt_u32(self.sec.album_uids, album)
+    }
+
+    fn album_is_compilation(&self, id: AlbumId) -> bool {
+        let mut b = [0u8; 1];
+        // Absent section or out-of-range id -> Err -> false (no flag).
+        self.row(self.sec.album_flags, id, 1, &mut b).is_ok() && (b[0] & 1) != 0
     }
 
     /// Linear scan of `ALBUM_UIDS` (one `u32` per album, in album order): the

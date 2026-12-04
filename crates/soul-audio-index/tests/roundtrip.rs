@@ -185,6 +185,31 @@ fn artist_and_genre_credit_lists_round_trip() {
     assert_eq!(rdr.track(zeta).unwrap().artist, 0);
 }
 
+#[test]
+fn album_compilation_flag_round_trips() {
+    let mut input = fixture();
+    input.album_compilation = vec![false; input.albums.len()];
+    input.album_compilation[0] = true;
+    let rdr = bake(&input);
+    assert!(rdr.album_is_compilation(0), "album 0 is a compilation");
+    for a in 1..input.albums.len() as u32 {
+        assert!(
+            !rdr.album_is_compilation(a),
+            "album {a} is not a compilation"
+        );
+    }
+}
+
+#[test]
+fn absent_album_flags_section_reads_false() {
+    // No album flagged -> the ALBUM_FLAGS section is omitted -> every album false.
+    let input = fixture();
+    let rdr = bake(&input);
+    for a in 0..input.albums.len() as u32 {
+        assert!(!rdr.album_is_compilation(a));
+    }
+}
+
 fn name(rdr: &impl Catalog, id: u32) -> String {
     let mut b = [0u8; 512];
     let n = rdr.file_name(id, &mut b).unwrap();

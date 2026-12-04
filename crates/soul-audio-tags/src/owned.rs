@@ -43,6 +43,9 @@ pub struct Tags {
     pub album_artist_values: Vec<String>,
     /// The explicit plural `ALBUMARTISTS` tag values, in order.
     pub album_artists_multi: Vec<String>,
+    /// The compilation flag (Various-Artists release): true when any source tag
+    /// (`TCMP` / `COMPILATION` / `ITUNESCOMPILATION` / `cpil`) is set.
+    pub compilation: bool,
     pub track: Option<u32>,
     pub track_total: Option<u32>,
     pub disc: Option<u32>,
@@ -149,6 +152,12 @@ impl TagSink for OwnedTags {
             }
             Field::AlbumArtists => {
                 self.tags.album_artists_multi.push(value.into());
+            }
+            Field::Compilation => {
+                // OR-accumulate; "1" or "true" (any casing) sets it, never clears.
+                if value.trim() == "1" || value.trim().eq_ignore_ascii_case("true") {
+                    self.tags.compilation = true;
+                }
             }
             Field::ArtistSort => {
                 self.tags.artist_sort.get_or_insert_with(|| value.into());

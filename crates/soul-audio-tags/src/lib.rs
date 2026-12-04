@@ -77,6 +77,9 @@ pub enum Field {
     Artists,
     /// Explicit multi-value album-artist list (Vorbis `ALBUMARTISTS`).
     AlbumArtists,
+    /// Compilation flag (a Various-Artists release): ID3 `TCMP`, Vorbis
+    /// `COMPILATION`/`ITUNESCOMPILATION`, MP4 `cpil`. Value "1"/"true" is set.
+    Compilation,
     TrackNumber,
     TrackTotal,
     DiscNumber,

@@ -484,6 +484,9 @@ pub(crate) struct Plan<'a> {
     album_credit_recs: Vec<(u32, Ref, Ref, u8)>,
     track_genre_dir: Vec<(u32, (u32, u16))>,
     track_genre_recs: Vec<u16>,
+    /// One `u8` of flags per album (bit 0 = compilation); empty when no album is
+    /// flagged (the section is then omitted).
+    album_flags: Vec<u8>,
     dir: Vec<DirEntry>,
     heap_off: u32,
     file_len: u64,
@@ -752,6 +755,16 @@ impl<'a> Plan<'a> {
         sparse_sorted(&album_credit_dir, "album credit directory (unsorted)")?;
         sparse_sorted(&track_genre_dir, "track genre directory (unsorted)")?;
 
+        // Per-album flags (bit 0 = compilation). One byte per album, dense, but
+        // only when at least one album is flagged (else the section is omitted).
+        let album_flags: Vec<u8> = if input.album_compilation.iter().any(|&c| c) {
+            (0..na)
+                .map(|a| u8::from(input.album_compilation.get(a).copied().unwrap_or(false)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let heap_len = heap.len_checked()?;
 
         let n64 = n as u64;
@@ -832,6 +845,10 @@ impl<'a> Plan<'a> {
                 secs.push((recs_tag, rec_bytes));
             }
         }
+        // Per-album flags: one byte per album, present only when any is set.
+        if !album_flags.is_empty() {
+            secs.push((tag::ALBUM_FLAGS, album_flags.len() as u64));
+        }
         let mut off = (HEADER_SIZE + secs.len() * DIR_ENTRY_SIZE) as u64;
         let mut dir = Vec::with_capacity(secs.len());
         for (tag, len) in secs {
@@ -886,6 +903,7 @@ impl<'a> Plan<'a> {
             album_credit_recs,
             track_genre_dir,
             track_genre_recs,
+            album_flags,
             dir,
             heap_off,
             file_len,
@@ -1022,6 +1040,7 @@ impl<'a> Plan<'a> {
                         out.write_all(&g.to_le_bytes())?;
                     }
                 }
+                tag::ALBUM_FLAGS => out.write_all(&self.album_flags)?,
                 _ => unreachable!("only planned sections are in the directory"),
             }
         }

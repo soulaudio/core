@@ -229,6 +229,10 @@ pub struct CatalogInput {
     /// Empty falls back to the single `TrackInput.genre`. Baked into
     /// `TRACK_GENRES`.
     pub track_genres: Vec<Vec<u32>>,
+    /// Per-album compilation flag (Various-Artists release), aligned to `albums`.
+    /// Baked into the optional `ALBUM_FLAGS` section only when any album is set
+    /// (so a non-compilation library costs zero bytes).
+    pub album_compilation: Vec<bool>,
 }
 
 /// Why a bake was refused. Nothing is ever silently truncated or masked.

@@ -584,6 +584,11 @@ pub struct RawTrack {
     /// the primary). More than one when the genre tag split on `; / ,`.
     #[cfg_attr(feature = "serde", serde(default))]
     genre_list: Vec<String>,
+    /// The track's compilation flag (`TCMP`/`COMPILATION`/`cpil`). The album is
+    /// a compilation if ANY of its tracks carries this (or its album-artist is
+    /// "Various Artists").
+    #[cfg_attr(feature = "serde", serde(default))]
+    compilation: bool,
 }
 
 impl RawTrack {
@@ -726,6 +731,7 @@ fn extract_raw(path: &Path) -> RawTrack {
         track_credits,
         album_credits,
         genre_list,
+        compilation: tags.compilation,
     }
 }
 
@@ -764,6 +770,9 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     let mut track_credits_out: Vec<Vec<CreditInput>> = Vec::with_capacity(raw.len());
     let mut track_genres_out: Vec<Vec<u32>> = Vec::with_capacity(raw.len());
     let mut album_credits_out: Vec<Vec<CreditInput>> = Vec::new();
+    // Per-album compilation bit: ORed across all the album's tracks (any flagged
+    // track, or album-artist "Various Artists", marks the album).
+    let mut album_compilation_out: Vec<bool> = Vec::new();
     for (i, r) in raw.iter().enumerate() {
         // The track's real folder (its playback locator) …
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
@@ -853,7 +862,12 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             } else {
                 Vec::new()
             });
+            album_compilation_out.push(false);
         }
+        // OR the compilation signal across every track of the album: an explicit
+        // flag on any track, or an album-artist of "Various Artists".
+        album_compilation_out[album as usize] |=
+            r.compilation || r.album_artist_name.eq_ignore_ascii_case("Various Artists");
         // Disc: tag → disc-folder number (0, e.g. `CD0`, counts as absent) → 1.
         // Subtitle: tag → folder text → "".
         let disc_no = r
@@ -925,9 +939,10 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             .and_modify(|e| *e = None)
             .or_insert(Some(a as u32));
     }
-    // Align album credits to the album table (every album was pushed once on
-    // first sighting; this is belt-and-suspenders against any gap).
+    // Align album-aligned vecs to the album table (every album was pushed once
+    // on first sighting; this is belt-and-suspenders against any gap).
     album_credits_out.resize_with(interner.albums.len(), Vec::new);
+    album_compilation_out.resize(interner.albums.len(), false);
     let input = CatalogInput {
         tracks,
         artists: interner.artists,
@@ -938,6 +953,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         track_credits: track_credits_out,
         album_credits: album_credits_out,
         track_genres: track_genres_out,
+        album_compilation: album_compilation_out,
         ..Default::default()
     };
     dirs.albums = interner
@@ -1145,7 +1161,7 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// cue image with an embedded CUESHEET is segmented into virtual tracks on
 /// the first scan after upgrade (segmentation happens at extraction time,
 /// not from cached metadata).
-pub const SCAN_CACHE_VERSION: u32 = 8;
+pub const SCAN_CACHE_VERSION: u32 = 9;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1182,7 +1198,7 @@ pub const IDENTITY_VERSION: u32 = 1;
 /// Metadata-normalization revision (genre / artist canonicalization). Bump on
 /// any change that alters normalized output for the same raw tags.
 /// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208).
-const NORM_REV: u32 = 3;
+const NORM_REV: u32 = 4;
 
 /// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
 /// `.soulidx` format version, or a change to metadata normalization. The

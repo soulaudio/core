@@ -662,6 +662,12 @@ pub trait Catalog {
     fn track_genre(&self, _id: TrackId, _i: u32) -> Result<GenreId, CatalogError> {
         Err(CatalogError::OutOfRange)
     }
+    /// Whether album `id` is a compilation (a Various-Artists release): any
+    /// track flagged (`TCMP`/`COMPILATION`/`cpil`) or album-artist "Various
+    /// Artists". `false` when the optional `ALBUM_FLAGS` section is absent.
+    fn album_is_compilation(&self, _id: AlbumId) -> bool {
+        false
+    }
     /// The lyrics side file paired with track `id`, if any.
     fn lyrics_for(&self, _id: TrackId) -> Option<SideFileRec> {
         None

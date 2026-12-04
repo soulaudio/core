@@ -47,6 +47,9 @@ pub mod tag {
     pub const ALBUM_ARTIST_RECS: u16 = 0x002A;
     pub const TRACK_GENRES: u16 = 0x002B;
     pub const TRACK_GENRE_RECS: u16 = 0x002C;
+    /// One `u8` of per-album flags (bit 0 = compilation / Various Artists).
+    /// Dense (one byte per album); optional, present only when any bit is set.
+    pub const ALBUM_FLAGS: u16 = 0x002D;
     pub const SIDE_FILES: u16 = 0x0030;
     pub const GHOSTS: u16 = 0x0031;
     pub const JOURNAL: u16 = 0x0032;

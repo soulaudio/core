@@ -894,6 +894,10 @@ impl Catalog for MultiCatalog {
         let (s, local) = unpack(id);
         try_pack(s, self.member(s)?.track_genre(local, i)?)
     }
+    fn album_is_compilation(&self, id: AlbumId) -> bool {
+        let (s, local) = unpack(id);
+        self.member(s).is_ok_and(|m| m.album_is_compilation(local))
+    }
 
     /// `None` also when the record's ids do not fit the packed space (never
     /// a masked id).
