@@ -161,6 +161,33 @@ fn validate(input: &CatalogInput) -> Result<(), BakeError> {
             return Err(bad("album.uid (duplicate)", i, a.uid));
         }
     }
+    // Credit / genre lists reference artist and genre entities by index; an
+    // out-of-range reference would bake a corrupt row, so refuse it here.
+    for (i, list) in input.track_credits.iter().enumerate() {
+        for c in list {
+            chk(
+                (c.artist as usize) < nar,
+                "track_credit.artist",
+                i,
+                c.artist,
+            )?;
+        }
+    }
+    for (i, list) in input.album_credits.iter().enumerate() {
+        for c in list {
+            chk(
+                (c.artist as usize) < nar,
+                "album_credit.artist",
+                i,
+                c.artist,
+            )?;
+        }
+    }
+    for (i, list) in input.track_genres.iter().enumerate() {
+        for &g in list {
+            chk((g as usize) < ng, "track_genre", i, g)?;
+        }
+    }
     validate_segments(input)
 }
 
@@ -359,7 +386,26 @@ fn heap_bound(input: &CatalogInput, aat: &[u32], codes: &[(NameTemplate, u8)]) -
         .map(|g| sz(&g.name) + sz(&g.title) + sz(&g.artist) + sz(&g.album))
         .sum();
     let journal: usize = input.journal.iter().map(|(a, b)| sz(a) + sz(b)).sum();
-    tracks + literals + albums + artists + genres + folders + playlists + sides + ghosts + journal
+    // Credit lists: the credited-name and join-phrase of every artist credit
+    // (shared strings counted without dedupe, so this stays an upper bound).
+    let credits: usize = input
+        .track_credits
+        .iter()
+        .chain(input.album_credits.iter())
+        .flat_map(|v| v.iter())
+        .map(|c| sz(&c.credited_name) + sz(&c.join_phrase))
+        .sum();
+    tracks
+        + literals
+        + albums
+        + artists
+        + genres
+        + folders
+        + playlists
+        + sides
+        + ghosts
+        + journal
+        + credits
 }
 
 /// Each track's `(template, extension code)` in TrackId order. Matching is
@@ -430,6 +476,14 @@ pub(crate) struct Plan<'a> {
     album_side_len: Vec<u32>,
     ghost_refs: Vec<[Ref; 4]>,
     journal: Vec<(Ref, Ref)>,
+    // Credit/genre lists: sparse directories `(entity id, (first, count))` paired
+    // with flat record runs. `first` is a record index into the matching run.
+    track_credit_dir: Vec<(u32, (u32, u16))>,
+    track_credit_recs: Vec<(u32, Ref, Ref, u8)>,
+    album_credit_dir: Vec<(u32, (u32, u16))>,
+    album_credit_recs: Vec<(u32, Ref, Ref, u8)>,
+    track_genre_dir: Vec<(u32, (u32, u16))>,
+    track_genre_recs: Vec<u16>,
     dir: Vec<DirEntry>,
     heap_off: u32,
     file_len: u64,
@@ -635,6 +689,69 @@ impl<'a> Plan<'a> {
             .iter()
             .map(|(old, new)| Ok((heap.add(old)?, heap.add(new)?)))
             .collect::<Result<Vec<_>, BakeError>>()?;
+
+        // Credit/genre lists. A directory row is emitted only for an entity with
+        // a non-empty list; `first` is the record index where its run starts.
+        // Tracks are keyed by baked TrackId (via `aat`), albums by AlbumId (the
+        // input index). The dir is built id-ascending, so it is already sorted.
+        let mut track_credit_dir = Vec::new();
+        let mut track_credit_recs: Vec<(u32, Ref, Ref, u8)> = Vec::new();
+        for (tid, &i) in o.aat.iter().enumerate() {
+            let list = input
+                .track_credits
+                .get(i as usize)
+                .map_or(&[][..], Vec::as_slice);
+            if list.is_empty() {
+                continue;
+            }
+            let first = track_credit_recs.len() as u32;
+            for c in list {
+                track_credit_recs.push((
+                    c.artist,
+                    heap.add_shared(&c.credited_name)?,
+                    heap.add_shared(&c.join_phrase)?,
+                    c.role,
+                ));
+            }
+            track_credit_dir.push((tid as u32, (first, list.len() as u16)));
+        }
+        let mut album_credit_dir = Vec::new();
+        let mut album_credit_recs: Vec<(u32, Ref, Ref, u8)> = Vec::new();
+        for (aid, list) in input.album_credits.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let first = album_credit_recs.len() as u32;
+            for c in list {
+                album_credit_recs.push((
+                    c.artist,
+                    heap.add_shared(&c.credited_name)?,
+                    heap.add_shared(&c.join_phrase)?,
+                    c.role,
+                ));
+            }
+            album_credit_dir.push((aid as u32, (first, list.len() as u16)));
+        }
+        let mut track_genre_dir = Vec::new();
+        let mut track_genre_recs: Vec<u16> = Vec::new();
+        for (tid, &i) in o.aat.iter().enumerate() {
+            let list = input
+                .track_genres
+                .get(i as usize)
+                .map_or(&[][..], Vec::as_slice);
+            if list.is_empty() {
+                continue;
+            }
+            let first = track_genre_recs.len() as u32;
+            for &g in list {
+                track_genre_recs.push(g as u16);
+            }
+            track_genre_dir.push((tid as u32, (first, list.len() as u16)));
+        }
+        sparse_sorted(&track_credit_dir, "track credit directory (unsorted)")?;
+        sparse_sorted(&album_credit_dir, "album credit directory (unsorted)")?;
+        sparse_sorted(&track_genre_dir, "track genre directory (unsorted)")?;
+
         let heap_len = heap.len_checked()?;
 
         let n64 = n as u64;
@@ -687,6 +804,34 @@ impl<'a> Plan<'a> {
                 secs.push((t, rows as u64 * row as u64));
             }
         }
+        // Credit/genre list sections (dir + flat run), present only when the dir
+        // is non-empty, so a pure single-artist, single-genre library emits none.
+        let list_dir = list_dir_row(w) as u64;
+        for (dir_tag, recs_tag, dir_rows, rec_bytes) in [
+            (
+                tag::TRACK_ARTISTS,
+                tag::TRACK_ARTIST_RECS,
+                track_credit_dir.len(),
+                track_credit_recs.len() as u64 * credit_row(w) as u64,
+            ),
+            (
+                tag::ALBUM_ARTISTS,
+                tag::ALBUM_ARTIST_RECS,
+                album_credit_dir.len(),
+                album_credit_recs.len() as u64 * credit_row(w) as u64,
+            ),
+            (
+                tag::TRACK_GENRES,
+                tag::TRACK_GENRE_RECS,
+                track_genre_dir.len(),
+                track_genre_recs.len() as u64 * GENRE_REC_ROW as u64,
+            ),
+        ] {
+            if dir_rows > 0 {
+                secs.push((dir_tag, dir_rows as u64 * list_dir));
+                secs.push((recs_tag, rec_bytes));
+            }
+        }
         let mut off = (HEADER_SIZE + secs.len() * DIR_ENTRY_SIZE) as u64;
         let mut dir = Vec::with_capacity(secs.len());
         for (tag, len) in secs {
@@ -735,6 +880,12 @@ impl<'a> Plan<'a> {
             album_side_len,
             ghost_refs,
             journal,
+            track_credit_dir,
+            track_credit_recs,
+            album_credit_dir,
+            album_credit_recs,
+            track_genre_dir,
+            track_genre_recs,
             dir,
             heap_off,
             file_len,
@@ -861,10 +1012,47 @@ impl<'a> Plan<'a> {
                         out.write_all(&r)?;
                     }
                 }
+                tag::TRACK_ARTISTS => self.list_dir_rows(out, &self.track_credit_dir)?,
+                tag::TRACK_ARTIST_RECS => self.credit_recs(out, &self.track_credit_recs)?,
+                tag::ALBUM_ARTISTS => self.list_dir_rows(out, &self.album_credit_dir)?,
+                tag::ALBUM_ARTIST_RECS => self.credit_recs(out, &self.album_credit_recs)?,
+                tag::TRACK_GENRES => self.list_dir_rows(out, &self.track_genre_dir)?,
+                tag::TRACK_GENRE_RECS => {
+                    for &g in &self.track_genre_recs {
+                        out.write_all(&g.to_le_bytes())?;
+                    }
+                }
                 _ => unreachable!("only planned sections are in the directory"),
             }
         }
         out.write_all(&self.heap)
+    }
+
+    /// Writes a credit/genre list directory: `entity id w · first u32 · count u16`.
+    fn list_dir_rows<W: Write>(&self, out: &mut W, dir: &[(u32, (u32, u16))]) -> io::Result<()> {
+        let row = list_dir_row(self.w);
+        for &(id, (first, count)) in dir {
+            let mut r = [0u8; MAX_ROW];
+            put_id(&mut r, self.w, id);
+            r[self.w..self.w + 4].copy_from_slice(&first.to_le_bytes());
+            r[self.w + 4..self.w + 6].copy_from_slice(&count.to_le_bytes());
+            out.write_all(&r[..row])?;
+        }
+        Ok(())
+    }
+
+    /// Writes an artist-credit record run: `artist w · credited 5 · join 5 · role 1`.
+    fn credit_recs<W: Write>(&self, out: &mut W, recs: &[(u32, Ref, Ref, u8)]) -> io::Result<()> {
+        let row = credit_row(self.w);
+        for &(artist, (co, cl), (jo, jl), role) in recs {
+            let mut r = [0u8; MAX_ROW];
+            put_id(&mut r, self.w, artist);
+            put_str5(&mut r[self.w..], co, cl);
+            put_str5(&mut r[self.w + 5..], jo, jl);
+            r[self.w + 10] = role;
+            out.write_all(&r[..row])?;
+        }
+        Ok(())
     }
 
     fn ids<W: Write>(&self, out: &mut W, ids: &[u32]) -> io::Result<()> {

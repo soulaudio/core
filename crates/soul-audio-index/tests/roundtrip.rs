@@ -103,6 +103,88 @@ fn id_of(rdr: &impl Catalog, want: &str) -> u32 {
         .unwrap()
 }
 
+#[test]
+fn artist_and_genre_credit_lists_round_trip() {
+    use soul_audio_catalog::ArtistRole;
+    use soul_audio_index::build::CreditInput;
+
+    let credit = |artist: u32, name: &str, join: &str, role: ArtistRole| CreditInput {
+        artist,
+        credited_name: name.into(),
+        join_phrase: join.into(),
+        role: role as u8,
+    };
+
+    let mut input = fixture();
+    // Artists: 0 Bach, 1 ABBA; add 2 Guest for a feature.
+    input.artists.push("Guest".into());
+    // Genres: 0 Classical; add 1 Baroque.
+    input.genres.push("Baroque".into());
+
+    // Track input-index 0 is "Zeta" (primary artist 0 = Bach). Credit it
+    // "Bach feat. Guest"; give it two genres (Classical + Baroque).
+    input.track_credits = vec![Vec::new(); input.tracks.len()];
+    input.track_credits[0] = vec![
+        credit(0, "Bach", " feat. ", ArtistRole::Main),
+        credit(2, "Guest", "", ArtistRole::Featured),
+    ];
+    input.track_genres = vec![Vec::new(); input.tracks.len()];
+    input.track_genres[0] = vec![0, 1];
+    // Album input-index 0 ("Goldberg") is a collaboration of Bach & ABBA.
+    input.album_credits = vec![Vec::new(); input.albums.len()];
+    input.album_credits[0] = vec![
+        credit(0, "Bach", " & ", ArtistRole::Main),
+        credit(1, "ABBA", "", ArtistRole::Main),
+    ];
+
+    let rdr = bake(&input);
+
+    // "Zeta": two artist credits, in order, with roles + join phrases.
+    let zeta = id_of(&rdr, "Zeta");
+    assert_eq!(rdr.track_artist_count(zeta), 2);
+    let c0 = rdr.track_artist(zeta, 0).unwrap();
+    assert_eq!(c0.artist, 0);
+    assert_eq!(c0.role, ArtistRole::Main);
+    assert_eq!(s(&rdr, c0.credited_name), "Bach");
+    assert_eq!(s(&rdr, c0.join_phrase), " feat. ");
+    let c1 = rdr.track_artist(zeta, 1).unwrap();
+    assert_eq!(c1.artist, 2);
+    assert_eq!(c1.role, ArtistRole::Featured);
+    assert_eq!(s(&rdr, c1.credited_name), "Guest");
+    assert_eq!(s(&rdr, c1.join_phrase), "");
+    assert!(rdr.track_artist(zeta, 2).is_err());
+
+    // "Zeta": two genre memberships.
+    assert_eq!(rdr.track_genre_count(zeta), 2);
+    assert_eq!(rdr.track_genre(zeta, 0).unwrap(), 0);
+    assert_eq!(rdr.track_genre(zeta, 1).unwrap(), 1);
+    assert!(rdr.track_genre(zeta, 2).is_err());
+
+    // Album 0 (input index, AlbumId is not permuted): two album-artists.
+    assert_eq!(rdr.album_artist_count(0), 2);
+    assert_eq!(rdr.album_artist(0, 0).unwrap().artist, 0);
+    assert_eq!(rdr.album_artist(0, 1).unwrap().artist, 1);
+    assert!(rdr.album_artist(0, 2).is_err());
+
+    // Fallback: "Aria" has no stored credit list -> count 1, the primary artist
+    // synthesized as a single Main credit with no join phrase.
+    let aria = id_of(&rdr, "Aria");
+    assert_eq!(rdr.track_artist_count(aria), 1);
+    let p = rdr.track_artist(aria, 0).unwrap();
+    assert_eq!(p.role, ArtistRole::Main);
+    assert_eq!(p.artist, rdr.track(aria).unwrap().artist);
+    assert_eq!(s(&rdr, p.join_phrase), "");
+    assert!(rdr.track_artist(aria, 1).is_err());
+    // Genre fallback: the single primary genre.
+    assert_eq!(rdr.track_genre_count(aria), 1);
+    assert_eq!(
+        rdr.track_genre(aria, 0).unwrap(),
+        rdr.track(aria).unwrap().genre
+    );
+    // The single-value row fields are unchanged.
+    assert_eq!(rdr.track(zeta).unwrap().artist, 0);
+}
+
 fn name(rdr: &impl Catalog, id: u32) -> String {
     let mut b = [0u8; 512];
     let n = rdr.file_name(id, &mut b).unwrap();

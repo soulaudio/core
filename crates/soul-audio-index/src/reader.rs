@@ -5,10 +5,11 @@ use core::cmp::Ordering;
 
 use embedded_io::SeekFrom;
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, DiscRec,
-    FLAG_HAS_LOUDNESS, FLAG_SEGMENTED, FolderId, FolderRec, GenreId, GhostReason, GhostRec,
-    ImageFormat, InfoKind, JournalRec, LoudnessRec, Mbid, NO_FOLDER, PackedDate, PlaylistId,
-    Segment, SideDetail, SideFileRec, SideKind, SideRole, StrRef, TrackId, TrackRec, Uid,
+    AlbumId, AlbumRec, ArtistCreditRec, ArtistId, ArtistRole, AudioKey, BrowseAxis, Catalog,
+    CatalogError, DiscRec, FLAG_HAS_LOUDNESS, FLAG_SEGMENTED, FolderId, FolderRec, GenreId,
+    GhostReason, GhostRec, ImageFormat, InfoKind, JournalRec, LoudnessRec, Mbid, NO_FOLDER,
+    PackedDate, PlaylistId, Segment, SideDetail, SideFileRec, SideKind, SideRole, StrRef, TrackId,
+    TrackRec, Uid,
 };
 use soul_audio_core::SeekSource;
 
@@ -53,6 +54,12 @@ struct Sections {
     side_files: Sec,
     ghosts: Sec,
     journal: Sec,
+    track_artists: Sec,
+    track_artist_recs: Sec,
+    album_artists: Sec,
+    album_artist_recs: Sec,
+    track_genres: Sec,
+    track_genre_recs: Sec,
 }
 
 impl Sections {
@@ -84,6 +91,12 @@ impl Sections {
             tag::SIDE_FILES => self.side_files = s,
             tag::GHOSTS => self.ghosts = s,
             tag::JOURNAL => self.journal = s,
+            tag::TRACK_ARTISTS => self.track_artists = s,
+            tag::TRACK_ARTIST_RECS => self.track_artist_recs = s,
+            tag::ALBUM_ARTISTS => self.album_artists = s,
+            tag::ALBUM_ARTIST_RECS => self.album_artist_recs = s,
+            tag::TRACK_GENRES => self.track_genres = s,
+            tag::TRACK_GENRE_RECS => self.track_genre_recs = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -112,6 +125,12 @@ impl Sections {
             tag::SIDE_FILES => self.side_files,
             tag::GHOSTS => self.ghosts,
             tag::JOURNAL => self.journal,
+            tag::TRACK_ARTISTS => self.track_artists,
+            tag::TRACK_ARTIST_RECS => self.track_artist_recs,
+            tag::ALBUM_ARTISTS => self.album_artists,
+            tag::ALBUM_ARTIST_RECS => self.album_artist_recs,
+            tag::TRACK_GENRES => self.track_genres,
+            tag::TRACK_GENRE_RECS => self.track_genre_recs,
             _ => return None,
         };
         s.present().then_some(s)
@@ -241,6 +260,25 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
     sec.journal = keep(
         sec.journal,
         rows_at_most(sec.journal, JOURNAL_CAP as u64, JOURNAL_ROW),
+    );
+    // Credit/genre lists: a sparse directory (at most one row per entity) + a
+    // flat record run (a clean multiple of its row; the per-lookup `row` read
+    // bounds-checks the `first + i` index against the run).
+    let dir = list_dir_row(w);
+    sec.track_artists = keep(sec.track_artists, rows_at_most(sec.track_artists, n, dir));
+    sec.track_artist_recs = keep(
+        sec.track_artist_recs,
+        rows_at_most(sec.track_artist_recs, u64::MAX, credit_row(w)),
+    );
+    sec.album_artists = keep(sec.album_artists, rows_at_most(sec.album_artists, na, dir));
+    sec.album_artist_recs = keep(
+        sec.album_artist_recs,
+        rows_at_most(sec.album_artist_recs, u64::MAX, credit_row(w)),
+    );
+    sec.track_genres = keep(sec.track_genres, rows_at_most(sec.track_genres, n, dir));
+    sec.track_genre_recs = keep(
+        sec.track_genre_recs,
+        rows_at_most(sec.track_genre_recs, u64::MAX, GENRE_REC_ROW),
     );
 }
 
@@ -416,6 +454,55 @@ impl<S: SeekSource> IndexReader<S> {
         let mut m = [0u8; 16];
         m.copy_from_slice(&r[self.w..self.w + 16]);
         Some(Mbid(m))
+    }
+
+    /// `(first record index, count)` of entity `id`'s list in directory `dir`,
+    /// or `None` when `id` has no directory row.
+    fn list_range(&self, dir: Sec, id: u32) -> Result<Option<(u32, u32)>, CatalogError> {
+        let mut r = [0u8; MAX_ROW];
+        if self.sparse_find(dir, list_dir_row(self.w), id, &mut r)? {
+            Ok(Some((
+                le_u32(&r, self.w),
+                u32::from(le_u16(&r, self.w + 4)),
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The entry count of entity `id`'s list, or `1` (the single-primary
+    /// fallback) when the directory is absent or has no row for `id`.
+    fn list_count(&self, dir: Sec, id: u32) -> u32 {
+        match self.list_range(dir, id) {
+            Ok(Some((_, count))) => count,
+            _ => 1,
+        }
+    }
+
+    /// Decodes artist-credit record `idx` of a `*_RECS` run.
+    fn credit_rec(&self, recs: Sec, idx: u32) -> Result<ArtistCreditRec, CatalogError> {
+        let mut r = [0u8; MAX_ROW];
+        self.row(recs, idx, credit_row(self.w), &mut r)?;
+        Ok(ArtistCreditRec {
+            artist: get_id(&r, self.w),
+            credited_name: self.str_ref(&r[self.w..])?,
+            join_phrase: self.str_ref(&r[self.w + 5..])?,
+            role: ArtistRole::from_u8(r[self.w + 10]).ok_or(CatalogError::Corrupt)?,
+        })
+    }
+
+    /// A synthesized single `Main` credit for a primary `artist` id (the
+    /// fallback when no credit list is stored): credited as the entity's own
+    /// name, with no join phrase.
+    fn primary_credit(&self, artist: ArtistId) -> Result<ArtistCreditRec, CatalogError> {
+        let mut r = [0u8; ARTIST_ROW];
+        self.row(self.sec.artists, artist, ARTIST_ROW, &mut r)?;
+        Ok(ArtistCreditRec {
+            artist,
+            credited_name: self.str_ref(&r[..5])?,
+            join_phrase: StrRef { off: 0, len: 0 },
+            role: ArtistRole::Main,
+        })
     }
 
     /// `(first_side, side_count)` of an album.
@@ -777,6 +864,48 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             track_count: le_u32(&r, c.track_count),
             side_count: le_u32(&r, c.side_count),
         })
+    }
+
+    fn track_artist_count(&self, id: TrackId) -> u32 {
+        self.list_count(self.sec.track_artists, id)
+    }
+    fn track_artist(&self, id: TrackId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        match self.list_range(self.sec.track_artists, id)? {
+            Some((first, count)) if i < count => {
+                self.credit_rec(self.sec.track_artist_recs, first + i)
+            }
+            Some(_) => Err(CatalogError::OutOfRange),
+            None if i == 0 => self.primary_credit(self.track(id)?.artist),
+            None => Err(CatalogError::OutOfRange),
+        }
+    }
+    fn album_artist_count(&self, id: AlbumId) -> u32 {
+        self.list_count(self.sec.album_artists, id)
+    }
+    fn album_artist(&self, id: AlbumId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        match self.list_range(self.sec.album_artists, id)? {
+            Some((first, count)) if i < count => {
+                self.credit_rec(self.sec.album_artist_recs, first + i)
+            }
+            Some(_) => Err(CatalogError::OutOfRange),
+            None if i == 0 => self.primary_credit(self.album(id)?.album_artist),
+            None => Err(CatalogError::OutOfRange),
+        }
+    }
+    fn track_genre_count(&self, id: TrackId) -> u32 {
+        self.list_count(self.sec.track_genres, id)
+    }
+    fn track_genre(&self, id: TrackId, i: u32) -> Result<GenreId, CatalogError> {
+        match self.list_range(self.sec.track_genres, id)? {
+            Some((first, count)) if i < count => {
+                let mut r = [0u8; GENRE_REC_ROW];
+                self.row(self.sec.track_genre_recs, first + i, GENRE_REC_ROW, &mut r)?;
+                Ok(u32::from(u16::from_le_bytes([r[0], r[1]])))
+            }
+            Some(_) => Err(CatalogError::OutOfRange),
+            None if i == 0 => Ok(self.track(id)?.genre),
+            None => Err(CatalogError::OutOfRange),
+        }
     }
 
     fn artist_name(&self, id: ArtistId, buf: &mut [u8]) -> Result<usize, CatalogError> {

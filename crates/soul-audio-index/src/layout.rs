@@ -38,6 +38,15 @@ pub mod tag {
     pub const TRACK_MBIDS: u16 = 0x0024;
     pub const ALBUM_MBIDS: u16 = 0x0025;
     pub const LOUDNESS: u16 = 0x0026;
+    // Multi-value credit/genre lists: a sparse directory (one row per entity
+    // that has a list) + a flat record run. Each `*_RECS` run is addressed by
+    // its directory's `(first, count)` (first = record index). All optional.
+    pub const TRACK_ARTISTS: u16 = 0x0027;
+    pub const TRACK_ARTIST_RECS: u16 = 0x0028;
+    pub const ALBUM_ARTISTS: u16 = 0x0029;
+    pub const ALBUM_ARTIST_RECS: u16 = 0x002A;
+    pub const TRACK_GENRES: u16 = 0x002B;
+    pub const TRACK_GENRE_RECS: u16 = 0x002C;
     pub const SIDE_FILES: u16 = 0x0030;
     pub const GHOSTS: u16 = 0x0031;
     pub const JOURNAL: u16 = 0x0032;
@@ -98,6 +107,19 @@ pub const GENRE_ROW: usize = 5;
 pub const JOURNAL_ROW: usize = 10;
 /// name 5 · count 4 · run offset (relative to the section) 4
 pub const PLAYLIST_DIR_ROW: usize = 13;
+/// Credit/genre-list directory row: entity id w · first u32 (record index into
+/// the paired `*_RECS` section) · count u16.
+pub const fn list_dir_row(w: usize) -> usize {
+    w + 6
+}
+/// One artist credit record: artist w · credited-name StrRef 5 · join-phrase
+/// StrRef 5 · role u8.
+pub const fn credit_row(w: usize) -> usize {
+    w + 11
+}
+/// One track-genre record: a bare `u16` genre id (matching the track row's
+/// genre width and the 65535-genre cap).
+pub const GENRE_REC_ROW: usize = 2;
 
 const _: () = assert!(track_row(3) == 28 && track_row(3) <= 31);
 const _: () = assert!(track_row(2) == 25);
