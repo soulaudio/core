@@ -18,6 +18,7 @@ use soul_audio_catalog::ArtistRole;
 
 /// One parsed credit from an artist tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RawCredit {
     /// The artist name as credited here.
     pub name: String,
