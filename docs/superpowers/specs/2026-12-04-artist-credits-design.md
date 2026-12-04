@@ -42,7 +42,7 @@ The canonical data shape is MusicBrainz's "artist credit"; Funkwhale's spec is t
 - Core is single-artist throughout: `TrackRec.artist: ArtistId` (one), `AlbumRec.album_artist: ArtistId` (one). Artist entities are interned from both track-artist and album-artist tags into one table (`crates/soul-audio-import/src/lib.rs`, `Interner::artist`). Artists already carry a sort-name slot.
 - The tag sink keeps only the FIRST `ARTIST` value and discards the rest (`crates/soul-audio-tags/src/owned.rs`, first-value-wins), even though Vorbis/FLAC and ID3v2.4 carry multiple.
 - -ng identifies an artist by its display-name string end-to-end (routing `open_artist: Option<String>`, grouping key, artwork `ArtworkTarget::Artist(name)`); no stable id. `app/src/views/track_row.rs` renders the whole artist string as one cell. A crude "appears on" already happens unlabeled (an artist's lone track on someone else's album shows in their discography).
-- An in-flight branch `feat/artist-sort-names` (single commit, unmerged) adds sort-name ordering and touches the same files this spec modifies: `tags/owned.rs`, the import interner, the `.soulidx` format, catalog, multicatalog. **This spec must land after that branch merges and compose with it** (see Sequencing).
+- Artist **sort-names are already fully on main**: `tags` reads `ARTISTSORT`/`ALBUMARTISTSORT` (Vorbis/ID3 `TSOP`/MP4 `soar`), the index emits an `artist_sorts` StrRef table (`build/emit.rs`, `sort_of()`), and the ArtistAlbumTrack order is keyed on the sort-name. (An old `feat/artist-sort-names` branch was its 3-week-old, 143-commits-behind original version; it was superseded by main and has been deleted. There is NO sequencing gate from it.)
 
 ## Data model
 
@@ -133,9 +133,10 @@ Artist identity stays the **display-name string** (our current model), not a new
 
 ## Sequencing
 
-1. `feat/artist-sort-names` merges first; rebase onto it. Compose: sort-names order the artist list; this spec adds the credit lists. Both touch `owned.rs` / the interner / the format - design the new section and the multi-value reading to extend, not conflict.
-2. Phase A ships one core PR (format + scan + catalog). Then a -ng pin bump.
-3. Phase B ships one -ng PR (UI). Phase C follows.
+No external gate: sort-names are already on main (the `feat/artist-sort-names` dependency was obsolete and is gone). Phase A builds directly on current main and composes with the existing sort-name handling (sort-names order the artist list; this spec adds the credit lists; both live around `owned.rs` / the interner / the format - extend them).
+
+1. Phase A ships one core PR (format section + scan/extract + catalog/reader/multicatalog). Then a -ng pin bump.
+2. Phase B ships one -ng PR (artist page UI + multi-genre membership UI). Phase C follows.
 
 ## Testing (TDD)
 
