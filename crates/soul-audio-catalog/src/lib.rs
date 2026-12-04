@@ -52,6 +52,58 @@ pub struct StrRef {
     pub len: u16,
 }
 
+/// Credit role on a track or album. Drives Discography-vs-Appears-On placement:
+/// a `Main` album-level credit yields a Discography entry; a track-level
+/// performing credit (`Featured`/`Performer`/`Remixer`) on an album the artist
+/// does not head yields "Appears On"; `Composer`/`Producer` are non-performing
+/// credits, excluded from "Appears On".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ArtistRole {
+    Main = 1,
+    Featured = 2,
+    Performer = 3,
+    Remixer = 4,
+    Composer = 5,
+    Producer = 6,
+}
+
+impl ArtistRole {
+    /// The role for an on-disk code; `None` for an unknown one.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(ArtistRole::Main),
+            2 => Some(ArtistRole::Featured),
+            3 => Some(ArtistRole::Performer),
+            4 => Some(ArtistRole::Remixer),
+            5 => Some(ArtistRole::Composer),
+            6 => Some(ArtistRole::Producer),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a performing credit (counts toward an artist's
+    /// "Appears On"); composer/producer credits do not.
+    pub const fn is_performer(self) -> bool {
+        matches!(
+            self,
+            ArtistRole::Main | ArtistRole::Featured | ArtistRole::Performer | ArtistRole::Remixer
+        )
+    }
+}
+
+/// One entry in a track's or album's ordered artist credit: the linked artist
+/// entity, the name as credited here (may differ from the entity's display
+/// name), the join phrase that follows it when reassembling the credit string
+/// (`" feat. "`, `" & "`, `", "`, `""`), and the role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArtistCreditRec {
+    pub artist: ArtistId,
+    pub credited_name: StrRef,
+    pub join_phrase: StrRef,
+    pub role: ArtistRole,
+}
+
 /// `TrackRec.flags`: the file carries an embedded picture.
 pub const FLAG_HAS_EMBEDDED_ART: u8 = 0x01;
 /// `TrackRec.flags`: the file carries embedded lyrics.
@@ -581,6 +633,40 @@ pub trait Catalog {
     /// The `i`-th side file of `album` (`i < side_file_count(album)`).
     fn side_file(&self, _album: AlbumId, _i: u32) -> Result<SideFileRec, CatalogError> {
         Err(CatalogError::OutOfRange)
+    }
+    /// Number of artist credits on track `id`. `0` means no credit list is
+    /// stored, so callers synthesize a single [`ArtistRole::Main`] credit from
+    /// [`TrackRec::artist`] (the primary). An optional-section fallback.
+    fn track_artist_count(&self, _id: TrackId) -> u32 {
+        0
+    }
+    /// The `i`-th artist credit of track `id` (`i < track_artist_count(id)`).
+    fn track_artist(&self, _id: TrackId, _i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// Number of product/release-level artist credits on album `id`. `0` means
+    /// synthesize a single [`ArtistRole::Main`] from [`AlbumRec::album_artist`].
+    fn album_artist_count(&self, _id: AlbumId) -> u32 {
+        0
+    }
+    /// The `i`-th artist credit of album `id` (`i < album_artist_count(id)`).
+    fn album_artist(&self, _id: AlbumId, _i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// Number of genres on track `id`. `0` means synthesize the single
+    /// [`TrackRec::genre`] (the primary).
+    fn track_genre_count(&self, _id: TrackId) -> u32 {
+        0
+    }
+    /// The `i`-th genre of track `id` (`i < track_genre_count(id)`).
+    fn track_genre(&self, _id: TrackId, _i: u32) -> Result<GenreId, CatalogError> {
+        Err(CatalogError::OutOfRange)
+    }
+    /// Whether album `id` is a compilation (a Various-Artists release): any
+    /// track flagged (`TCMP`/`COMPILATION`/`cpil`) or album-artist "Various
+    /// Artists". `false` when the optional `ALBUM_FLAGS` section is absent.
+    fn album_is_compilation(&self, _id: AlbumId) -> bool {
+        false
     }
     /// The lyrics side file paired with track `id`, if any.
     fn lyrics_for(&self, _id: TrackId) -> Option<SideFileRec> {

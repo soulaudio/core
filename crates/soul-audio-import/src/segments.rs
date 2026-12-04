@@ -220,6 +220,9 @@ pub(crate) fn virtual_track(image: &RawTrack, spec: &SegmentSpec) -> RawTrack {
     if let Some(p) = &spec.performer {
         v.artist_name = p.clone();
         v.artist_sort = None;
+        // Re-derive the track credit from the segment performer: the cloned
+        // image credit is the whole file's, not this cue track's.
+        v.track_credits = crate::artist_credit::credits_from(Some(p), &[]);
     }
     if let Some(a) = &spec.album {
         v.album_name = a.clone();

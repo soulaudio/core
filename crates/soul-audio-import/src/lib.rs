@@ -111,11 +111,13 @@ use soul_audio_catalog::{
     InfoKind, NO_FOLDER, SideKind,
 };
 use soul_audio_index::build::{
-    AlbumMeta, CatalogInput, FolderInput, GhostInput, SegmentInput, SideFileInput, TrackInput,
+    AlbumMeta, CatalogInput, CreditInput, FolderInput, GhostInput, SegmentInput, SideFileInput,
+    TrackInput,
 };
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
 
+pub mod artist_credit;
 mod cover;
 mod cue_decode;
 mod cue_segment;
@@ -569,6 +571,24 @@ pub struct RawTrack {
     /// the same cache-compatibility reason.
     #[cfg_attr(feature = "serde", serde(default))]
     cuesheet: Option<String>,
+    /// Ordered track-level artist credit (from the artist tag / plural `ARTISTS`).
+    /// Position 0 is the primary; entries after a feat marker are `Featured`.
+    /// Empty only for a genuinely artist-less track. `#[serde(default)]`: additive.
+    #[cfg_attr(feature = "serde", serde(default))]
+    track_credits: Vec<artist_credit::RawCredit>,
+    /// Ordered album-level (product) artist credit: the album-artist tag(s), or
+    /// (when absent) the track's primary artist as a single `Main`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    album_credits: Vec<artist_credit::RawCredit>,
+    /// The track's canonical genres in order (the first equals `genre_name`,
+    /// the primary). More than one when the genre tag split on `; / ,`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    genre_list: Vec<String>,
+    /// The track's compilation flag (`TCMP`/`COMPILATION`/`cpil`). The album is
+    /// a compilation if ANY of its tracks carries this (or its album-artist is
+    /// "Various Artists").
+    #[cfg_attr(feature = "serde", serde(default))]
+    compilation: bool,
 }
 
 impl RawTrack {
@@ -632,6 +652,37 @@ fn extract_raw(path: &Path) -> RawTrack {
         .filter(|s| !s.is_empty())
         .unwrap_or("Unknown Genre")
         .to_owned();
+    // Ordered artist credits: prefer the explicit multi-value list (plural
+    // ARTISTS tag, else repeated ARTIST); otherwise split the single string on
+    // feat markers / `;`. The first credit is the primary artist.
+    let artist_entities: Vec<String> = if !tags.artists_multi.is_empty() {
+        tags.artists_multi.clone()
+    } else if tags.artist_values.len() > 1 {
+        tags.artist_values.clone()
+    } else {
+        Vec::new()
+    };
+    let track_credits = artist_credit::credits_from(tags.artist.as_deref(), &artist_entities);
+    // Album (product) credit: the album-artist tag(s); when absent, the track's
+    // primary artist as a single Main (a single-artist album), not the full
+    // feat. credit.
+    let album_credits = if tags.album_artist.is_some() || !tags.album_artists_multi.is_empty() {
+        let album_entities: Vec<String> = if !tags.album_artists_multi.is_empty() {
+            tags.album_artists_multi.clone()
+        } else if tags.album_artist_values.len() > 1 {
+            tags.album_artist_values.clone()
+        } else {
+            Vec::new()
+        };
+        artist_credit::credits_from(tags.album_artist.as_deref(), &album_entities)
+    } else {
+        artist_credit::credits_from(track_credits.first().map(|c| c.name.as_str()), &[])
+    };
+    // Canonical genres in order (first = primary, equals `genre_name`).
+    let genre_list: Vec<String> = genre_norm::canonicalize_multi(&genre_name)
+        .into_iter()
+        .map(|g| g.display)
+        .collect();
     RawTrack {
         path: path.to_path_buf(),
         title,
@@ -677,6 +728,10 @@ fn extract_raw(path: &Path) -> RawTrack {
         audio_key,
         embedded_cue: tags.embedded_cue,
         cuesheet: tags.cuesheet,
+        track_credits,
+        album_credits,
+        genre_list,
+        compilation: tags.compilation,
     }
 }
 
@@ -709,6 +764,15 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             .entry((album_dir, r.album_name.as_str()))
             .or_insert(r.mb_album_id.as_str());
     }
+    // Credit/genre lists, carried into the optional .soulidx sections. Track
+    // lists are aligned to `tracks`; album credits are recorded once per album
+    // (by dense album id, in creation order).
+    let mut track_credits_out: Vec<Vec<CreditInput>> = Vec::with_capacity(raw.len());
+    let mut track_genres_out: Vec<Vec<u32>> = Vec::with_capacity(raw.len());
+    let mut album_credits_out: Vec<Vec<CreditInput>> = Vec::new();
+    // Per-album compilation bit: ORed across all the album's tracks (any flagged
+    // track, or album-artist "Various Artists", marks the album).
+    let mut album_compilation_out: Vec<bool> = Vec::new();
     for (i, r) in raw.iter().enumerate() {
         // The track's real folder (its playback locator) …
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
@@ -730,11 +794,56 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         } else {
             r.mb_album_id.as_str()
         };
-        let artist = interner.artist(&r.artist_name, r.artist_sort.as_deref());
-        let album_artist = interner.artist(
-            &r.album_artist_name,
-            r.album_artist_sort.as_deref().or(r.artist_sort.as_deref()),
-        );
+        // Track-level credit: intern each artist; the first is the primary that
+        // TrackInput.artist and the frozen Browse axes key on. The sort-name
+        // applies to the primary entity.
+        let track_credit: Vec<CreditInput> = r
+            .track_credits
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| CreditInput {
+                artist: interner.artist(
+                    &c.name,
+                    if ci == 0 {
+                        r.artist_sort.as_deref()
+                    } else {
+                        None
+                    },
+                ),
+                credited_name: c.name.clone(),
+                join_phrase: c.join_phrase.clone(),
+                role: c.role,
+            })
+            .collect();
+        let artist = track_credit
+            .first()
+            .map(|c| c.artist)
+            .unwrap_or_else(|| interner.artist(&r.artist_name, r.artist_sort.as_deref()));
+        // Album-level (product) credit: the first is the primary album-artist.
+        let album_credit: Vec<CreditInput> = r
+            .album_credits
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| CreditInput {
+                artist: interner.artist(
+                    &c.name,
+                    if ci == 0 {
+                        r.album_artist_sort.as_deref().or(r.artist_sort.as_deref())
+                    } else {
+                        None
+                    },
+                ),
+                credited_name: c.name.clone(),
+                join_phrase: c.join_phrase.clone(),
+                role: c.role,
+            })
+            .collect();
+        let album_artist = album_credit.first().map(|c| c.artist).unwrap_or_else(|| {
+            interner.artist(
+                &r.album_artist_name,
+                r.album_artist_sort.as_deref().or(r.artist_sort.as_deref()),
+            )
+        });
         let album = interner.album(
             &r.album_name,
             album_folder,
@@ -745,6 +854,20 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             album_dir,
             i,
         );
+        // Record the album's credit once, on first sighting. Album ids are dense
+        // and assigned in creation order, so a new album's id equals the count.
+        if album as usize == album_credits_out.len() {
+            album_credits_out.push(if album_credit.len() > 1 {
+                album_credit
+            } else {
+                Vec::new()
+            });
+            album_compilation_out.push(false);
+        }
+        // OR the compilation signal across every track of the album: an explicit
+        // flag on any track, or an album-artist of "Various Artists".
+        album_compilation_out[album as usize] |=
+            r.compilation || r.album_artist_name.eq_ignore_ascii_case("Various Artists");
         // Disc: tag → disc-folder number (0, e.g. `CD0`, counts as absent) → 1.
         // Subtitle: tag → folder text → "".
         let disc_no = r
@@ -759,7 +882,13 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             r.disc_subtitle.clone()
         };
         interner.note_disc(album, disc_no, r.disc_total);
-        let genre = interner.genre(&r.genre_name);
+        // Genre list: intern each (the first is the primary that TrackInput.genre
+        // and the frozen Genre axis key on).
+        let genre_ids: Vec<u32> = r.genre_list.iter().map(|g| interner.genre(g)).collect();
+        let genre = genre_ids
+            .first()
+            .copied()
+            .unwrap_or_else(|| interner.genre(&r.genre_name));
         let flags = (if r.has_art { FLAG_HAS_EMBEDDED_ART } else { 0 })
             | (if r.has_lyrics {
                 FLAG_HAS_EMBEDDED_LYRICS
@@ -790,6 +919,19 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             // Loudness is a deferred Tier-2 analysis pass (full decode), not the metadata scan.
             ..Default::default()
         });
+        // Store the lists only when non-trivial (>1 entry); a single-artist /
+        // single-genre track reconstructs from the primary via the reader's
+        // fallback, so the optional sections cost it zero bytes.
+        track_credits_out.push(if track_credit.len() > 1 {
+            track_credit
+        } else {
+            Vec::new()
+        });
+        track_genres_out.push(if genre_ids.len() > 1 {
+            genre_ids
+        } else {
+            Vec::new()
+        });
     }
     for (a, dir) in interner.album_dirs.iter().enumerate() {
         dirs.roots
@@ -797,6 +939,10 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             .and_modify(|e| *e = None)
             .or_insert(Some(a as u32));
     }
+    // Align album-aligned vecs to the album table (every album was pushed once
+    // on first sighting; this is belt-and-suspenders against any gap).
+    album_credits_out.resize_with(interner.albums.len(), Vec::new);
+    album_compilation_out.resize(interner.albums.len(), false);
     let input = CatalogInput {
         tracks,
         artists: interner.artists,
@@ -804,6 +950,10 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         genres: interner.genres,
         albums: interner.albums,
         folders: interner.folders,
+        track_credits: track_credits_out,
+        album_credits: album_credits_out,
+        track_genres: track_genres_out,
+        album_compilation: album_compilation_out,
         ..Default::default()
     };
     dirs.albums = interner
@@ -1011,7 +1161,7 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// cue image with an embedded CUESHEET is segmented into virtual tracks on
 /// the first scan after upgrade (segmentation happens at extraction time,
 /// not from cached metadata).
-pub const SCAN_CACHE_VERSION: u32 = 7;
+pub const SCAN_CACHE_VERSION: u32 = 9;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1048,7 +1198,7 @@ pub const IDENTITY_VERSION: u32 = 1;
 /// Metadata-normalization revision (genre / artist canonicalization). Bump on
 /// any change that alters normalized output for the same raw tags.
 /// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208).
-const NORM_REV: u32 = 2;
+const NORM_REV: u32 = 4;
 
 /// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
 /// `.soulidx` format version, or a change to metadata normalization. The

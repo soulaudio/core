@@ -65,9 +65,9 @@
 use std::sync::Mutex;
 
 use soul_audio_catalog::{
-    AlbumId, AlbumRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError, CatalogInvalidate,
-    DiscRec, FolderId, FolderRec, GenreId, GhostRec, JournalRec, LoudnessRec, Mbid, NO_FOLDER,
-    PlaylistId, Segment, SideDetail, SideFileRec, StrRef, TrackId, TrackRec, Uid,
+    AlbumId, AlbumRec, ArtistCreditRec, ArtistId, AudioKey, BrowseAxis, Catalog, CatalogError,
+    CatalogInvalidate, DiscRec, FolderId, FolderRec, GenreId, GhostRec, JournalRec, LoudnessRec,
+    Mbid, NO_FOLDER, PlaylistId, Segment, SideDetail, SideFileRec, StrRef, TrackId, TrackRec, Uid,
 };
 use soul_audio_index::collation::key_into;
 
@@ -201,6 +201,14 @@ fn rp(s: u32, r: StrRef) -> Result<StrRef, CatalogError> {
         off: try_pack(s, r.off)?,
         len: r.len,
     })
+}
+
+/// Re-pack one artist credit's source-local ids/refs into the aggregate space.
+fn rp_credit(s: u32, mut r: ArtistCreditRec) -> Result<ArtistCreditRec, CatalogError> {
+    r.artist = try_pack(s, r.artist)?;
+    r.credited_name = rp(s, r.credited_name)?;
+    r.join_phrase = rp(s, r.join_phrase)?;
+    Ok(r)
 }
 
 fn rp_side(s: u32, mut r: SideFileRec) -> Result<SideFileRec, CatalogError> {
@@ -860,6 +868,35 @@ impl Catalog for MultiCatalog {
     fn side_file(&self, album: AlbumId, i: u32) -> Result<SideFileRec, CatalogError> {
         let (s, local) = unpack(album);
         rp_side(s, self.member(s)?.side_file(local, i)?)
+    }
+
+    fn track_artist_count(&self, id: TrackId) -> u32 {
+        let (s, local) = unpack(id);
+        self.member(s).map_or(0, |m| m.track_artist_count(local))
+    }
+    fn track_artist(&self, id: TrackId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        let (s, local) = unpack(id);
+        rp_credit(s, self.member(s)?.track_artist(local, i)?)
+    }
+    fn album_artist_count(&self, id: AlbumId) -> u32 {
+        let (s, local) = unpack(id);
+        self.member(s).map_or(0, |m| m.album_artist_count(local))
+    }
+    fn album_artist(&self, id: AlbumId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
+        let (s, local) = unpack(id);
+        rp_credit(s, self.member(s)?.album_artist(local, i)?)
+    }
+    fn track_genre_count(&self, id: TrackId) -> u32 {
+        let (s, local) = unpack(id);
+        self.member(s).map_or(0, |m| m.track_genre_count(local))
+    }
+    fn track_genre(&self, id: TrackId, i: u32) -> Result<GenreId, CatalogError> {
+        let (s, local) = unpack(id);
+        try_pack(s, self.member(s)?.track_genre(local, i)?)
+    }
+    fn album_is_compilation(&self, id: AlbumId) -> bool {
+        let (s, local) = unpack(id);
+        self.member(s).is_ok_and(|m| m.album_is_compilation(local))
     }
 
     /// `None` also when the record's ids do not fit the packed space (never

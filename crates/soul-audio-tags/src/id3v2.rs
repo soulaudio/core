@@ -252,6 +252,8 @@ fn map_frame_id(id: &str) -> Option<Field> {
         "TCON" | "TCO" => Some(Field::Genre),
         "TCOM" | "TCM" => Some(Field::Composer),
         "TSST" => Some(Field::DiscSubtitle),
+        // iTunes compilation flag (non-standard but widespread text frame).
+        "TCMP" | "TCP" => Some(Field::Compilation),
         _ => None,
     }
 }

@@ -184,6 +184,18 @@ pub struct PlaylistInput {
     pub tracks: Vec<u32>,
 }
 
+/// One artist credit on a track or album: the linked artist entity (an index
+/// into [`CatalogInput::artists`]), the name as credited here, the join phrase
+/// that follows it when reassembling the display string (`" feat. "`, `" & "`,
+/// `", "`, `""`), and the role (`soul_audio_catalog::ArtistRole as u8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreditInput {
+    pub artist: u32,
+    pub credited_name: String,
+    pub join_phrase: String,
+    pub role: u8,
+}
+
 /// The desktop-built catalog handed to the baker.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogInput {
@@ -205,6 +217,22 @@ pub struct CatalogInput {
     /// Applied moves `(old, new)` as normalized root-relative locators, oldest
     /// first; only the last [`JOURNAL_CAP`] are baked.
     pub journal: Vec<(String, String)>,
+    /// Per-track artist credit lists, aligned to `tracks`. An empty inner vec
+    /// (or an absent entry) means "no list"; readers fall back to the single
+    /// [`TrackInput::artist`] as one `Main` credit. Baked into the optional
+    /// `TRACK_ARTISTS`/`TRACK_ARTIST_RECS` sections.
+    pub track_credits: Vec<Vec<CreditInput>>,
+    /// Per-album product/release-level credit lists, aligned to `albums`. Empty
+    /// falls back to [`AlbumMeta::album_artist`]. Baked into `ALBUM_ARTISTS`.
+    pub album_credits: Vec<Vec<CreditInput>>,
+    /// Per-track genre id lists (indices into `genres`), aligned to `tracks`.
+    /// Empty falls back to the single `TrackInput.genre`. Baked into
+    /// `TRACK_GENRES`.
+    pub track_genres: Vec<Vec<u32>>,
+    /// Per-album compilation flag (Various-Artists release), aligned to `albums`.
+    /// Baked into the optional `ALBUM_FLAGS` section only when any album is set
+    /// (so a non-compilation library costs zero bytes).
+    pub album_compilation: Vec<bool>,
 }
 
 /// Why a bake was refused. Nothing is ever silently truncated or masked.
