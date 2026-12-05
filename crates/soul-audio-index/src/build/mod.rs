@@ -203,6 +203,10 @@ pub struct CatalogInput {
     pub artists: Vec<String>,
     /// Aligned to `artists`; empty entries fall back to the display name.
     pub artist_sorts: Vec<String>,
+    /// Aligned to `artists`: each artist's namespaced entity key
+    /// (`mbid:`/`name:`/`raw:`), the stable identity that merges name variants.
+    /// Empty when the bake predates entity keys; a consumer then groups by name.
+    pub artist_entity_keys: Vec<String>,
     pub genres: Vec<String>,
     pub albums: Vec<AlbumMeta>,
     pub folders: Vec<FolderInput>,

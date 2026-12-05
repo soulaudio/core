@@ -56,6 +56,27 @@ pub(crate) fn map_musicbrainz_album_key(key: &str) -> Option<Field> {
     .then_some(Field::MusicBrainzAlbumId)
 }
 
+/// The MusicBrainz **artist** id key across containers: VorbisComment
+/// `MUSICBRAINZ_ARTISTID`, ID3 `TXXX` / MP4 freeform `MusicBrainz Artist Id`.
+/// Multi-value (paired positionally with the `ARTISTS` names). Deliberately does
+/// NOT match the album-artist key (handled by [`map_musicbrainz_albumartist_key`]).
+pub(crate) fn map_musicbrainz_artist_key(key: &str) -> Option<Field> {
+    let k = key.trim();
+    (k.eq_ignore_ascii_case("MUSICBRAINZ_ARTISTID")
+        || k.eq_ignore_ascii_case("MusicBrainz Artist Id"))
+    .then_some(Field::MusicBrainzArtistId)
+}
+
+/// The MusicBrainz **album-artist** id key across containers: VorbisComment
+/// `MUSICBRAINZ_ALBUMARTISTID`, ID3 `TXXX` / MP4 freeform `MusicBrainz Album
+/// Artist Id`. Multi-value (paired positionally with the `ALBUMARTISTS` names).
+pub(crate) fn map_musicbrainz_albumartist_key(key: &str) -> Option<Field> {
+    let k = key.trim();
+    (k.eq_ignore_ascii_case("MUSICBRAINZ_ALBUMARTISTID")
+        || k.eq_ignore_ascii_case("MusicBrainz Album Artist Id"))
+    .then_some(Field::MusicBrainzAlbumArtistId)
+}
+
 /// Split an `n/total` number tag (`"1/3"`, `" 05 / 12 "`) into its trimmed
 /// number and, when non-empty, its total. A bare number has no total. ID3
 /// `TRCK`/`TPOS`, VorbisComment and APE `TRACKNUMBER`/`DISCNUMBER` all use this

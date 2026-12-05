@@ -67,6 +67,36 @@ fn s(r: &impl Catalog, x: StrRef) -> String {
     String::from_utf8(b).unwrap()
 }
 
+/// An artist's entity key, or `None` when the accessor reports no key (len 0).
+fn ek(r: &impl Catalog, id: u32) -> Option<String> {
+    let mut b = [0u8; 128];
+    let n = r.artist_entity_key(id, &mut b).unwrap();
+    (n > 0).then(|| String::from_utf8(b[..n].to_vec()).unwrap())
+}
+
+#[test]
+fn artist_entity_keys_round_trip_and_are_optional() {
+    // Present: the dense per-artist key section round-trips by artist id.
+    let mut i = base();
+    i.artists = vec!["The Beatles".into(), "C418".into()];
+    i.artist_entity_keys = vec!["name:beatles".into(), format!("mbid:{MB}")];
+    let r = bake(&i);
+    assert!(
+        r.section_len(tag::ARTIST_ENTITY_KEYS).is_some(),
+        "the section is present when keys are baked"
+    );
+    assert_eq!(ek(&r, 0).as_deref(), Some("name:beatles"));
+    assert_eq!(ek(&r, 1), Some(format!("mbid:{MB}")));
+
+    // Absent: no keys -> no section, and the accessor reports none (len 0) so a
+    // consumer falls back to grouping by the artist name.
+    let mut j = base();
+    j.artist_entity_keys.clear();
+    let r2 = bake(&j);
+    assert_eq!(r2.section_len(tag::ARTIST_ENTITY_KEYS), None);
+    assert_eq!(ek(&r2, 0), None);
+}
+
 #[test]
 fn absent_features_cost_no_sections() {
     let mut i = base();

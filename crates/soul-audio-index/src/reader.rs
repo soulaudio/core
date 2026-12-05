@@ -61,6 +61,7 @@ struct Sections {
     track_genres: Sec,
     track_genre_recs: Sec,
     album_flags: Sec,
+    artist_entity_keys: Sec,
 }
 
 impl Sections {
@@ -99,6 +100,7 @@ impl Sections {
             tag::TRACK_GENRES => self.track_genres = s,
             tag::TRACK_GENRE_RECS => self.track_genre_recs = s,
             tag::ALBUM_FLAGS => self.album_flags = s,
+            tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -134,6 +136,7 @@ impl Sections {
             tag::TRACK_GENRES => self.track_genres,
             tag::TRACK_GENRE_RECS => self.track_genre_recs,
             tag::ALBUM_FLAGS => self.album_flags,
+            tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys,
             _ => return None,
         };
         s.present().then_some(s)
@@ -930,6 +933,23 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     fn genre_name(&self, id: GenreId, buf: &mut [u8]) -> Result<usize, CatalogError> {
         let mut r = [0u8; GENRE_ROW];
         self.row(self.sec.genres, id, GENRE_ROW, &mut r)?;
+        let s = self.str_ref(&r)?;
+        self.resolve_str(s, buf)
+    }
+
+    fn artist_entity_key(&self, id: ArtistId, buf: &mut [u8]) -> Result<usize, CatalogError> {
+        // Optional section: an index baked before entity keys omits it entirely, so
+        // report "no key" (len 0) and let the caller group by the artist name instead.
+        if !self.sec.artist_entity_keys.present() {
+            return Ok(0);
+        }
+        let mut r = [0u8; ARTIST_ENTITY_KEY_ROW];
+        self.row(
+            self.sec.artist_entity_keys,
+            id,
+            ARTIST_ENTITY_KEY_ROW,
+            &mut r,
+        )?;
         let s = self.str_ref(&r)?;
         self.resolve_str(s, buf)
     }

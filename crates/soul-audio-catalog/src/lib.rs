@@ -511,6 +511,17 @@ pub trait Catalog {
         self.artist_name(id, buf)
     }
 
+    /// Resolve an artist's **entity key** into `buf`; returns bytes written (0 = no
+    /// key). The namespaced key (`mbid:`/`name:`/`raw:`) is the stable identity that
+    /// merges name variants of one artist, so a consumer groups the Artists view by
+    /// this rather than the display string. Defaults to **0** (no key): a source that
+    /// stores none (an untagged library, or an index baked before entity keys) makes
+    /// the consumer fall back to grouping by [`artist_name`](Self::artist_name), exactly
+    /// as before. Same buffer contract as `artist_name`.
+    fn artist_entity_key(&self, _id: ArtistId, _buf: &mut [u8]) -> Result<usize, CatalogError> {
+        Ok(0)
+    }
+
     /// Resolve a genre's display name into `buf`; returns bytes written. Genres
     /// are name entities referenced by [`TrackRec::genre`] and keyed on by the
     /// [`BrowseAxis::Genre`] browse order. Same buffer contract as
