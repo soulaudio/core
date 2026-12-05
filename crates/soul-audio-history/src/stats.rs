@@ -1,5 +1,6 @@
 //! Statistics queries (filled in Tasks 4 and 5).
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::History;
@@ -10,6 +11,20 @@ use crate::model::PlayEvent;
 pub struct TimeWindow {
     pub from: u64,
     pub to: u64,
+}
+
+impl TimeWindow {
+    /// Every event.
+    pub const ALL: TimeWindow = TimeWindow {
+        from: 0,
+        to: u64::MAX,
+    };
+
+    /// Whether `t` (Unix seconds) falls in `[from, to)`.
+    #[must_use]
+    pub fn contains(self, t: u64) -> bool {
+        t >= self.from && t < self.to
+    }
 }
 
 /// Listening totals in a window.
@@ -93,11 +108,74 @@ impl History {
         out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         out
     }
+
+    /// Lifetime play count for a track (O(1), from the aggregate). Skips excluded.
+    #[must_use]
+    pub fn play_count(&self, track: &soul_audio_catalog::TrackRef) -> u32 {
+        self.stat(track).map_or(0, |s| s.play_count)
+    }
+
+    /// Tracks ranked by play count within `window`, descending, at most `limit`.
+    /// Skips are not counted. Ties break by the track's ref for a stable order.
+    #[must_use]
+    pub fn top_tracks(
+        &self,
+        window: TimeWindow,
+        limit: usize,
+    ) -> Vec<(soul_audio_catalog::TrackRef, u32)> {
+        let mut counts: BTreeMap<soul_audio_catalog::TrackRef, u32> = BTreeMap::new();
+        for e in self.events() {
+            if window.contains(e.started_at) && !e.flags.skipped() {
+                *counts.entry(e.track).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<(soul_audio_catalog::TrackRef, u32)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        ranked
+    }
+
+    /// Listening totals in `window`: qualified plays, listened milliseconds,
+    /// and distinct tracks. Skips are excluded.
+    #[must_use]
+    pub fn totals(&self, window: TimeWindow) -> Totals {
+        let mut distinct: BTreeMap<soul_audio_catalog::TrackRef, ()> = BTreeMap::new();
+        let mut t = Totals::default();
+        for e in self.events() {
+            if window.contains(e.started_at) && !e.flags.skipped() {
+                t.plays += 1;
+                t.listened_ms += u64::from(e.ms_played);
+                distinct.insert(e.track, ());
+            }
+        }
+        t.distinct_tracks = distinct.len() as u32;
+        t
+    }
+
+    /// Skips as a fraction of all recorded events in `window` (`0.0` when the
+    /// window is empty, never NaN).
+    #[must_use]
+    pub fn skip_rate(&self, window: TimeWindow) -> f32 {
+        let (mut skips, mut total) = (0u32, 0u32);
+        for e in self.events() {
+            if window.contains(e.started_at) {
+                total += 1;
+                if e.flags.skipped() {
+                    skips += 1;
+                }
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            skips as f32 / total as f32
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{History, PlayEvent, PlayFlags, TrackRef};
+    use crate::{History, PlayEvent, PlayFlags, TimeWindow, Totals, TrackRef};
     use alloc::vec;
 
     fn tref(uid: u32) -> TrackRef {
@@ -152,5 +230,56 @@ mod tests {
         // Events with started_at == 0 (unknown) are never matched.
         let h2 = History::from_events(vec![play(9, 0, 1000, 0)]);
         assert!(h2.played_around(1, 1, 5).is_empty());
+    }
+
+    #[test]
+    fn play_count_comes_from_the_aggregate() {
+        let h = History::from_events(vec![
+            play(1, 100, 1000, 0),
+            play(1, 200, 1000, 0),
+            play(1, 300, 1000, PlayFlags::SKIPPED), // a skip: not a play
+            play(2, 400, 1000, 0),
+        ]);
+        assert_eq!(h.play_count(&tref(1)), 2);
+        assert_eq!(h.play_count(&tref(2)), 1);
+        assert_eq!(h.play_count(&tref(42)), 0);
+    }
+
+    #[test]
+    fn top_tracks_ranks_plays_in_a_window() {
+        let h = History::from_events(vec![
+            play(1, 100, 1000, 0),
+            play(2, 150, 1000, 0),
+            play(1, 200, 1000, 0),
+            play(1, 900, 1000, 0),                  // outside the window below
+            play(2, 180, 1000, PlayFlags::SKIPPED), // a skip: not counted
+        ]);
+        let w = TimeWindow { from: 0, to: 500 };
+        let top = h.top_tracks(w, 10);
+        assert_eq!(top, vec![(tref(1), 2), (tref(2), 1)]);
+        // Limit.
+        assert_eq!(h.top_tracks(w, 1), vec![(tref(1), 2)]);
+    }
+
+    #[test]
+    fn totals_and_skip_rate_over_a_window() {
+        let h = History::from_events(vec![
+            play(1, 100, 180_000, 0),
+            play(2, 200, 90_000, 0),
+            play(1, 300, 60_000, PlayFlags::SKIPPED),
+        ]);
+        let t = h.totals(TimeWindow::ALL);
+        assert_eq!(t.plays, 2);
+        assert_eq!(t.listened_ms, 180_000 + 90_000);
+        assert_eq!(t.distinct_tracks, 2);
+        // 1 skip out of 3 recorded events.
+        assert!((h.skip_rate(TimeWindow::ALL) - 1.0 / 3.0).abs() < 1e-6);
+        // Empty window: zero, no NaN.
+        let empty = TimeWindow {
+            from: 10_000,
+            to: 20_000,
+        };
+        assert_eq!(h.totals(empty), Totals::default());
+        assert_eq!(h.skip_rate(empty), 0.0);
     }
 }
