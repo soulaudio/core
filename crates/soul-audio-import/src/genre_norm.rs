@@ -22,7 +22,6 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
 
 /// A resolved genre: `key` drives dedup (identity), `display` is shown in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +82,38 @@ static ALIASES: &[(&str, &[&str])] = &[
             "ost",
             "original soundtrack",
             "original score",
+            "original game soundtrack",
             "soundtracks",
+            // Soundtrack sprawl: film/game/score synonyms collapse to one genre. A real
+            // library tags these a dozen ways; merging keeps one browsable "Soundtrack".
+            "score",
+            "film",
+            "films",
+            "film soundtrack",
+            "film soundtracks",
+            "game",
+            "games",
+            "game soundtrack",
+            "game music",
+            "video game music",
+            "anime soundtrack",
+            "stage and screen", // Discogs' soundtrack supergenre
+            // Foreign-language soundtrack terms (seeded from CC0 MusicBrainz aliases).
+            "bandes originales de films", // fr
+            "bande originale",            // fr
+            "サウンドトラック",           // ja
         ],
     ),
     ("World", &["world music", "worldmusic"]),
+    // Foreign-language display names folded onto their canonical English genre. Keys are
+    // already matching-key-normalized (lowercased, diacritics folded); CJK scripts pass
+    // through unchanged. Seeded from CC0 MusicBrainz locale-tagged aliases.
+    ("Pop", &["ポップ"]),
+    ("Indie", &["인디", "inde"]),
+    (
+        "Alternative",
+        &["alternatif", "alternatif et inde", "alternative en indie"],
+    ),
     ("EDM", &[]),
     ("IDM", &[]),
     ("EBM", &[]),
@@ -97,9 +124,10 @@ static ALIASES: &[(&str, &[&str])] = &[
 /// Returns `None` for blank / whitespace-only / punctuation-only input (the
 /// caller maps that to the "Unknown Genre" bucket). Deterministic and pure.
 ///
-/// Steps, in order: trim; lowercase; fold diacritics (NFD, drop combining
-/// marks); drop apostrophes/quotes and periods; map `&` to " and "; map any
-/// run of whitespace/`-`/`_` to a single space; collapse spaces and trim.
+/// Steps, in order: trim; lowercase; fold LATIN diacritics (NFD, drop the
+/// U+0300..=U+036F combining marks, NFC-recompose so CJK stays intact); drop
+/// apostrophes/quotes and periods; map `&` to " and "; map any run of
+/// whitespace/`-`/`_` to a single space; collapse spaces and trim.
 ///
 /// `/` and `,` are intentionally left verbatim (so "Funk / Soul" stays one
 /// entity); split-sensitive handling of `/` belongs to the multi-value spec.
@@ -109,9 +137,18 @@ pub fn matching_key(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Lowercase, then fold diacritics: NFD-decompose and drop combining marks.
+    // Lowercase, then fold LATIN diacritics only: NFD-decompose, drop combining marks in
+    // the Latin "Combining Diacritical Marks" block (U+0300..=U+036F), and NFC-recompose.
+    // Dropping ALL combining marks would mangle CJK (a katakana semi-voiced mark turns
+    // ポ into ホ; Hangul decomposes into jamo), so foreign genre names like "ポップ" /
+    // "인디" could never match an alias. Recomposing keeps them intact while "é" -> "e".
     let lowered = trimmed.to_lowercase();
-    let folded = lowered.nfd().filter(|c| !is_combining_mark(*c));
+    let folded: String = lowered
+        .nfd()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+        .collect::<String>()
+        .nfc()
+        .collect();
 
     // Rewrite characters while collapsing whitespace runs in a single pass.
     let mut out = String::with_capacity(trimmed.len());
@@ -122,7 +159,7 @@ pub fn matching_key(raw: &str) -> Option<String> {
             *prev_space = true;
         }
     };
-    for c in folded {
+    for c in folded.chars() {
         match c {
             '\'' | '\u{2019}' | '`' | '\u{00B4}' | '"' | '.' => {}
             '&' => {
@@ -148,6 +185,33 @@ pub fn matching_key(raw: &str) -> Option<String> {
     }
 }
 
+/// Placeholder / non-genre tag values that should resolve to the "Unknown Genre" bucket
+/// (via `None`) rather than mint a spurious genre entity: generic filler ("Music",
+/// "Other", "Miscellaneous", "Various"/French "Divers"), and the numbered placeholders
+/// some taggers emit ("Genre_071"). Keys are already matching-key-normalized.
+fn is_junk_key(key: &str) -> bool {
+    matches!(
+        key,
+        "miscellaneous"
+            | "misc"
+            | "music"
+            | "other"
+            | "none"
+            | "unknown"
+            | "unknown genre"
+            | "various"
+            | "various artists"
+            | "divers"
+            | "genre"
+    ) || is_numbered_placeholder(key)
+}
+
+/// A `Genre_NNN`-style placeholder, which `matching_key` renders as "genre <digits>".
+fn is_numbered_placeholder(key: &str) -> bool {
+    key.strip_prefix("genre ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Resolve a single raw genre string to its `(key, display)`.
 ///
 /// - `key` = `matching_key(canonical_display)` when the raw key is aliased,
@@ -163,6 +227,10 @@ pub fn matching_key(raw: &str) -> Option<String> {
 /// [`canonicalize_multi`] / [`primary_genre`].
 pub fn canonicalize(raw: &str) -> Option<GenreName> {
     let key0 = matching_key(raw)?;
+    // Placeholder / filler tags resolve to the Unknown bucket, not a spurious genre.
+    if is_junk_key(&key0) {
+        return None;
+    }
     match alias_map().get(key0.as_str()).copied() {
         Some(display) => {
             // Identity is the canonical display's own key, so every aliased
@@ -201,6 +269,10 @@ const GENRE_SEPARATORS: &[char] = &[';', '/', ','];
 pub fn split_genres(raw: &str) -> Vec<&str> {
     raw.split(GENRE_SEPARATORS)
         .map(str::trim)
+        // A trailing-conjunction split fragment like "& Country" (from splitting
+        // "Folk, World, & Country" on commas) keeps a leading ampersand; strip it so the
+        // component reads "Country". Does not touch "R&B"/"Drum & Bass" (no leading `&`).
+        .map(|s| s.trim_start_matches('&').trim())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -497,5 +569,76 @@ mod tests {
                 assert_eq!(&g.display, display, "variant {v:?}");
             }
         }
+    }
+
+    #[test]
+    fn soundtrack_sprawl_collapses_to_one_genre() {
+        for v in [
+            "Film",
+            "Films",
+            "Game",
+            "Games",
+            "Score",
+            "Game Soundtrack",
+            "Video Game Music",
+            "Anime Soundtrack",
+            "Stage & Screen",
+            "OST",
+        ] {
+            assert_eq!(canon(v).display, "Soundtrack", "{v:?} should be Soundtrack");
+        }
+    }
+
+    #[test]
+    fn foreign_language_names_fold_to_canonical_english() {
+        assert_eq!(canon("ポップ").display, "Pop"); // ja
+        assert_eq!(canon("サウンドトラック").display, "Soundtrack"); // ja
+        assert_eq!(canon("Bandes originales de films").display, "Soundtrack"); // fr
+        assert_eq!(canon("인디").display, "Indie"); // ko
+        assert_eq!(canon("Alternatif").display, "Alternative"); // fr
+        assert_eq!(canon("Alternatif et Indé").display, "Alternative"); // fr
+    }
+
+    #[test]
+    fn junk_and_placeholder_tags_resolve_to_unknown() {
+        for junk in [
+            "Genre_071",
+            "Genre_042",
+            "Miscellaneous",
+            "Music",
+            "Other",
+            "Divers",
+            "Various",
+        ] {
+            assert_eq!(canonicalize(junk), None, "{junk:?} should be Unknown");
+        }
+        // A real genre is not caught just because it neighbours a junk word.
+        assert!(canonicalize("Math Rock").is_some());
+        assert!(canonicalize("Musique Concrète").is_some());
+    }
+
+    #[test]
+    fn leading_ampersand_split_fragment_is_cleaned() {
+        // "Folk, World, & Country" splits on commas; the trailing-conjunction fragment
+        // "& Country" must read as "Country", never "& Country" / "And Country".
+        let displays: Vec<String> = canonicalize_multi("Folk, World, & Country")
+            .into_iter()
+            .map(|g| g.display)
+            .collect();
+        assert!(displays.iter().any(|d| d == "Country"), "got {displays:?}");
+        assert!(
+            !displays
+                .iter()
+                .any(|d| d.starts_with('&') || d.starts_with("And ")),
+            "no leading-conjunction fragment survives: {displays:?}"
+        );
+    }
+
+    #[test]
+    fn latin_diacritic_folding_survives_the_cjk_safe_fold() {
+        // The CJK-safe fold must not regress Latin diacritic folding.
+        assert_eq!(key("Reggaetón"), key("Reggaeton"));
+        assert_eq!(key("Música"), "musica");
+        assert_eq!(key("Nümetal"), "numetal");
     }
 }
