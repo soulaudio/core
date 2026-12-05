@@ -28,7 +28,7 @@ pub struct RawCredit {
     /// [`ArtistRole`] as `u8`.
     pub role: u8,
     /// The raw MusicBrainz **artist** MBID tagged for this credit, or empty. The
-    /// parser leaves it empty (it has only names); [`crate::extract_raw`] fills it by
+    /// parser leaves it empty (it has only names); the scan's `extract_raw` fills it by
     /// pairing the `MUSICBRAINZ_ARTISTID` list positionally with the credited names.
     /// The baker folds it into the artist entity key (see [`crate::entity`]), so a
     /// change to the *key logic* is a rebake, not a re-extract.
