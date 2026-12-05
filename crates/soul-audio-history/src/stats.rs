@@ -71,8 +71,10 @@ fn circular_distance(a: u16, b: u16) -> u16 {
 }
 
 impl History {
-    /// The most recently played tracks, newest-first, with runs of the same
-    /// track collapsed to one entry (A, A, B becomes A, B). At most `limit`.
+    /// The most recently PLAYED tracks, newest-first, with runs of the same
+    /// track collapsed to one entry (A, A, B becomes A, B). Skipped events are
+    /// excluded (this is a "what you listened to" view, consistent with
+    /// `top_tracks` and `totals`). At most `limit`.
     #[must_use]
     pub fn recently_played(&self, limit: usize) -> Vec<&PlayEvent> {
         let mut out = Vec::new();
@@ -81,6 +83,9 @@ impl History {
         }
         let mut last = None;
         for ev in self.events().iter().rev() {
+            if ev.flags.skipped() {
+                continue;
+            }
             if last == Some(ev.track) {
                 continue;
             }
@@ -93,17 +98,18 @@ impl History {
         out
     }
 
-    /// The Time Capsule query: events whose (month, day) is within
-    /// `window_days` of the given date, across all years, newest-first. The
-    /// caller derives (month, day) from today and picks which prior year(s) to
-    /// show. Events with an unknown timestamp (`started_at == 0`) never match.
+    /// The Time Capsule query: PLAYS whose (month, day) is within `window_days`
+    /// of the given date, across all years, newest-first. The caller derives
+    /// (month, day) from today and picks which prior year(s) to show. Skipped
+    /// events and events with an unknown timestamp (`started_at == 0`) never
+    /// match (a time capsule shows what you actually listened to).
     #[must_use]
     pub fn played_around(&self, month: u8, day: u8, window_days: u8) -> Vec<&PlayEvent> {
         let target = day_of_year(month, day);
         let mut out: Vec<&PlayEvent> = self
             .events()
             .iter()
-            .filter(|e| e.started_at != 0)
+            .filter(|e| e.started_at != 0 && !e.flags.skipped())
             .filter(|e| {
                 let (m, d) = month_day(e.started_at);
                 circular_distance(day_of_year(m, d), target) <= u16::from(window_days)
