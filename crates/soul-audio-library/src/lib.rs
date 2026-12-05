@@ -1553,6 +1553,107 @@ mod tests {
         });
     }
 
+    /// PROBE: a disc-titled cue image over an UNTAGGED WAV must bake an album
+    /// named from the cue's disc TITLE/PERFORMER -- read back through the BAKED
+    /// `MultiCatalog` (the full scan->bake->read path the app uses), not just
+    /// the pre-bake `CatalogInput` the import-layer test checks.
+    #[test]
+    fn a_cue_disc_title_names_the_baked_album() {
+        let root = tmpdir("ws3_cue_album_title");
+        std::fs::write(root.join("Album.wav"), wav(48_000, 3 * 48_000)).unwrap();
+        std::fs::write(
+            root.join("Album.cue"),
+            b"PERFORMER \"Test Artist\"\n\
+              TITLE \"Cue Split Demo\"\n\
+              FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build.library.len(), 3);
+
+        build.library.read(|repo| {
+            let cat = repo.catalog();
+            for id in 0..3u32 {
+                let t = cat.track(id).unwrap();
+                let album = cat.album(t.album).unwrap();
+                let mut buf = [0u8; 512];
+                let n = cat.resolve_str(album.title, &mut buf).unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&buf[..n]).unwrap(),
+                    "Cue Split Demo",
+                    "virtual track {id}'s baked album title must be the cue disc TITLE"
+                );
+                let mut abuf = [0u8; 512];
+                let an = cat.artist_name(album.album_artist, &mut abuf).unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&abuf[..an]).unwrap(),
+                    "Test Artist",
+                    "virtual track {id}'s baked album artist must be the cue disc PERFORMER"
+                );
+            }
+        });
+    }
+
+    /// PROBE 2: same as above but the image lives in an album SUBFOLDER of the
+    /// scan root (`root/Album/`), the exact layout the app's backend fixture
+    /// uses. Isolates whether an album-root one level below the scan root loses
+    /// the cue disc title in the bake.
+    #[test]
+    fn a_cue_disc_title_names_the_baked_album_in_a_subfolder() {
+        let root = tmpdir("ws3_cue_album_title_sub");
+        let album = root.join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("Album.wav"), wav(48_000, 3 * 48_000)).unwrap();
+        std::fs::write(
+            album.join("Album.cue"),
+            b"PERFORMER \"Test Artist\"\n\
+              TITLE \"Cue Split Demo\"\n\
+              FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+
+        let target = AtomicUsize::new(1);
+        let build = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(build.library.len(), 3);
+
+        build.library.read(|repo| {
+            let cat = repo.catalog();
+            let t = cat.track(0).unwrap();
+            let album = cat.album(t.album).unwrap();
+            let mut buf = [0u8; 512];
+            let n = cat.resolve_str(album.title, &mut buf).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&buf[..n]).unwrap(),
+                "Cue Split Demo",
+                "a cue image in an album subfolder must still get its disc TITLE"
+            );
+        });
+    }
+
     #[test]
     fn scan_many_incremental_streaming_fills_folder_by_folder_with_one_grand_total() {
         let a = tmpdir("ws3_stream_a");

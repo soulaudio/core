@@ -1079,4 +1079,56 @@ mod tests {
             }
         }
     }
+
+    /// PROBE: the app's dev-launch (`SOUL_PLAYER_FOLDER=<album>`) scans the
+    /// ALBUM FOLDER ITSELF as the root, so the image, its cue, and `front.png`
+    /// sit directly IN the scan root (no parent folder). Isolates whether a
+    /// scan-root-is-album-root layout loses the external cover.
+    #[test]
+    fn track_cover_resolves_external_when_scan_root_is_the_album_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let album_dir = tmp.path().join("Album");
+        let wav_path = album_dir.join("Album.wav");
+        write(&wav_path, &wav_untagged(3));
+        write(
+            &album_dir.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        );
+        write(&album_dir.join("front.png"), &png_bytes(4, 4));
+
+        // Scan root == the album folder itself (what the app's dev harness does).
+        let build = soul_audio_library::Library::scan_many_incremental(
+            std::slice::from_ref(&album_dir),
+            &[],
+            1,
+            &AtomicUsize::new(1),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let lib = build.library;
+
+        let track_id = (0..64u32)
+            .find(|&id| lib.path_of(id).as_deref() == Some(wav_path.as_path()))
+            .expect("the cue image must have produced at least one virtual track");
+
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+        let got = retrieve(
+            &MediaRequest::TrackCover(track_id),
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        assert_eq!(
+            got.source,
+            ArtSource::External,
+            "front.png beside the image must resolve even when the album folder is the scan root"
+        );
+    }
 }
