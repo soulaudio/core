@@ -1197,8 +1197,9 @@ pub const IDENTITY_VERSION: u32 = 1;
 
 /// Metadata-normalization revision (genre / artist canonicalization). Bump on
 /// any change that alters normalized output for the same raw tags.
-/// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208).
-const NORM_REV: u32 = 4;
+/// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208);
+/// 5 = CJK-safe fold + foreign/soundtrack-sprawl aliases + junk-tag drop.
+const NORM_REV: u32 = 5;
 
 /// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
 /// `.soulidx` format version, or a change to metadata normalization. The
