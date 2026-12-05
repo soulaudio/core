@@ -132,11 +132,13 @@ impl History {
     }
 
     /// Drop events older than `cutoff` (Unix seconds) and rebuild the index.
-    /// For a storage-bounded device; the default is to keep everything.
-    /// Returns the number of events dropped.
+    /// Events whose timestamp is unknown (`started_at == 0`, e.g. a clockless
+    /// DAP) are kept regardless of `cutoff`. For a storage-bounded device; the
+    /// default is to keep everything. Returns the number of events dropped.
     pub fn prune_before(&mut self, cutoff: u64) -> usize {
         let before = self.events.len();
-        self.events.retain(|e| e.started_at >= cutoff);
+        self.events
+            .retain(|e| e.started_at == 0 || e.started_at >= cutoff);
         self.index.clear();
         let kept = core::mem::take(&mut self.events);
         for ev in kept {
@@ -212,12 +214,14 @@ mod tests {
             play(1, 1000, 100_000, PlayFlags::COMPLETED),
             play(1, 5000, 100_000, PlayFlags::COMPLETED),
             play(2, 9000, 100_000, PlayFlags::COMPLETED),
+            play(5, 0, 1000, 0), // unknown timestamp: survives any cutoff
         ]);
         let dropped = h.prune_before(5000);
         assert_eq!(dropped, 1);
-        assert_eq!(h.len(), 2);
+        assert_eq!(h.len(), 3);
         assert_eq!(h.stat(&tref(1)).unwrap().play_count, 1);
         assert_eq!(h.stat(&tref(1)).unwrap().first_played, 5000);
         assert_eq!(h.stat(&tref(2)).unwrap().play_count, 1);
+        assert!(h.stat(&tref(5)).is_some());
     }
 }

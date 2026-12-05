@@ -1,4 +1,5 @@
-//! Statistics queries (filled in Tasks 4 and 5).
+//! Listening-statistics queries over the [`crate::History`] log: recently
+//! played, the time-capsule date window, play counts, top tracks, and totals.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -75,6 +76,9 @@ impl History {
     #[must_use]
     pub fn recently_played(&self, limit: usize) -> Vec<&PlayEvent> {
         let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
         let mut last = None;
         for ev in self.events().iter().rev() {
             if last == Some(ev.track) {
@@ -171,6 +175,15 @@ impl History {
             skips as f32 / total as f32
         }
     }
+
+    /// Every event whose `started_at` falls in `window`, oldest-first. The
+    /// windowing primitive the `Library` facade groups over to roll track
+    /// plays up to artist, album, or genre.
+    pub fn events_in(&self, window: TimeWindow) -> impl Iterator<Item = &PlayEvent> {
+        self.events()
+            .iter()
+            .filter(move |e| window.contains(e.started_at))
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +221,7 @@ mod tests {
         // Respects the limit.
         let got2: alloc::vec::Vec<u32> = h.recently_played(2).iter().map(|e| e.track.uid).collect();
         assert_eq!(got2, vec![1, 3]);
+        assert!(h.recently_played(0).is_empty());
     }
 
     #[test]
@@ -281,5 +295,20 @@ mod tests {
         };
         assert_eq!(h.totals(empty), Totals::default());
         assert_eq!(h.skip_rate(empty), 0.0);
+    }
+
+    #[test]
+    fn events_in_filters_by_window() {
+        let h = History::from_events(vec![
+            play(1, 100, 1000, 0),
+            play(2, 600, 1000, 0),
+            play(3, 900, 1000, 0),
+        ]);
+        let got: alloc::vec::Vec<u32> = h
+            .events_in(TimeWindow { from: 0, to: 700 })
+            .map(|e| e.track.uid)
+            .collect();
+        assert_eq!(got, vec![1, 2]);
+        assert_eq!(h.events_in(TimeWindow::ALL).count(), 3);
     }
 }
