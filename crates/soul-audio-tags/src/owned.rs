@@ -88,6 +88,13 @@ pub struct Tags {
     /// MusicBrainz **release** MBID, first value wins — part of the album
     /// identity key (two releases of one title in one folder stay apart).
     pub musicbrainz_album_id: Option<String>,
+    /// MusicBrainz **artist** MBIDs, in order — one per credited artist, paired
+    /// positionally with `artists_multi` (the `ARTISTS` plural). The stable
+    /// identity used to merge name variants of one artist. Empty when untagged.
+    pub musicbrainz_artist_ids: Vec<String>,
+    /// MusicBrainz **album-artist** MBIDs, in order — paired positionally with
+    /// `album_artists_multi`. Empty when untagged.
+    pub musicbrainz_album_artist_ids: Vec<String>,
     /// The raw text of a `CUESHEET` Vorbis comment, if present — a cue sheet
     /// embedded as a tag, carrying per-track titles. `None` when untagged.
     /// Paired with `embedded_cue` below: for a cue image with no sidecar
@@ -204,6 +211,12 @@ impl TagSink for OwnedTags {
                 self.tags
                     .musicbrainz_album_id
                     .get_or_insert_with(|| value.into());
+            }
+            Field::MusicBrainzArtistId => {
+                self.tags.musicbrainz_artist_ids.push(value.into());
+            }
+            Field::MusicBrainzAlbumArtistId => {
+                self.tags.musicbrainz_album_artist_ids.push(value.into());
             }
             Field::Cuesheet => {
                 self.tags.cuesheet.get_or_insert_with(|| value.into());

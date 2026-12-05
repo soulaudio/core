@@ -50,6 +50,10 @@ pub mod tag {
     /// One `u8` of per-album flags (bit 0 = compilation / Various Artists).
     /// Dense (one byte per album); optional, present only when any bit is set.
     pub const ALBUM_FLAGS: u16 = 0x002D;
+    /// Per-artist entity key StrRef (dense, one row per artist id, `ARTISTS` order).
+    /// Optional: present only when the bake computed entity keys; an older index
+    /// omits it and a reader falls back to grouping by the artist name.
+    pub const ARTIST_ENTITY_KEYS: u16 = 0x002E;
     pub const SIDE_FILES: u16 = 0x0030;
     pub const GHOSTS: u16 = 0x0031;
     pub const JOURNAL: u16 = 0x0032;
@@ -106,6 +110,8 @@ pub const DISC_ROW: usize = 6;
 pub const ARTIST_ROW: usize = 10;
 /// name 5
 pub const GENRE_ROW: usize = 5;
+/// entity key 5 (a single `StrRef`, dense per artist id)
+pub const ARTIST_ENTITY_KEY_ROW: usize = 5;
 /// old 5 · new 5
 pub const JOURNAL_ROW: usize = 10;
 /// name 5 · count 4 · run offset (relative to the section) 4

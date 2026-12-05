@@ -67,6 +67,8 @@ pub fn map_vorbis_key(key: &str) -> Option<Field> {
             .or_else(|| crate::util::map_musicbrainz_recording_key(key))
             .or_else(|| crate::util::map_disc_subtitle_key(key))
             .or_else(|| crate::util::map_musicbrainz_album_key(key))
+            .or_else(|| crate::util::map_musicbrainz_artist_key(key))
+            .or_else(|| crate::util::map_musicbrainz_albumartist_key(key))
     }
 }
 

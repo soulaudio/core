@@ -34,8 +34,9 @@
 //! turn a successful tag read into a spurious `Malformed`.
 
 use crate::util::{
-    map_disc_subtitle_key, map_musicbrainz_album_key, map_musicbrainz_recording_key,
-    map_replaygain_key, read_exact, utf8_prefix,
+    map_disc_subtitle_key, map_musicbrainz_album_key, map_musicbrainz_albumartist_key,
+    map_musicbrainz_artist_key, map_musicbrainz_recording_key, map_replaygain_key, read_exact,
+    utf8_prefix,
 };
 use crate::{DataEncoding, Field, MimeType, Picture, PictureKind, StreamFacts, TagError, TagSink};
 use embedded_io::SeekFrom;
@@ -352,6 +353,8 @@ fn handle_freeform_entry<S: SeekSource>(
         .or_else(|| map_original_date_key(name))
         .or_else(|| map_disc_subtitle_key(name))
         .or_else(|| map_musicbrainz_album_key(name))
+        .or_else(|| map_musicbrainz_artist_key(name))
+        .or_else(|| map_musicbrainz_albumartist_key(name))
     else {
         return Ok(());
     };

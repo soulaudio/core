@@ -24,8 +24,9 @@
 
 use crate::locate;
 use crate::util::{
-    discard, map_musicbrainz_album_key, map_musicbrainz_recording_key, map_replaygain_key,
-    read_exact, utf8_prefix,
+    discard, map_musicbrainz_album_key, map_musicbrainz_albumartist_key,
+    map_musicbrainz_artist_key, map_musicbrainz_recording_key, map_replaygain_key, read_exact,
+    utf8_prefix,
 };
 use crate::{DataEncoding, Field, MimeType, Picture, PictureKind, StreamFacts, TagError, TagSink};
 use embedded_io::SeekFrom;
@@ -492,7 +493,9 @@ fn handle_txxx<S: embedded_io::Read>(
     let value = utf8_prefix(&rest[..vend]);
     let field = map_replaygain_key(desc)
         .or_else(|| map_musicbrainz_recording_key(desc))
-        .or_else(|| map_musicbrainz_album_key(desc));
+        .or_else(|| map_musicbrainz_album_key(desc))
+        .or_else(|| map_musicbrainz_artist_key(desc))
+        .or_else(|| map_musicbrainz_albumartist_key(desc));
     sink.text(field, desc, value);
     Ok(())
 }

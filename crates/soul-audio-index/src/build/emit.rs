@@ -377,6 +377,7 @@ fn heap_bound(input: &CatalogInput, aat: &[u32], codes: &[(NameTemplate, u8)]) -
         .map(|i| sz(&input.artists[i]) + sz(sort_of(input, i)))
         .sum();
     let genres: usize = input.genres.iter().map(|g| sz(g)).sum();
+    let entity_keys: usize = input.artist_entity_keys.iter().map(|k| sz(k)).sum();
     let folders: usize = input.folders.iter().map(|f| sz(&f.path)).sum();
     let playlists: usize = input.playlists.iter().map(|p| sz(&p.name)).sum();
     let sides: usize = input.side_files.iter().map(|f| sz(&f.name)).sum();
@@ -400,6 +401,7 @@ fn heap_bound(input: &CatalogInput, aat: &[u32], codes: &[(NameTemplate, u8)]) -
         + albums
         + artists
         + genres
+        + entity_keys
         + folders
         + playlists
         + sides
@@ -451,6 +453,9 @@ pub(crate) struct Plan<'a> {
     album_titles: Vec<Ref>,
     artist_names: Vec<Ref>,
     artist_sorts: Vec<Ref>,
+    /// Per-artist entity-key `StrRef`, aligned to `artist_names`; empty when the
+    /// input carried no keys (then the `ARTIST_ENTITY_KEYS` section is omitted).
+    artist_entity_keys: Vec<Ref>,
     genre_names: Vec<Ref>,
     leaves: Vec<Ref>,
     album_first: Vec<u32>,
@@ -529,6 +534,13 @@ impl<'a> Plan<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let artist_sorts = (0..input.artists.len())
             .map(|i| heap.add_shared(sort_of(input, i)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Entity keys: one per artist when the input computed them (a bake that
+        // predates the feature leaves the vec empty and the section is dropped).
+        let artist_entity_keys = input
+            .artist_entity_keys
+            .iter()
+            .map(|k| heap.add_shared(k))
             .collect::<Result<Vec<_>, _>>()?;
         let genre_names = input
             .genres
@@ -849,6 +861,14 @@ impl<'a> Plan<'a> {
         if !album_flags.is_empty() {
             secs.push((tag::ALBUM_FLAGS, album_flags.len() as u64));
         }
+        // Per-artist entity keys: dense StrRef per artist, present only when the
+        // bake computed them (an entity-key-less bake omits the whole section).
+        if !artist_entity_keys.is_empty() {
+            secs.push((
+                tag::ARTIST_ENTITY_KEYS,
+                artist_entity_keys.len() as u64 * ARTIST_ENTITY_KEY_ROW as u64,
+            ));
+        }
         let mut off = (HEADER_SIZE + secs.len() * DIR_ENTRY_SIZE) as u64;
         let mut dir = Vec::with_capacity(secs.len());
         for (tag, len) in secs {
@@ -876,6 +896,7 @@ impl<'a> Plan<'a> {
             album_titles,
             artist_names,
             artist_sorts,
+            artist_entity_keys,
             genre_names,
             leaves,
             album_first,
@@ -962,6 +983,13 @@ impl<'a> Plan<'a> {
                 tag::GENRES => {
                     for &(off, l) in &self.genre_names {
                         let mut r = [0u8; GENRE_ROW];
+                        put_str5(&mut r, off, l);
+                        out.write_all(&r)?;
+                    }
+                }
+                tag::ARTIST_ENTITY_KEYS => {
+                    for &(off, l) in &self.artist_entity_keys {
+                        let mut r = [0u8; ARTIST_ENTITY_KEY_ROW];
                         put_str5(&mut r, off, l);
                         out.write_all(&r)?;
                     }

@@ -27,6 +27,13 @@ pub struct RawCredit {
     pub join_phrase: String,
     /// [`ArtistRole`] as `u8`.
     pub role: u8,
+    /// The raw MusicBrainz **artist** MBID tagged for this credit, or empty. The
+    /// parser leaves it empty (it has only names); the scan's `extract_raw` fills it by
+    /// pairing the `MUSICBRAINZ_ARTISTID` list positionally with the credited names.
+    /// The baker folds it into the artist entity key (see [`crate::entity`]), so a
+    /// change to the *key logic* is a rebake, not a re-extract.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mbid: String,
 }
 
 /// Whitespace-delimited, case-insensitive featured-artist markers. Checked as
@@ -69,6 +76,7 @@ fn one_main(name: &str) -> RawCredit {
         name: name.to_owned(),
         join_phrase: String::new(),
         role: ArtistRole::Main as u8,
+        mbid: String::new(),
     }
 }
 
@@ -86,6 +94,7 @@ fn equal_mains(names: &[&str]) -> Vec<RawCredit> {
                 String::new()
             },
             role: ArtistRole::Main as u8,
+            mbid: String::new(),
         })
         .collect()
 }
@@ -105,6 +114,7 @@ pub fn role_credits(names: &[String], role: ArtistRole) -> Vec<RawCredit> {
                     name: name.to_owned(),
                     join_phrase: String::new(),
                     role: role as u8,
+                    mbid: String::new(),
                 });
             }
         }
@@ -153,6 +163,7 @@ fn split_credits(s: &str) -> Vec<RawCredit> {
             name: (*name).to_owned(),
             join_phrase: join.to_owned(),
             role: role as u8,
+            mbid: String::new(),
         });
     }
     out

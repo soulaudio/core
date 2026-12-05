@@ -133,6 +133,16 @@ pub enum Field {
     /// title dumped in one folder. Vorbis/APE `MUSICBRAINZ_ALBUMID`, ID3
     /// `TXXX:MusicBrainz Album Id`, MP4 `----:com.apple.iTunes:MusicBrainz Album Id`.
     MusicBrainzAlbumId,
+    /// A MusicBrainz **artist** MBID (a UUID), the stable identity of a credited
+    /// artist. Multi-value: one per credited artist, paired positionally with the
+    /// `Artists` (`ARTISTS` plural) list. Vorbis `MUSICBRAINZ_ARTISTID`, ID3
+    /// `TXXX:MusicBrainz Artist Id`, MP4 `----:com.apple.iTunes:MusicBrainz Artist Id`.
+    MusicBrainzArtistId,
+    /// A MusicBrainz **album-artist** MBID (a UUID). Multi-value, paired positionally
+    /// with the `AlbumArtists` (`ALBUMARTISTS` plural) list. Vorbis
+    /// `MUSICBRAINZ_ALBUMARTISTID`, ID3 `TXXX:MusicBrainz Album Artist Id`, MP4
+    /// `----:com.apple.iTunes:MusicBrainz Album Artist Id`.
+    MusicBrainzAlbumArtistId,
     /// The full text of a FLAC/Ogg `CUESHEET` Vorbis comment: a cue sheet
     /// embedded as a tag, carrying the per-track titles the binary FLAC
     /// CUESHEET metadata block does not. Routed to `owned::Tags::cuesheet`.

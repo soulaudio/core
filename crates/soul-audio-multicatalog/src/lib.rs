@@ -725,6 +725,13 @@ impl Catalog for MultiCatalog {
         self.member(s)?.artist_sort_name(local, buf)
     }
 
+    fn artist_entity_key(&self, id: ArtistId, buf: &mut [u8]) -> Result<usize, CatalogError> {
+        // Buffer-based (the member resolves the string from its own heap), so no
+        // cross-source `StrRef` re-pack is needed - just route to the owning member.
+        let (s, local) = unpack(id);
+        self.member(s)?.artist_entity_key(local, buf)
+    }
+
     fn resolve_str(&self, s: StrRef, buf: &mut [u8]) -> Result<usize, CatalogError> {
         let (src, off) = unpack(s.off);
         self.member(src)?

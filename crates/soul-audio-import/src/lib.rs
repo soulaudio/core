@@ -121,6 +121,7 @@ pub mod artist_credit;
 mod cover;
 mod cue_decode;
 mod cue_segment;
+pub mod entity;
 pub mod genre_norm;
 mod identity;
 mod identity_codec;
@@ -663,6 +664,16 @@ fn extract_raw(path: &Path) -> RawTrack {
         Vec::new()
     };
     let mut track_credits = artist_credit::credits_from(tags.artist.as_deref(), &artist_entities);
+    // Pair the artist MBIDs positionally with the performer credits (before the
+    // role credits below, which have no `MUSICBRAINZ_ARTISTID`). Picard writes one
+    // id per `ARTISTS` entry, so the counts match exactly in the clean case; any
+    // mismatch (a feat-split display string, partial tagging) leaves the credits
+    // MBID-less and the entity key falls back to the name tier.
+    if track_credits.len() == tags.musicbrainz_artist_ids.len() {
+        for (c, m) in track_credits.iter_mut().zip(&tags.musicbrainz_artist_ids) {
+            c.mbid = m.trim().to_owned();
+        }
+    }
     // Append the non-artist-line credits (writing / production / remix roles). The Artists
     // grid still shows only performing credits (Main/Featured/Performer/Remixer), but the
     // full list drives the album credits view and the All-credits artist grouping.
@@ -681,7 +692,7 @@ fn extract_raw(path: &Path) -> RawTrack {
     // Album (product) credit: the album-artist tag(s); when absent, the track's
     // primary artist as a single Main (a single-artist album), not the full
     // feat. credit.
-    let album_credits = if tags.album_artist.is_some() || !tags.album_artists_multi.is_empty() {
+    let mut album_credits = if tags.album_artist.is_some() || !tags.album_artists_multi.is_empty() {
         let album_entities: Vec<String> = if !tags.album_artists_multi.is_empty() {
             tags.album_artists_multi.clone()
         } else if tags.album_artist_values.len() > 1 {
@@ -693,6 +704,23 @@ fn extract_raw(path: &Path) -> RawTrack {
     } else {
         artist_credit::credits_from(track_credits.first().map(|c| c.name.as_str()), &[])
     };
+    // Pair the album-artist MBIDs positionally (same length-guard rationale as the
+    // track credits above). When the album-artist falls back to the primary track
+    // artist, reuse that credit's MBID too so the album and its primary agree.
+    if album_credits.len() == tags.musicbrainz_album_artist_ids.len() {
+        for (c, m) in album_credits
+            .iter_mut()
+            .zip(&tags.musicbrainz_album_artist_ids)
+        {
+            c.mbid = m.trim().to_owned();
+        }
+    } else if tags.album_artist.is_none()
+        && tags.album_artists_multi.is_empty()
+        && album_credits.len() == 1
+        && let Some(primary) = track_credits.first()
+    {
+        album_credits[0].mbid = primary.mbid.clone();
+    }
     // Canonical genres in order (first = primary, equals `genre_name`).
     let genre_list: Vec<String> = genre_norm::canonicalize_multi(&genre_name)
         .into_iter()
@@ -785,6 +813,10 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     let mut track_credits_out: Vec<Vec<CreditInput>> = Vec::with_capacity(raw.len());
     let mut track_genres_out: Vec<Vec<u32>> = Vec::with_capacity(raw.len());
     let mut album_credits_out: Vec<Vec<CreditInput>> = Vec::new();
+    // First valid MusicBrainz artist MBID seen per interned artist id, folded into
+    // that artist's entity key after the walk. "First valid wins" (a later junk tag
+    // never overwrites a good id), mirroring the sort-name upgrade in `Interner`.
+    let mut first_artist_mbid: HashMap<u32, String> = HashMap::new();
     // Per-album compilation bit: ORed across all the album's tracks (any flagged
     // track, or album-artist "Various Artists", marks the album).
     let mut album_compilation_out: Vec<bool> = Vec::new();
@@ -859,6 +891,22 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
                 r.album_artist_sort.as_deref().or(r.artist_sort.as_deref()),
             )
         });
+        // Record the first valid artist MBID per interned artist, from both the
+        // track and album credit lists (the raw `RawCredit.mbid` the parser paired
+        // positionally with the names). Folded into the entity key after the walk.
+        for (raw, cin) in r
+            .track_credits
+            .iter()
+            .zip(&track_credit)
+            .chain(r.album_credits.iter().zip(&album_credit))
+        {
+            let m = raw.mbid.trim();
+            if entity::is_mbid(m) {
+                first_artist_mbid
+                    .entry(cin.artist)
+                    .or_insert_with(|| m.to_owned());
+            }
+        }
         let album = interner.album(
             &r.album_name,
             album_folder,
@@ -958,10 +1006,23 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     // on first sighting; this is belt-and-suspenders against any gap).
     album_credits_out.resize_with(interner.albums.len(), Vec::new);
     album_compilation_out.resize(interner.albums.len(), false);
+    // The stable entity key per interned artist: its name folded with the first
+    // valid MBID seen for it. This is what a consumer groups the Artists view by,
+    // so name variants of one artist (and, with an MBID, different spellings) become
+    // one entity. Computed here (bake time) so a change to the key logic is a rebake.
+    let artist_entity_keys: Vec<String> = interner
+        .artists
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            entity::entity_key(name, first_artist_mbid.get(&(i as u32)).map(String::as_str))
+        })
+        .collect();
     let input = CatalogInput {
         tracks,
         artists: interner.artists,
         artist_sorts: interner.artist_sorts,
+        artist_entity_keys,
         genres: interner.genres,
         albums: interner.albums,
         folders: interner.folders,
@@ -1176,7 +1237,10 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// cue image with an embedded CUESHEET is segmented into virtual tracks on
 /// the first scan after upgrade (segmentation happens at extraction time,
 /// not from cached metadata).
-pub const SCAN_CACHE_VERSION: u32 = 9;
+/// v10 (artist MBIDs): forces re-extraction so already-cached files pick up the
+/// `MUSICBRAINZ_ARTISTID` / `MUSICBRAINZ_ALBUMARTISTID` tags that feed each
+/// artist's entity key (a field a pre-v10 cache never captured).
+pub const SCAN_CACHE_VERSION: u32 = 10;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1214,8 +1278,9 @@ pub const IDENTITY_VERSION: u32 = 1;
 /// any change that alters normalized output for the same raw tags.
 /// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208);
 /// 5 = CJK-safe fold + foreign/soundtrack-sprawl aliases + junk-tag drop;
-/// 6 = composer/producer/remixer credit ingest.
-const NORM_REV: u32 = 6;
+/// 6 = composer/producer/remixer credit ingest;
+/// 7 = per-artist entity keys (the `ARTIST_ENTITY_KEYS` section).
+const NORM_REV: u32 = 7;
 
 /// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
 /// `.soulidx` format version, or a change to metadata normalization. The
