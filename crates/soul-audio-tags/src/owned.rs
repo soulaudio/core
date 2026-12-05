@@ -56,6 +56,12 @@ pub struct Tags {
     pub original_date: Option<String>,
     pub genre: Option<String>,
     pub composer: Option<String>,
+    /// Every COMPOSER value in order (multi-value / repeated tag), for writing credits.
+    pub composers: Vec<String>,
+    /// Every PRODUCER value in order, for production credits.
+    pub producers: Vec<String>,
+    /// Every REMIXER / MIXARTIST value in order, for remix credits.
+    pub remixers: Vec<String>,
     pub pictures: Vec<Picture>,
     /// An embedded lyrics tag is present (Vorbis `LYRICS` / `UNSYNCEDLYRICS`,
     /// ID3 `USLT`, or MP4 `©lyr`). ID3 `SYLT` (binary synced) is not read.
@@ -178,6 +184,13 @@ impl TagSink for OwnedTags {
             }
             Field::Composer => {
                 self.tags.composer.get_or_insert_with(|| value.into());
+                self.tags.composers.push(value.into());
+            }
+            Field::Producer => {
+                self.tags.producers.push(value.into());
+            }
+            Field::Remixer => {
+                self.tags.remixers.push(value.into());
             }
             Field::MusicBrainzRecordingId => {
                 self.tags

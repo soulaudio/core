@@ -94,7 +94,14 @@ pub enum Field {
     /// audiophile-canonical "year" prefers this, falling back to `Date`.
     OriginalDate,
     Genre,
+    /// Composer credit (writing role): Vorbis `COMPOSER`, ID3 `TCOM`, MP4 `©wrt`. Multi-value.
     Composer,
+    /// Producer credit (production role): Vorbis `PRODUCER`, ID3 `TXXX:PRODUCER` /
+    /// `TIPL:producer`, MP4 freeform `PRODUCER`. Multi-value.
+    Producer,
+    /// Remixer credit ("interpreted/remixed by"): Vorbis `REMIXER`/`MIXARTIST`, ID3 `TPE4`,
+    /// MP4 freeform `REMIXER`. Multi-value.
+    Remixer,
     /// Artist sort-name ("Clapton, Eric"). Vorbis `ARTISTSORT`, ID3 `TSOP`, MP4 `soar`.
     ArtistSort,
     /// Album-artist sort-name. Vorbis `ALBUMARTISTSORT`, ID3 `TSO2`, MP4 `soaa`.
