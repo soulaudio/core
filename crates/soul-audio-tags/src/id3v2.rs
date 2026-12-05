@@ -251,6 +251,8 @@ fn map_frame_id(id: &str) -> Option<Field> {
         "TDOR" | "TORY" => Some(Field::OriginalDate),
         "TCON" | "TCO" => Some(Field::Genre),
         "TCOM" | "TCM" => Some(Field::Composer),
+        // "Interpreted, remixed, or otherwise modified by" (ID3v2.3/2.4 TPE4, v2.2 TP4).
+        "TPE4" | "TP4" => Some(Field::Remixer),
         "TSST" => Some(Field::DiscSubtitle),
         // iTunes compilation flag (non-standard but widespread text frame).
         "TCMP" | "TCP" => Some(Field::Compilation),

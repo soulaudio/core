@@ -107,8 +107,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
-    FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS, GhostReason,
-    InfoKind, NO_FOLDER, SideKind,
+    ArtistRole, FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS,
+    GhostReason, InfoKind, NO_FOLDER, SideKind,
 };
 use soul_audio_index::build::{
     AlbumMeta, CatalogInput, CreditInput, FolderInput, GhostInput, SegmentInput, SideFileInput,
@@ -662,7 +662,22 @@ fn extract_raw(path: &Path) -> RawTrack {
     } else {
         Vec::new()
     };
-    let track_credits = artist_credit::credits_from(tags.artist.as_deref(), &artist_entities);
+    let mut track_credits = artist_credit::credits_from(tags.artist.as_deref(), &artist_entities);
+    // Append the non-artist-line credits (writing / production / remix roles). The Artists
+    // grid still shows only performing credits (Main/Featured/Performer/Remixer), but the
+    // full list drives the album credits view and the All-credits artist grouping.
+    track_credits.extend(artist_credit::role_credits(
+        &tags.composers,
+        ArtistRole::Composer,
+    ));
+    track_credits.extend(artist_credit::role_credits(
+        &tags.producers,
+        ArtistRole::Producer,
+    ));
+    track_credits.extend(artist_credit::role_credits(
+        &tags.remixers,
+        ArtistRole::Remixer,
+    ));
     // Album (product) credit: the album-artist tag(s); when absent, the track's
     // primary artist as a single Main (a single-artist album), not the full
     // feat. credit.
@@ -1198,8 +1213,9 @@ pub const IDENTITY_VERSION: u32 = 1;
 /// Metadata-normalization revision (genre / artist canonicalization). Bump on
 /// any change that alters normalized output for the same raw tags.
 /// 1 = genre canonicalization (#207); 2 = multi-value genre split + casing (#208);
-/// 5 = CJK-safe fold + foreign/soundtrack-sprawl aliases + junk-tag drop.
-const NORM_REV: u32 = 5;
+/// 5 = CJK-safe fold + foreign/soundtrack-sprawl aliases + junk-tag drop;
+/// 6 = composer/producer/remixer credit ingest.
+const NORM_REV: u32 = 6;
 
 /// Bumped whenever [`bake_input`]'s OUTPUT changes for identical input: a new
 /// `.soulidx` format version, or a change to metadata normalization. The

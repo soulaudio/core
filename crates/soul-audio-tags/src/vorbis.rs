@@ -53,6 +53,10 @@ pub fn map_vorbis_key(key: &str) -> Option<Field> {
         Some(Field::Genre)
     } else if key.eq_ignore_ascii_case("COMPOSER") {
         Some(Field::Composer)
+    } else if key.eq_ignore_ascii_case("PRODUCER") {
+        Some(Field::Producer)
+    } else if key.eq_ignore_ascii_case("REMIXER") || key.eq_ignore_ascii_case("MIXARTIST") {
+        Some(Field::Remixer)
     } else if key.eq_ignore_ascii_case("CUESHEET") {
         Some(Field::Cuesheet)
     } else {

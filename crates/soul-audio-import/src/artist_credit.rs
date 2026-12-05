@@ -90,6 +90,34 @@ fn equal_mains(names: &[&str]) -> Vec<RawCredit> {
         .collect()
 }
 
+/// Build credits for a flat list of role `names` (the COMPOSER / PRODUCER / REMIXER tag
+/// values), all sharing `role`. Each raw value is split on `;` (the multi-value
+/// separator), trimmed, and de-duplicated by name; join phrases are `", "` between and
+/// `""` on the last so the display reassembles as a list. feat. markers are NOT parsed
+/// (these are single-role credit lists, not the artist line). Returns empty for no names.
+#[must_use]
+pub fn role_credits(names: &[String], role: ArtistRole) -> Vec<RawCredit> {
+    let mut out: Vec<RawCredit> = Vec::new();
+    for raw in names {
+        for name in split_semi(raw) {
+            if !out.iter().any(|c| c.name == name) {
+                out.push(RawCredit {
+                    name: name.to_owned(),
+                    join_phrase: String::new(),
+                    role: role as u8,
+                });
+            }
+        }
+    }
+    let n = out.len();
+    for (i, c) in out.iter_mut().enumerate() {
+        if i + 1 < n {
+            c.join_phrase = ", ".to_owned();
+        }
+    }
+    out
+}
+
 /// Split one credit string on the first feat marker (into primary vs featured),
 /// and on `;` within each side.
 fn split_credits(s: &str) -> Vec<RawCredit> {
@@ -181,6 +209,26 @@ mod tests {
 
     fn c(single: &str) -> Vec<RawCredit> {
         credits_from(Some(single), &[])
+    }
+
+    #[test]
+    fn role_credits_build_a_list_with_the_given_role() {
+        let c = role_credits(
+            &["Hans Zimmer".to_string(), "Lorne Balfe".to_string()],
+            ArtistRole::Composer,
+        );
+        assert_eq!(roles(&c), [ArtistRole::Composer as u8; 2]);
+        assert_eq!(c[0].name, "Hans Zimmer");
+        assert_eq!(c[0].join_phrase, ", ");
+        assert_eq!(c[1].join_phrase, "");
+        // Splits a ";"-packed value and de-dupes by name; carries the role.
+        let d = role_credits(&["A; B; A".to_string()], ArtistRole::Producer);
+        assert_eq!(
+            d.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert!(d.iter().all(|c| c.role == ArtistRole::Producer as u8));
+        assert!(role_credits(&[], ArtistRole::Remixer).is_empty());
     }
 
     #[test]
