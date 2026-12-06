@@ -35,6 +35,13 @@ use unicode_normalization::UnicodeNormalization;
 /// look with more shape), and a `playlist` seed kind joined `album` / `artist`.
 const ALGO_VERSION: u32 = 2;
 
+/// The disk-cache content stamp for a generated cover `seed`: the seed folded with
+/// [`ALGO_VERSION`], so a generated thumb is persisted and loaded by seed (no per-launch re-
+/// synthesis of millions of transcendentals) and auto-invalidated when the algorithm changes.
+pub(crate) fn content_stamp(seed: u64) -> u64 {
+    seed ^ u64::from(ALGO_VERSION).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Normalized identity text: NFC, lower-case, whitespace trimmed and collapsed.
 fn normalize(s: &str) -> String {
     let nfc: String = s.nfc().collect();

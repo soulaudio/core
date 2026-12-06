@@ -252,6 +252,18 @@ impl CustomStore {
         Self { root, known }
     }
 
+    /// A store with NO custom art and no backing directory: `album_path` / `artist_path` always
+    /// return `None`. The no-lock stand-in a non-`Custom` decode job hands to `retrieve` (which
+    /// never consults the custom store for those requests), so non-custom decodes don't serialize
+    /// on the shared custom mutex. See `MediaStore::schedule`.
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self {
+            root: PathBuf::new(),
+            known: HashMap::new(),
+        }
+    }
+
     /// Validate `src` (an accepted image extension, lowercased, a real file at most
     /// [`COVER_MAX_BYTES`]) and copy it into the store as `<stem>.<ext>` (crash-safely). Only
     /// once the new file is in place is any other `<stem>.*` removed, so a failed copy never
