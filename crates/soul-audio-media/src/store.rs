@@ -62,7 +62,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use soul_audio_catalog::Catalog;
+use soul_audio_catalog::{Catalog, SideKind};
 use soul_audio_library::Library;
 
 use crate::custom::CustomStore;
@@ -319,10 +319,31 @@ impl MediaStore {
             // DIFFERENT track after a rescan -- every row in Tracks showing a wrong /
             // stale cover. Degrade to the id only for a track with no content key
             // (ephemeral build / remote / pre-v9), matching how the loudness cache keys.
-            MediaRequest::TrackCover(id) => Some(audio_key_or_id(&self.lib, *id)),
-            // An artist avatar keys by its cover-track's stable audio key, same reasoning.
+            //
+            // Fix D (cover in-place invalidation): that same stability meant an
+            // in-place ART change left the stamp unchanged, so `try_disk` kept
+            // serving the OLD thumbnail: a retag that rewrites the embedded
+            // picture (the audio key SURVIVES a retag by design), or a replaced
+            // external `cover.jpg`. Fold two cheap in-place signals onto the
+            // stable base: the track file's `(size, mtime)` (the embedded-art
+            // carrier) and the album's image-side stamp (the external cover /
+            // scans). Either moving re-keys; neither present leaves the base
+            // exactly as before, so no existing on-disk thumb is invalidated.
+            MediaRequest::TrackCover(id) => {
+                let base = audio_key_or_id(&self.lib, *id);
+                let embedded = self.lib.path_of(*id).map_or(0, |p| file_stamp(&p));
+                let external =
+                    album_of(&self.lib, *id).map_or(0, |a| album_image_stamp(&self.lib, a));
+                Some(fold_signals(base, [embedded, external]))
+            }
+            // An artist avatar keys by its cover-track's stable audio key, same
+            // reasoning, with the same in-place-invalidation fold.
             MediaRequest::ArtistAvatar { cover_id, .. } => {
-                Some(audio_key_or_id(&self.lib, *cover_id))
+                let base = audio_key_or_id(&self.lib, *cover_id);
+                let embedded = self.lib.path_of(*cover_id).map_or(0, |p| file_stamp(&p));
+                let external =
+                    album_of(&self.lib, *cover_id).map_or(0, |a| album_image_stamp(&self.lib, a));
+                Some(fold_signals(base, [embedded, external]))
             }
             // A scan keys by the `index`-th IMAGE side's already-computed
             // XXH3-64 content key (in-memory, from the catalog), via the SAME
@@ -354,7 +375,13 @@ impl MediaStore {
             } => {
                 let album = self.lib.album_id_for(*source_uid, *album_uid)?;
                 let track = self.lib.read(|repo| repo.albums().track(album, 0)).ok()?;
-                Some(audio_key_or_id(&self.lib, track))
+                // Same in-place-invalidation fold as `TrackCover` (the album
+                // resolves THROUGH its representative track), over that track's
+                // file plus the album's own image-side stamp.
+                let base = audio_key_or_id(&self.lib, track);
+                let embedded = self.lib.path_of(track).map_or(0, |p| file_stamp(&p));
+                let external = album_image_stamp(&self.lib, album);
+                Some(fold_signals(base, [embedded, external]))
             }
             // A custom file keys by a cheap (size, mtime) stat, so an in-place
             // replacement re-keys (and `forget` drops the memoized stamp so this
@@ -765,6 +792,72 @@ fn mix_stamp(content_key: u64, size: u64, mtime_s: u32) -> u64 {
     }
 }
 
+/// A cheap `(size, mtime)` stamp of the file at `path`: the track's own audio
+/// file, which CARRIES any embedded cover. A retag that rewrites the embedded
+/// picture moves the file's size/mtime, so folding this re-keys the cover even
+/// though the retag-STABLE `audio_key` deliberately does not change (see
+/// `import::audio_key_survives_a_retag`). `0` when the file cannot be stat'd
+/// (treated as "no extra signal"). One `fs::metadata` stat, memoized by
+/// [`content_stamp`](MediaStore::content_stamp) exactly like the `Custom` arm's.
+fn file_stamp(path: &Path) -> u64 {
+    let Ok(m) = std::fs::metadata(path) else {
+        return 0;
+    };
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as u32);
+    mix_stamp(0, m.len(), mtime)
+}
+
+/// Fold every IMAGE side file of `album` into one invalidation stamp, so an
+/// in-place change to the album's external cover (or any of its scans) re-keys
+/// the cover disk cache on the next rescan. `0` when the album has no image
+/// sides: an embedded-art-only album then keeps its audio-key-only base, so
+/// this change invalidates no existing on-disk thumb needlessly. Shares
+/// [`mix_stamp`] with the `Scan` arm (real side files carry `content_key == 0`,
+/// so both fold the same `(size, mtime)`). Pure in-memory: one locked read.
+fn album_image_stamp(lib: &Library, album: u32) -> u64 {
+    lib.read(|repo| {
+        let cat = repo.catalog();
+        let mut acc = 0u64;
+        for i in 0..cat.side_file_count(album) {
+            if let Ok(side) = cat.side_file(album, i)
+                && side.kind == SideKind::Image
+            {
+                // Rotate before XOR so two equal side stamps (e.g. two identical
+                // 0-key images of the same size+mtime) cannot cancel to nothing.
+                acc = acc.rotate_left(7) ^ mix_stamp(side.content_key, side.size, side.mtime_s);
+            }
+        }
+        acc
+    })
+}
+
+/// The album a track belongs to (`TrackRec.album`), for folding that album's
+/// [`album_image_stamp`] into a track-addressed cover. `None` if the id does
+/// not resolve.
+fn album_of(lib: &Library, track: u32) -> Option<u32> {
+    lib.read(|repo| repo.catalog().track(track).ok().map(|t| t.album))
+}
+
+/// Fold auxiliary in-place-invalidation signals into a base stamp. A `0` part
+/// is a no-op, so a cover with no external image side AND an unstat-able file
+/// keeps its exact `audio_key` base, so every existing on-disk thumb survives
+/// this change, and only a cover that HAS such a signal re-keys (and only when
+/// that signal moves). Each non-zero part is rotated by a distinct amount
+/// before the XOR, so two equal parts in different positions cannot cancel.
+fn fold_signals(base: u64, parts: [u64; 2]) -> u64 {
+    let mut acc = base;
+    for (i, p) in parts.into_iter().enumerate() {
+        if p != 0 {
+            acc ^= p.rotate_left(17 + i as u32 * 19);
+        }
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -972,6 +1065,226 @@ mod tests {
         );
         // A track with no content key (none exists here -> an unknown id) degrades to the id.
         assert_eq!(audio_key_or_id(&lib, 9999), 9999);
+    }
+
+    /// A minimal one-source library: ONE album (uid `UID_A`) with ONE junk track
+    /// (so `path_of` resolves) and, if `front` is `Some`, a single front IMAGE
+    /// side carrying `(content_key, size, mtime)`. Exercises the cover arms'
+    /// in-place-invalidation fold without the full two-album fixture.
+    fn lib_one_album(root: &Path, front: Option<(u64, u64, u32)>) -> Library {
+        write(&root.join("Album").join("01.flac"), b"junk bytes here");
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Album".into(),
+                parent: 0,
+            },
+        ];
+        let albums = vec![AlbumMeta {
+            title: "Album".into(),
+            folder: 1,
+            disc_count: 1,
+            uid: UID_A,
+            ..Default::default()
+        }];
+        let tracks = vec![TrackInput {
+            title: "T".into(),
+            album: 0,
+            folder: 1,
+            disc_no: 1,
+            track_no: 1,
+            file_name: "01.flac".into(),
+            uid: 1,
+            audio_key: AUDIO_KEY_A,
+            ..Default::default()
+        }];
+        let side_files = front
+            .into_iter()
+            .map(|(content_key, size, mtime_s)| SideFileInput {
+                album: 0,
+                name: "cover.jpg".into(),
+                kind: SideKind::Image,
+                role: SideRole::Front,
+                disc: 0,
+                size,
+                mtime_s,
+                content_key,
+                detail: SideDetail::Image {
+                    format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                    width: 3,
+                    height: 3,
+                },
+            })
+            .collect();
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    fn store_with_lib(lib: Library, cache: &Path, custom: &Path) -> MediaStore {
+        let cfg = MediaConfig {
+            cache_dir: cache.to_path_buf(),
+            custom_dir: custom.to_path_buf(),
+            mem_budget: 8 * 1024 * 1024,
+            workers: 1,
+        };
+        MediaStore::new(Arc::new(lib), Arc::new(FakeRemote), cfg)
+    }
+
+    /// Fix D: the album's image-side stamp tracks the cover's IDENTITY, so an
+    /// in-place `cover.jpg` replacement (new size, or just a new mtime) that a
+    /// rescan records moves the stamp: the signal the stable audio key cannot
+    /// carry.
+    #[test]
+    fn album_image_stamp_tracks_the_cover_sides_identity() {
+        let r1 = tempfile::tempdir().unwrap();
+        let r2 = tempfile::tempdir().unwrap();
+        let r3 = tempfile::tempdir().unwrap();
+        let base = lib_one_album(r1.path(), Some((0, 100, 5)));
+        let bigger = lib_one_album(r2.path(), Some((0, 4096, 5))); // size moved
+        let newer = lib_one_album(r3.path(), Some((0, 100, 9))); // mtime moved
+        let stamp = |l: &Library| album_image_stamp(l, l.album_id_for(SRC, UID_A).unwrap());
+        assert_ne!(
+            stamp(&base),
+            0,
+            "a front image side yields a non-zero stamp"
+        );
+        assert_ne!(
+            stamp(&base),
+            stamp(&bigger),
+            "a replaced cover of a different size must move the stamp"
+        );
+        assert_ne!(
+            stamp(&base),
+            stamp(&newer),
+            "a re-saved cover with a newer mtime must move the stamp"
+        );
+    }
+
+    /// An embedded-art-only album (no image sides) contributes NO external
+    /// signal: the guarantee that keeps this change from invalidating such an
+    /// album's existing on-disk thumbs.
+    #[test]
+    fn album_image_stamp_is_zero_without_image_sides() {
+        let r = tempfile::tempdir().unwrap();
+        let lib = lib_one_album(r.path(), None);
+        let album = lib.album_id_for(SRC, UID_A).unwrap();
+        assert_eq!(album_image_stamp(&lib, album), 0);
+    }
+
+    /// `fold_signals` is a no-op on absent (`0`) signals (so a cover with none
+    /// keeps its exact audio-key base and no existing thumb is invalidated), and
+    /// the two positions do not alias (an embedded change keys differently from
+    /// an external one).
+    #[test]
+    fn fold_signals_preserves_the_base_and_distinguishes_positions() {
+        assert_eq!(fold_signals(AUDIO_KEY_A, [0, 0]), AUDIO_KEY_A);
+        assert_ne!(fold_signals(AUDIO_KEY_A, [123, 0]), AUDIO_KEY_A);
+        assert_ne!(fold_signals(AUDIO_KEY_A, [0, 123]), AUDIO_KEY_A);
+        assert_ne!(
+            fold_signals(AUDIO_KEY_A, [123, 0]),
+            fold_signals(AUDIO_KEY_A, [0, 123]),
+            "embedded (slot 0) and external (slot 1) signals must not alias"
+        );
+    }
+
+    /// `file_stamp` moves with the file's size (what a retag changes) and is `0`
+    /// for an unstat-able path.
+    #[test]
+    fn file_stamp_moves_with_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.bin");
+        std::fs::write(&p, b"small").unwrap();
+        let s1 = file_stamp(&p);
+        std::fs::write(&p, vec![0u8; 9000]).unwrap();
+        let s2 = file_stamp(&p);
+        assert_ne!(s1, s2, "a different file size must change the stamp");
+        assert_eq!(
+            file_stamp(&dir.path().join("missing.bin")),
+            0,
+            "an unstat-able path contributes no signal"
+        );
+    }
+
+    /// Fix D end-to-end (external cover): two libraries identical EXCEPT the
+    /// front cover side's `(size, mtime)`, exactly what a rescan records after
+    /// the user replaces `cover.jpg` in place, must produce DIFFERENT album
+    /// cover disk stamps, or `try_disk` serves the stale thumbnail forever. The
+    /// audio key and the junk track file are identical across the two, so the
+    /// difference can ONLY come from the folded image-side stamp.
+    #[test]
+    fn album_cover_disk_stamp_rekeys_on_an_in_place_cover_change() {
+        let c = tempfile::tempdir().unwrap();
+        let cu = tempfile::tempdir().unwrap();
+        let r1 = tempfile::tempdir().unwrap();
+        let r2 = tempfile::tempdir().unwrap();
+        let s1 = store_with_lib(
+            lib_one_album(r1.path(), Some((0, 100, 5))),
+            c.path(),
+            cu.path(),
+        );
+        let s2 = store_with_lib(
+            lib_one_album(r2.path(), Some((0, 4096, 9))),
+            c.path(),
+            cu.path(),
+        );
+        let req = MediaRequest::AlbumCover {
+            source_uid: SRC,
+            album_uid: UID_A,
+        };
+        let a = s1.stamp_for(&req).expect("a local album has a stamp");
+        let b = s2.stamp_for(&req).expect("a local album has a stamp");
+        assert_ne!(
+            a, b,
+            "an in-place external-cover change must re-key the album cover stamp"
+        );
+    }
+
+    /// Fix D end-to-end (embedded art): a retag rewrites the embedded picture,
+    /// so the file moves but the audio key is retag-STABLE, and the cover stamp
+    /// must still change (once a rescan `forget`s the memoized value), or the
+    /// disk thumb stays stale. Album B is an opus with embedded art and NO
+    /// external side, so the re-key comes purely from the track-file signal.
+    #[test]
+    fn track_cover_disk_stamp_rekeys_when_the_track_file_is_retagged() {
+        let r = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let cu = tempfile::tempdir().unwrap();
+        let store = store_over(r.path(), c.path(), cu.path());
+        let id = track_id(&store.lib, UID_B);
+        let req = MediaRequest::TrackCover(id);
+        let before = store
+            .content_stamp(&req)
+            .expect("album B track has a stamp");
+
+        let path = store.lib.path_of(id).expect("track B resolves to a path");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[0u8; 8192]); // a retag that changes the file size
+        std::fs::write(&path, &bytes).unwrap();
+        store.forget(&req); // a rescan drops the memoized stamp
+
+        let after = store
+            .content_stamp(&req)
+            .expect("still has a stamp after the retag");
+        assert_ne!(
+            before, after,
+            "a retag that rewrites the track file must re-key the cover even though \
+             the audio key is unchanged"
+        );
+        assert_eq!(
+            audio_key_or_id(&store.lib, id),
+            AUDIO_KEY_B,
+            "the audio key itself did NOT move: the re-key came from the file signal"
+        );
     }
 
     fn store_over(root: &Path, cache: &Path, custom: &Path) -> MediaStore {
