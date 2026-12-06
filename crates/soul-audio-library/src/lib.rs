@@ -860,6 +860,40 @@ impl Library {
         Some(Located { source, rel })
     }
 
+    /// The absolute path of `album`'s ROOT folder (the importer's album root). For a
+    /// disc-subfolder album the tracks live in `CD1/`/`CD2/` subfolders, but every side-file
+    /// `name` is stored relative to THIS folder, so scan / external-cover resolution must join
+    /// a side name onto the album root, NOT onto a track's own (possibly-deeper) folder.
+    /// `None` for an unknown album or an out-of-range source.
+    #[must_use]
+    pub fn album_root_path(&self, album: u32) -> Option<PathBuf> {
+        self.read(|repo| {
+            // The source lives in the album's representative-track compound id (albums are
+            // per-source, so track 0 pins the right source root).
+            let rep = repo.albums().track(album, 0).ok()?;
+            let (source, _) = unpack(rep);
+            let root = self.roots.get(source as usize)?;
+            let cat = repo.catalog();
+            let rec = cat.album(album).ok()?;
+            let rel = read_string(|b| cat.folder_path(rec.folder, b))?;
+            let mut path = root.clone();
+            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                path.push(seg);
+            }
+            Some(path)
+        })
+    }
+
+    /// The album-root path for the album `track` belongs to (see
+    /// [`album_root_path`](Self::album_root_path)). Lets cover resolution fall back to an
+    /// album-root cover file for a track that sits in a disc subfolder. `None` for an id that
+    /// doesn't resolve.
+    #[must_use]
+    pub fn track_album_root(&self, track: u32) -> Option<PathBuf> {
+        let album = self.read(|repo| repo.catalog().track(track).ok().map(|t| t.album))?;
+        self.album_root_path(album)
+    }
+
     /// A durable [`TrackLocator`] for the current track `id`: the absolute
     /// path (forward-slash normalized), independent of the volatile compound
     /// id a rescan can renumber. Playlists store this instead of the id.

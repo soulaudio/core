@@ -78,8 +78,14 @@ use crate::retrieve::{nth_image_side, retrieve};
 use crate::thumbhash::{placeholder_rgba, thumbhash_of};
 
 /// The canonical set of resolution buckets, for enumerating a request's slots
-/// in [`MediaStore::forget`] (the same buckets `size_bucket` folds a target to).
-const BUCKETS: [u32; 3] = [128, 256, 512];
+/// in [`MediaStore::forget`] (the same buckets `size_bucket` folds a target to:
+/// 128/256/512 for the Thumb tier, 1024/2048/4096/8192 for the Full tier).
+const BUCKETS: [u32; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
+
+/// Byte budget for the cached ThumbHash placeholders (`MediaStore::placeholders`). Each is ~2-4
+/// KiB of decoded RGBA; 16 MiB holds several thousand, plenty for a visible grid, and they rebuild
+/// from the hash on demand if evicted.
+const PLACEHOLDER_BUDGET: usize = 16 * 1024 * 1024;
 
 /// How a caller configures a [`MediaStore`]: where the two on-disk stores live,
 /// the decoded-image memory budget, and the decode-pool width. The two dirs are
@@ -132,6 +138,10 @@ pub struct MediaStore {
     remote: Arc<dyn RemoteMediaSource>,
     disk: Arc<DiskThumbCache>,
     custom: Arc<Mutex<CustomStore>>,
+    /// A shared EMPTY custom store (no art, no directory), handed to non-`Custom` decode jobs so
+    /// they resolve WITHOUT taking the `custom` mutex (which otherwise serialized every worker's
+    /// resolve phase). Built once; cloned into each job as a cheap `Arc`.
+    empty_custom: Arc<CustomStore>,
     done: Arc<Mutex<VecDeque<Completion>>>,
     on_ready: Arc<OnReady>,
     // --- caller-thread only (RefCell; `MediaStore: !Sync` keeps it sound) ---
@@ -139,7 +149,10 @@ pub struct MediaStore {
     mem: RefCell<ByteLru<CacheKey>>,
     inflight: RefCell<HashSet<CacheKey>>,
     failed: RefCell<HashSet<CacheKey>>,
-    placeholders: RefCell<HashMap<CacheKey, Image>>,
+    /// Byte-BOUNDED (not an unbounded map): each placeholder is a tiny decoded ThumbHash RGBA,
+    /// but browsing a 1M-album grid would otherwise accumulate one per distinct slot forever.
+    /// They are cheap to rebuild from the hash, so evicting the LRU under a small budget is free.
+    placeholders: RefCell<ByteLru<CacheKey>>,
     stamps: RefCell<HashMap<MediaRequest, Option<u64>>>,
 }
 
@@ -154,13 +167,14 @@ impl MediaStore {
             remote,
             disk: Arc::new(DiskThumbCache::open(cfg.cache_dir)),
             custom: Arc::new(Mutex::new(CustomStore::open(cfg.custom_dir))),
+            empty_custom: Arc::new(CustomStore::empty()),
             done: Arc::new(Mutex::new(VecDeque::new())),
             on_ready: Arc::new(Mutex::new(None)),
             pool: PoolHandle::new(cfg.workers.max(1)),
             mem: RefCell::new(ByteLru::new(cfg.mem_budget.max(1))),
             inflight: RefCell::new(HashSet::new()),
             failed: RefCell::new(HashSet::new()),
-            placeholders: RefCell::new(HashMap::new()),
+            placeholders: RefCell::new(ByteLru::new(PLACEHOLDER_BUDGET)),
             stamps: RefCell::new(HashMap::new()),
         }
     }
@@ -260,7 +274,7 @@ impl MediaStore {
     /// it from `hash` on the first request. `None` only if the hash cannot be
     /// decoded.
     fn build_placeholder(&self, ck: &CacheKey, hash: &[u8]) -> Option<Image> {
-        if let Some(img) = self.placeholders.borrow().get(ck).cloned() {
+        if let Some((img, _)) = self.placeholders.borrow_mut().get(ck) {
             return Some(img);
         }
         let (pw, ph, prgba) = placeholder_rgba(hash)?;
@@ -269,14 +283,15 @@ impl MediaStore {
             h: ph,
             rgba: prgba,
         };
+        let bytes = img.rgba.len();
         self.placeholders
             .borrow_mut()
-            .insert(ck.clone(), img.clone());
+            .insert(ck.clone(), img.clone(), None, bytes);
         Some(img)
     }
 
     fn cached_placeholder(&self, ck: &CacheKey) -> Option<Image> {
-        self.placeholders.borrow().get(ck).cloned()
+        self.placeholders.borrow_mut().get(ck).map(|(img, _)| img)
     }
 
     /// Memoized [`stamp_for`](Self::stamp_for): compute the content stamp once
@@ -354,8 +369,11 @@ impl MediaStore {
                     .map_or(0, |d| d.as_secs() as u32);
                 Some(mix_stamp(0, m.len(), mtime))
             }
-            // A generated cover is a deterministic PNG, not disk-cached.
-            MediaRequest::Generated(_) => None,
+            // A generated cover is a deterministic render of (seed, ALGO_VERSION), so it IS
+            // disk-cacheable: stamp it by seed folded with the algorithm version, so a warm start
+            // loads it instead of re-running the per-pixel synthesis, and an algorithm change
+            // (ALGO_VERSION bump) auto-invalidates the old on-disk entries.
+            MediaRequest::Generated(seed) => Some(crate::generated::content_stamp(*seed)),
         }
     }
 
@@ -393,6 +411,7 @@ impl MediaStore {
         let lib = self.lib.clone();
         let remote = self.remote.clone();
         let custom = self.custom.clone();
+        let empty_custom = self.empty_custom.clone();
         let disk = self.disk.clone();
         let done = self.done.clone();
         let on_ready = self.on_ready.clone();
@@ -403,9 +422,16 @@ impl MediaStore {
             // its own copy to still build a completion for the right key.
             let ck_for_panic = ck.clone();
             let completion = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                let resolved = {
+                // Only a `Custom` request consults the custom store, so only it takes the shared
+                // `custom` mutex. Every other request (covers, scans, generated, remote) resolves
+                // against the lock-free empty store, so the resolve phase (file reads, remote
+                // fetches, generated synthesis) runs fully in parallel across the pool instead of
+                // serializing on one mutex.
+                let resolved = if matches!(req, MediaRequest::Custom(_)) {
                     let guard = lock(&custom);
                     retrieve(&req, size, max_px, &lib, &*remote, &guard)
+                } else {
+                    retrieve(&req, size, max_px, &lib, &*remote, &empty_custom)
                 };
                 let source = resolved.source;
                 match decode_to_rgba(resolved.produced, max_px) {
@@ -686,13 +712,20 @@ fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     }
 }
 
-/// Fold a Thumb target (a continuous 64..512) to one of a few canonical buckets,
-/// so the disk key is size-aware without a distinct file per pixel size.
+/// Fold a continuous display target to one of a few canonical buckets, so the memory and disk
+/// keys are size-aware without a distinct entry per pixel size. The Thumb tier lands in 128/256/
+/// 512; the Full tier (`target_px` yields 1024..8192) gets its OWN 1024/2048/4096/8192 buckets so
+/// a large request (a full-screen viewer) keys distinctly from a smaller Full request (an inline
+/// hero) and schedules its own decode, instead of mem-hitting the smaller one and upscaling it.
 fn size_bucket(target: u32) -> u32 {
     match target {
         0..=128 => 128,
         129..=256 => 256,
-        _ => 512,
+        257..=512 => 512,
+        513..=1024 => 1024,
+        1025..=2048 => 2048,
+        2049..=4096 => 4096,
+        _ => 8192,
     }
 }
 
@@ -749,6 +782,23 @@ mod tests {
     use crate::request::AlbumKey;
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
+
+    #[test]
+    fn size_bucket_distinguishes_full_tier_sizes() {
+        // Thumb range (<=512) unchanged.
+        assert_eq!(size_bucket(100), 128);
+        assert_eq!(size_bucket(300), 512);
+        // The Full tier spans 1024..8192 (`target_px`). These must NOT all collapse to one bucket,
+        // or a full-screen viewer mem-hits a smaller Full decode (the hero's) and is served it
+        // forever: `get` returns the cached image without re-scheduling a larger decode.
+        assert_eq!(size_bucket(1024), 1024);
+        assert_eq!(size_bucket(4096), 4096);
+        assert_ne!(
+            size_bucket(1120),
+            size_bucket(4096),
+            "a ~1120px hero and a 4096px viewer must key to different Full buckets"
+        );
+    }
     const UID_A: u32 = 42;
     const UID_B: u32 = 77;
     /// Distinct, non-zero STABLE audio keys for the two tracks, so a test can assert the disk
@@ -981,6 +1031,94 @@ mod tests {
         assert_eq!((img.w, img.h), (6, 6), "decoded at the source dims");
         assert_eq!(img.rgba.len(), (6 * 6 * 4) as usize);
         assert_eq!(&img.rgba[0..4], &[10, 20, 30, 255], "the cover's pixels");
+    }
+
+    #[test]
+    fn a_non_custom_decode_does_not_block_on_the_held_custom_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+        let req = MediaRequest::TrackCover(track_id(&store.lib, UID_A));
+
+        // HOLD the custom mutex for the whole decode. A non-`Custom` request must not consult the
+        // custom store, so the decode still completes. Under the old behaviour the resolve phase
+        // took this lock for EVERY request, so the worker would block here and `drive` would time
+        // out (serializing the whole pool on one mutex).
+        let held = store.custom.clone();
+        let _guard = held.lock().expect("hold the custom lock");
+
+        let _ = store.get(req.clone(), big());
+        let frame = drive(&store, &req);
+        assert!(
+            frame.full.is_some(),
+            "a non-custom decode completes even while the custom lock is held"
+        );
+    }
+
+    #[test]
+    fn placeholders_cache_stays_within_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        // Decode one real ThumbHash placeholder (the shape `build_placeholder` caches), then
+        // insert it under many distinct slot keys. The old unbounded HashMap would grow one entry
+        // per distinct slot forever (a leak at 1M-album scale); the bounded LRU must evict.
+        let hash = thumbhash_of(&[128u8; 4 * 4 * 4], 4, 4);
+        let (pw, ph, prgba) = placeholder_rgba(&hash).expect("the hash decodes");
+        let img = Image {
+            w: pw,
+            h: ph,
+            rgba: prgba,
+        };
+        let bytes = img.rgba.len().max(1);
+        let n = (PLACEHOLDER_BUDGET / bytes + 500) as u32; // several budgets' worth of slots
+        for i in 0..n {
+            let ck = (MediaRequest::TrackCover(i), Tier::Thumb, 128u32);
+            store
+                .placeholders
+                .borrow_mut()
+                .insert(ck, img.clone(), None, bytes);
+        }
+        let total = store.placeholders.borrow().bytes();
+        assert!(
+            total <= PLACEHOLDER_BUDGET,
+            "placeholders stay within budget ({total} > {PLACEHOLDER_BUDGET})"
+        );
+    }
+
+    fn count_files(dir: &std::path::Path) -> usize {
+        let mut n = 0;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                n += if p.is_dir() { count_files(&p) } else { 1 };
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn generated_covers_persist_to_the_disk_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let store = store_over(root.path(), cache.path(), custom.path());
+
+        // A Thumb-tier request: the disk cache is Thumb-only (Full tier re-decodes live).
+        let req = MediaRequest::Generated(0xDEAD_BEEF);
+        let _ = store.get(req.clone(), thumb());
+        let _ = drive(&store, &req); // renders + persists the thumb
+
+        // Before this fix a generated cover had `stamp_for -> None`, so persist_thumb skipped the
+        // write and the cache dir stayed empty; a warm start re-ran the per-pixel synthesis every
+        // launch. Now the thumb is written, so a warm start can read it from disk.
+        assert!(
+            count_files(cache.path()) > 0,
+            "the generated cover was written to the disk cache"
+        );
     }
 
     #[test]

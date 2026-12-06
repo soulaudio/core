@@ -195,10 +195,21 @@ fn track_cover(lib: &soul_audio_library::Library, track: u32, want: DisplaySize)
     let Some(track_path) = lib.path_of(track) else {
         return resolved(Produced::Failed, ArtSource::Generated);
     };
-    match cover_bytes(&track_path) {
-        Some((bytes, mime, source)) => resolved(encoded(bytes, mime, want), source),
-        None => resolved(Produced::Failed, ArtSource::Generated),
+    // Embedded front picture, else an external cover in the track's OWN folder.
+    if let Some((bytes, mime, source)) = cover_bytes(&track_path) {
+        return resolved(encoded(bytes, mime, want), source);
     }
+    // Disc-subfolder fallback: a track in `Box/CD1/` with no art of its own may have the
+    // album's cover at the ALBUM ROOT (`Box/cover.jpg`), one level up. Search the album root
+    // when it differs from the track's own folder.
+    if let Some(album_root) = lib.track_album_root(track)
+        && Some(album_root.as_path()) != track_path.parent()
+        && let Some(p) = external_cover_in(&album_root)
+        && let Some((bytes, mime)) = read_art_file(&p)
+    {
+        return resolved(encoded(bytes, mime, want), ArtSource::External);
+    }
+    resolved(Produced::Failed, ArtSource::Generated)
 }
 
 /// The `index`-th IMAGE side file of `album` (skipping cue/log/nfo/lyrics/
@@ -228,39 +239,33 @@ pub(crate) fn nth_image_side<C: Catalog>(cat: &C, album: u32, index: u32) -> Opt
 }
 
 /// A local album's `index`-th scan IMAGE: resolve the side file's root-relative
-/// name against the album root (the representative track's parent), then read
-/// the file. `None` / out-of-range / a read failure -> `Failed` (a local source
-/// has no remote to fall back to).
+/// name against the ALBUM ROOT (via [`Library::album_root_path`]), then read the
+/// file. `None` / out-of-range / a read failure -> `Failed` (a local source has
+/// no remote to fall back to).
 fn scan_local(
     lib: &soul_audio_library::Library,
     album: u32,
     index: u32,
     want: DisplaySize,
 ) -> Produced {
-    // One locked read: the representative track + the index-th IMAGE side
-    // file's resolved relative name, both via the shared `nth_image_side`
-    // helper. `path_of` re-locks, so it must run AFTER this closure releases
-    // the catalog lock (the mutex is not reentrant).
-    let resolved = lib.read(|repo| -> Option<(u32, String)> {
-        let rep = repo.albums().track(album, 0).ok()?;
+    // One locked read: the index-th IMAGE side file's resolved relative name via the shared
+    // `nth_image_side` helper. `album_root_path` re-locks, so it must run AFTER this closure
+    // releases the catalog lock (the mutex is not reentrant).
+    let resolved = lib.read(|repo| -> Option<String> {
         let side = nth_image_side(repo.catalog(), album, index)?;
         let mut buf = [0u8; 1024];
         let n = repo.catalog().resolve_str(side.name, &mut buf).ok()?;
-        let name = core::str::from_utf8(&buf[..n]).ok()?.to_string();
-        Some((rep, name))
+        Some(core::str::from_utf8(&buf[..n]).ok()?.to_string())
     });
-    let Some((rep, name)) = resolved else {
+    let Some(name) = resolved else {
         return Produced::Failed;
     };
-    let Some(track_path) = lib.path_of(rep) else {
+    // `name` is '/'-separated relative to the ALBUM ROOT (the importer's album_root, which for a
+    // disc-subfolder album is the PARENT of the track's `CD1/` folder), so it must join onto the
+    // album root, not a track's own (possibly-deeper) folder. Re-split into native components.
+    let Some(mut scan_path) = lib.album_root_path(album) else {
         return Produced::Failed;
     };
-    let Some(album_root) = track_path.parent() else {
-        return Produced::Failed;
-    };
-    // `name` is '/'-separated relative to the album root; re-split into native
-    // components (robust across platforms).
-    let mut scan_path = album_root.to_path_buf();
     for comp in name.split('/') {
         scan_path.push(comp);
     }
@@ -277,7 +282,7 @@ fn cover_bytes(track_path: &Path) -> Option<(Vec<u8>, String, ArtSource)> {
     if let Some((bytes, mime)) = embedded_cover(track_path) {
         return Some((bytes, mime, ArtSource::Embedded));
     }
-    let p = external_cover(track_path)?;
+    let p = external_cover_in(track_path.parent()?)?;
     let (bytes, mime) = read_art_file(&p)?;
     Some((bytes, mime, ArtSource::External))
 }
@@ -309,13 +314,12 @@ fn embedded_cover(track_path: &Path) -> Option<(Vec<u8>, String)> {
     Some((bytes, mime))
 }
 
-/// Find an external cover-image file for a track: scan the track's own folder
-/// and any `ART_SUBDIRS` sibling, gather `(name, size)` candidates, and defer
-/// the name-priority + tiebreak to the shared [`best_cover`] with
+/// Find an external cover-image file under `dir`: scan `dir` itself and any
+/// `ART_SUBDIRS` sibling, gather `(name, size)` candidates, and defer the
+/// name-priority + tiebreak to the shared [`best_cover`] with
 /// [`Tiebreak::Smallest`] (front scans beat large inserts for a fast thumb).
 /// Ports `art::external_cover`, replacing its inline stem ranking.
-fn external_cover(track_path: &Path) -> Option<PathBuf> {
-    let dir = track_path.parent()?;
+fn external_cover_in(dir: &Path) -> Option<PathBuf> {
     let mut search_dirs = vec![dir.to_path_buf()];
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
@@ -770,6 +774,157 @@ mod tests {
                 );
             }
             _ => panic!("Scan index 0 must return the Scans/ image bytes"),
+        }
+    }
+
+    /// A one-source library with a MULTI-DISC album: the track lives in a `CD1/` subfolder, but
+    /// the album ROOT is `Box/` (the disc folder's parent) and the scan sits at `Box/Scans/`.
+    /// The side-file name is stored relative to the album root (`Scans/back.jpg`), so resolving a
+    /// scan against the TRACK's parent dir (`Box/CD1/`) looks in the wrong place.
+    fn build_disc_library(root: &Path) -> Library {
+        let disc_dir = root.join("Artist").join("Box").join("CD1");
+        write(&disc_dir.join("01 - Intro.flac"), b"not a real flac");
+        let scan = jpeg_bytes(4, 4);
+        write(
+            &root
+                .join("Artist")
+                .join("Box")
+                .join("Scans")
+                .join("back.jpg"),
+            &scan,
+        );
+        // The album's external cover sits at the ALBUM ROOT (`Box/cover.png`), above the track's
+        // disc folder; the junk `.flac` carries no embedded art, so cover resolution must reach up.
+        write(
+            &root.join("Artist").join("Box").join("cover.png"),
+            &png_bytes(2, 2),
+        );
+        let folders = vec![
+            FolderInput::default(),
+            FolderInput {
+                path: "Artist".into(),
+                parent: 0,
+            },
+            FolderInput {
+                path: "Artist/Box".into(), // 2: the ALBUM ROOT
+                parent: 1,
+            },
+            FolderInput {
+                path: "Artist/Box/CD1".into(), // 3: the track's disc subfolder
+                parent: 2,
+            },
+        ];
+        let albums = vec![AlbumMeta {
+            title: "Box".into(),
+            folder: 2, // the album root, NOT the disc folder
+            disc_count: 1,
+            uid: 55,
+            ..Default::default()
+        }];
+        let tracks = vec![TrackInput {
+            title: "Intro".into(),
+            album: 0,
+            folder: 3, // the track lives in the disc subfolder
+            disc_no: 1,
+            track_no: 1,
+            file_name: "01 - Intro.flac".into(),
+            uid: 1,
+            ..Default::default()
+        }];
+        let side_files = vec![SideFileInput {
+            album: 0,
+            name: "Scans/back.jpg".into(), // relative to the ALBUM ROOT (Box/), not the disc folder
+            kind: SideKind::Image,
+            role: SideRole::Back,
+            disc: 0,
+            size: scan.len() as u64,
+            mtime_s: 0,
+            content_key: 1,
+            detail: SideDetail::Image {
+                format: Some(soul_audio_catalog::ImageFormat::Jpeg),
+                width: 4,
+                height: 4,
+            },
+        }];
+        let input = CatalogInput {
+            tracks,
+            artists: vec!["Artist".into()],
+            genres: vec!["Genre".into()],
+            albums,
+            folders,
+            side_files,
+            source_uid: SRC,
+            ..Default::default()
+        };
+        let blob: IndexBlob = write_index(&input).unwrap().into();
+        Library::from_source_bytes(&[root.to_path_buf()], vec![blob])
+    }
+
+    #[test]
+    fn scan_resolves_against_the_album_root_not_the_track_disc_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_disc_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        let got = retrieve(
+            &MediaRequest::Scan {
+                source_uid: SRC,
+                album_uid: 55,
+                index: 0,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        match got.produced {
+            Produced::Encoded { bytes, mime, .. } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!(
+                    bytes,
+                    std::fs::read(tmp.path().join("Artist/Box/Scans/back.jpg")).unwrap(),
+                    "a disc-subfolder album's scan resolves against the album root (Box/Scans), \
+                     not the track's disc folder (Box/CD1/Scans)"
+                );
+            }
+            _ => panic!("disc-album scan must resolve the Box/Scans/ image bytes"),
+        }
+    }
+
+    #[test]
+    fn album_cover_falls_back_to_the_album_root_for_a_disc_subfolder_album() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = build_disc_library(tmp.path());
+        let custom = CustomStore::open(tmp.path().join("custom"));
+        let remote = Remote::empty();
+
+        // The track (in Box/CD1/) has no embedded art and no cover in its own folder; the only
+        // cover is at the album root (Box/cover.png), which the external search must reach.
+        let got = retrieve(
+            &MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: 55,
+            },
+            want(),
+            256,
+            &lib,
+            &remote,
+            &custom,
+        );
+        assert_eq!(
+            got.source,
+            ArtSource::External,
+            "found the album-root cover"
+        );
+        match got.produced {
+            Produced::Encoded { bytes, .. } => assert_eq!(
+                bytes,
+                std::fs::read(tmp.path().join("Artist/Box/cover.png")).unwrap(),
+                "a disc-subfolder album's cover resolves against the album root (Box/cover.png)"
+            ),
+            _ => panic!("disc-album cover must resolve the Box/cover.png bytes"),
         }
     }
 
