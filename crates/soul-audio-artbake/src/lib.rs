@@ -38,10 +38,12 @@ impl<S: SeekSource> ArtBlobReader<S> {
     pub fn new(mut src: S) -> Self {
         let mut h = [0u8; HEADER_LEN];
         let _ = src.seek(SeekFrom::Start(0));
-        // best-effort; a bad/absent/short blob → count 0. `read_exact` fails on
-        // a short read instead of silently leaving `h` partially populated with
-        // garbage dims behind a valid-looking magic.
-        let ok = src.read_exact(&mut h).is_ok() && h[..4] == MAGIC;
+        // best-effort; a bad/absent/short/wrong-version blob → count 0. `read_exact` fails on
+        // a short read instead of silently leaving `h` partially populated with garbage dims
+        // behind a valid-looking magic. The FORMAT_VERSION byte (offset 4) is checked too, so a
+        // future/foreign blob version is cleanly rejected (empty art) rather than misparsed with a
+        // v1 header geometry -- the same reject-on-mismatch policy the index reader uses.
+        let ok = src.read_exact(&mut h).is_ok() && h[..4] == MAGIC && h[4] == FORMAT_VERSION;
         Self {
             src: core::cell::RefCell::new(src),
             width: if ok { le_u16(&h, 6) } else { 0 },

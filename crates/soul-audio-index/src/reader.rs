@@ -880,7 +880,13 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     fn track_artist(&self, id: TrackId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
         match self.list_range(self.sec.track_artists, id)? {
             Some((first, count)) if i < count => {
-                self.credit_rec(self.sec.track_artist_recs, first + i)
+                // `first` is an untrusted payload from the list directory; a corrupt index could
+                // set it so `first + i` overflows (panic in a debug build). Bound it like the
+                // other `*_recs` reads (`album_track`/`side_file`/`disc`) do.
+                self.credit_rec(
+                    self.sec.track_artist_recs,
+                    first.checked_add(i).ok_or(CatalogError::Corrupt)?,
+                )
             }
             Some(_) => Err(CatalogError::OutOfRange),
             None if i == 0 => self.primary_credit(self.track(id)?.artist),
@@ -892,9 +898,10 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
     }
     fn album_artist(&self, id: AlbumId, i: u32) -> Result<ArtistCreditRec, CatalogError> {
         match self.list_range(self.sec.album_artists, id)? {
-            Some((first, count)) if i < count => {
-                self.credit_rec(self.sec.album_artist_recs, first + i)
-            }
+            Some((first, count)) if i < count => self.credit_rec(
+                self.sec.album_artist_recs,
+                first.checked_add(i).ok_or(CatalogError::Corrupt)?,
+            ),
             Some(_) => Err(CatalogError::OutOfRange),
             None if i == 0 => self.primary_credit(self.album(id)?.album_artist),
             None => Err(CatalogError::OutOfRange),
@@ -907,7 +914,8 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
         match self.list_range(self.sec.track_genres, id)? {
             Some((first, count)) if i < count => {
                 let mut r = [0u8; GENRE_REC_ROW];
-                self.row(self.sec.track_genre_recs, first + i, GENRE_REC_ROW, &mut r)?;
+                let rec = first.checked_add(i).ok_or(CatalogError::Corrupt)?;
+                self.row(self.sec.track_genre_recs, rec, GENRE_REC_ROW, &mut r)?;
                 Ok(u32::from(u16::from_le_bytes([r[0], r[1]])))
             }
             Some(_) => Err(CatalogError::OutOfRange),
