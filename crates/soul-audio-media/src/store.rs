@@ -78,8 +78,9 @@ use crate::retrieve::{nth_image_side, retrieve};
 use crate::thumbhash::{placeholder_rgba, thumbhash_of};
 
 /// The canonical set of resolution buckets, for enumerating a request's slots
-/// in [`MediaStore::forget`] (the same buckets `size_bucket` folds a target to).
-const BUCKETS: [u32; 3] = [128, 256, 512];
+/// in [`MediaStore::forget`] (the same buckets `size_bucket` folds a target to:
+/// 128/256/512 for the Thumb tier, 1024/2048/4096/8192 for the Full tier).
+const BUCKETS: [u32; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 
 /// How a caller configures a [`MediaStore`]: where the two on-disk stores live,
 /// the decoded-image memory budget, and the decode-pool width. The two dirs are
@@ -686,13 +687,20 @@ fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     }
 }
 
-/// Fold a Thumb target (a continuous 64..512) to one of a few canonical buckets,
-/// so the disk key is size-aware without a distinct file per pixel size.
+/// Fold a continuous display target to one of a few canonical buckets, so the memory and disk
+/// keys are size-aware without a distinct entry per pixel size. The Thumb tier lands in 128/256/
+/// 512; the Full tier (`target_px` yields 1024..8192) gets its OWN 1024/2048/4096/8192 buckets so
+/// a large request (a full-screen viewer) keys distinctly from a smaller Full request (an inline
+/// hero) and schedules its own decode, instead of mem-hitting the smaller one and upscaling it.
 fn size_bucket(target: u32) -> u32 {
     match target {
         0..=128 => 128,
         129..=256 => 256,
-        _ => 512,
+        257..=512 => 512,
+        513..=1024 => 1024,
+        1025..=2048 => 2048,
+        2049..=4096 => 4096,
+        _ => 8192,
     }
 }
 
@@ -749,6 +757,23 @@ mod tests {
     use crate::request::AlbumKey;
 
     const SRC: u64 = 0xABCD_0000_0000_0001;
+
+    #[test]
+    fn size_bucket_distinguishes_full_tier_sizes() {
+        // Thumb range (<=512) unchanged.
+        assert_eq!(size_bucket(100), 128);
+        assert_eq!(size_bucket(300), 512);
+        // The Full tier spans 1024..8192 (`target_px`). These must NOT all collapse to one bucket,
+        // or a full-screen viewer mem-hits a smaller Full decode (the hero's) and is served it
+        // forever: `get` returns the cached image without re-scheduling a larger decode.
+        assert_eq!(size_bucket(1024), 1024);
+        assert_eq!(size_bucket(4096), 4096);
+        assert_ne!(
+            size_bucket(1120),
+            size_bucket(4096),
+            "a ~1120px hero and a 4096px viewer must key to different Full buckets"
+        );
+    }
     const UID_A: u32 = 42;
     const UID_B: u32 = 77;
     /// Distinct, non-zero STABLE audio keys for the two tracks, so a test can assert the disk
