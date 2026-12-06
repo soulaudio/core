@@ -41,11 +41,19 @@ pub(crate) fn attribute(
 ) -> Option<(u32, PathBuf)> {
     let mut dir = side_path.parent()?;
     loop {
-        if dir == root || !dir.starts_with(root) {
-            return None;
+        if !dir.starts_with(root) {
+            return None; // the side file is outside the scan root
         }
+        // Look for an album root FIRST, INCLUDING the scan root itself: when an album's tracks
+        // sit directly in the scan root (`roots[root] == Some(a)`, the single-album-as-source
+        // layout), the root IS album `a`'s root and its scans/booklet/cue/lrc side files belong
+        // to `a` -- matching `choose_cover`, which already treats the root as an album dir. A
+        // `None` entry (the root shared by several albums) still returns None.
         if let Some(entry) = roots.get(dir) {
             return entry.map(|a| (a, dir.to_path_buf()));
+        }
+        if dir == root {
+            return None; // reached the scan root and it is not any single album's root
         }
         if audio_dirs.contains(dir) && !disc_dirs.contains_key(dir) {
             return None; // another (unindexed) album's folder
@@ -155,12 +163,21 @@ mod tests {
             "audio folder that is not a disc folder"
         );
         assert_eq!(at("/m/Loose/shared.jpg"), None, "shared root");
+        // The scan root CAN be an album root: when tracks sit directly in it (roots[/m]=Some(2)),
+        // a cover and a scans-subfolder image at the root belong to that single album.
         assert_eq!(
             at("/m/folder.jpg"),
-            None,
-            "the scan root is never an album root"
+            Some((2, p("/m"))),
+            "a single-album-at-root source attributes its root-level side files to that album"
         );
-        assert_eq!(at("/m/Other/x.jpg"), None);
+        assert_eq!(
+            at("/m/Scans/front.jpg"),
+            Some((2, p("/m"))),
+            "a scans subfolder directly under a single-album root belongs to that album"
+        );
+        // A non-audio subfolder under the single-album root belongs to that album, exactly as a
+        // non-audio subfolder under a NON-root album root (e.g. /m/A/Extra) belongs to /m/A.
+        assert_eq!(at("/m/Other/x.jpg"), Some((2, p("/m"))));
         assert_eq!(at("/elsewhere/x.jpg"), None);
     }
 }
