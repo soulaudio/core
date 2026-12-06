@@ -150,6 +150,20 @@ impl<
         self.provide_inner(handle, decoder, Some(gain_db))
     }
 
+    /// The off-thread open of `handle` FAILED (a deleted/renamed file, a remote
+    /// blip, a gated codec). Clear the pending-open latch IF `handle` is the
+    /// outstanding request, so [`poll_open`](Self::poll_open) can offer the next
+    /// track again; a no-op otherwise. This only un-latches: the driver decides
+    /// what to do next (surface the failure, skip the dead track via
+    /// [`next`](Self::next), or stop at the queue end). Without it, a failed open
+    /// leaves `pending` latched forever and `poll_open` returns `None` for good,
+    /// stranding the queue.
+    pub fn abandon_open(&mut self, handle: S::Handle) {
+        if self.pending == Some(handle) {
+            self.pending = None;
+        }
+    }
+
     fn provide_inner(
         &mut self,
         handle: S::Handle,
@@ -512,6 +526,52 @@ mod tests {
         assert_eq!(e.provide(2, decoder_for(2)).unwrap(), Provided::Preloaded);
         assert_eq!(e.poll_open(), None);
         assert_eq!(run_to_end(&mut e), 3);
+    }
+
+    #[test]
+    fn abandon_open_unlatches_a_failed_open_so_poll_open_re_offers() {
+        let mut e = engine::<1>(3, 0);
+        // poll_open latches the current target (0); while latched, nothing else is offered.
+        assert_eq!(e.poll_open(), Some(0));
+        assert_eq!(e.poll_open(), None);
+        // Abandoning a handle that is NOT the pending one is a no-op: still latched on 0.
+        e.abandon_open(1);
+        assert_eq!(e.poll_open(), None);
+        // Abandoning the actual pending handle un-latches it: it is offered again, so the queue
+        // is no longer stranded by the failed open (the driver decides to skip or stop next).
+        e.abandon_open(0);
+        assert_eq!(e.poll_open(), Some(0));
+    }
+
+    #[test]
+    fn a_failed_current_open_is_skipped_via_next_and_the_queue_proceeds() {
+        let mut e = engine::<1>(3, 0);
+        // The current target (0) fails to open: the driver un-latches it, then skips it.
+        assert_eq!(e.poll_open(), Some(0));
+        e.abandon_open(0);
+        e.next().unwrap();
+        // The engine now wants track 1; 1 and 2 play out and 0 was skipped (one 1->2 swap).
+        assert_eq!(e.poll_open(), Some(1));
+        e.provide(1, decoder_for(1)).unwrap();
+        assert_eq!(run_to_end(&mut e), 1);
+        assert_eq!(e.state(), DeckState::Ended);
+    }
+
+    #[test]
+    fn a_failed_preload_open_is_abandoned_without_disturbing_the_current() {
+        // Track 0 plays; its successor 1 is the preload target. 1's open FAILS. Abandoning it must
+        // NOT disturb the playing current (0); 1 is re-offered (the driver skips it when it becomes
+        // current). This is the silent-strand case: without abandon_open, `pending=Some(1)` would
+        // latch forever and 1 + 2 would be dropped when 0 ends.
+        let mut e = engine::<1>(3, 0);
+        assert_eq!(e.poll_open(), Some(0));
+        e.provide(0, decoder_for(0)).unwrap();
+        assert_eq!(e.poll_open(), Some(1)); // preload target
+        e.abandon_open(1); // its open failed
+        assert_eq!(e.current(), Some(0), "the playing current is untouched");
+        // The engine re-offers 1 (the driver would stop preloading past it); crucially the latch
+        // is clear, so progress is possible rather than stranded.
+        assert_eq!(e.poll_open(), Some(1));
     }
 
     #[test]
