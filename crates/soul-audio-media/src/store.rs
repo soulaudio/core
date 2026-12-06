@@ -1200,6 +1200,111 @@ mod tests {
         MediaStore::new(Arc::new(lib), Arc::new(FakeRemote), cfg)
     }
 
+    /// A minimal untagged WAV (RIFF/WAVE, 44.1k/16-bit stereo): enough for the importer to extract
+    /// stream facts + an audio key, no tags.
+    fn wav_untagged(seconds: u64) -> Vec<u8> {
+        let (channels, bits, rate): (u16, u16, u32) = (2, 16, 44_100);
+        let block = channels * (bits / 8);
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&rate.to_le_bytes());
+        fmt.extend_from_slice(&(rate * u32::from(block)).to_le_bytes());
+        fmt.extend_from_slice(&block.to_le_bytes());
+        fmt.extend_from_slice(&bits.to_le_bytes());
+        let mut fmt_chunk = b"fmt ".to_vec();
+        fmt_chunk.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        fmt_chunk.extend_from_slice(&fmt);
+        let data = vec![0u8; (rate as u64 * seconds * u64::from(block)) as usize];
+        let mut data_chunk = b"data".to_vec();
+        data_chunk.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        data_chunk.extend_from_slice(&data);
+        let mut body = b"WAVE".to_vec();
+        body.extend_from_slice(&fmt_chunk);
+        body.extend_from_slice(&data_chunk);
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(&body);
+        v
+    }
+
+    /// END-TO-END Fix D through the REAL scan + media pipeline: scan an album, serve + persist its
+    /// cover thumb, replace `cover.png` IN PLACE with a different image, warm-rescan, and a NEW
+    /// store over the SAME disk cache must serve the NEW cover, NOT the stale on-disk thumb. Proves
+    /// the whole chain the unit tests only assert piecewise: the warm rescan re-stats the side file
+    /// -> the folded image-side stamp moves -> the disk key moves -> `try_disk` misses -> re-decode.
+    #[test]
+    fn cover_thumb_refreshes_end_to_end_when_the_cover_is_replaced_in_place() {
+        use std::collections::HashMap;
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let album = root.path().join("Album");
+        let wav = album.join("track.wav");
+        write(&wav, &wav_untagged(2));
+        write(
+            &album.join("cover.png"),
+            &solid_png(16, 16, [220, 30, 30, 255]),
+        ); // A: red
+        let want = DisplaySize {
+            px: 128.0,
+            scale: 1.0,
+        }; // Thumb tier -> disk-cached
+
+        let b1 = Library::scan_many_incremental(
+            &[root.path().to_path_buf()],
+            &[],
+            1,
+            &AtomicUsize::new(1),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let track1 = (0..64u32)
+            .find(|&id| b1.library.path_of(id).as_deref() == Some(wav.as_path()))
+            .expect("scanned track");
+        let req1 = MediaRequest::TrackCover(track1);
+        let store1 = store_with_lib(b1.library, cache.path(), custom.path());
+        let _ = store1.get(req1.clone(), want);
+        let a = drive(&store1, &req1)
+            .full
+            .expect("cover A decoded + cached");
+        assert!(
+            a.rgba[0] > a.rgba[2],
+            "cover A is red-dominant (rgba {:?})",
+            &a.rgba[0..4]
+        );
+
+        // Replace the cover IN PLACE (same name, new bytes + a new size), then warm-rescan reusing
+        // the prior ScanCache (the real app's incremental path).
+        write(
+            &album.join("cover.png"),
+            &solid_png(24, 24, [30, 30, 220, 255]),
+        ); // B: blue
+        let b2 = Library::scan_many_incremental(
+            &[root.path().to_path_buf()],
+            &b1.caches,
+            1,
+            &AtomicUsize::new(1),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let track2 = (0..64u32)
+            .find(|&id| b2.library.path_of(id).as_deref() == Some(wav.as_path()))
+            .expect("rescanned track");
+        let req2 = MediaRequest::TrackCover(track2);
+        let store2 = store_with_lib(b2.library, cache.path(), custom.path()); // SAME disk cache dir
+        let _ = store2.get(req2.clone(), want);
+        let b = drive(&store2, &req2).full.expect("cover B decoded");
+        assert!(
+            b.rgba[2] > b.rgba[0],
+            "after an in-place cover swap + warm rescan, the NEW (blue) cover is served, not the \
+             stale red thumb from the shared disk cache (rgba {:?})",
+            &b.rgba[0..4]
+        );
+    }
+
     /// Fix D: the album's image-side stamp tracks the cover's IDENTITY, so an
     /// in-place `cover.jpg` replacement (new size, or just a new mtime) that a
     /// rescan records moves the stamp: the signal the stable audio key cannot
