@@ -62,6 +62,19 @@ where
         self.engine.provide(handle, decoder)
     }
 
+    /// [`provide`](Self::provide) with this track's own ReplayGain (dB), so a gapless
+    /// swap plays the new track's first block at the right gain instead of inheriting
+    /// the outgoing track's deck-wide gain for a block (see
+    /// [`Engine::provide_with_gain`]). The gain travels with the deck slot.
+    pub fn provide_with_gain(
+        &mut self,
+        handle: C::Handle,
+        decoder: D,
+        gain_db: f32,
+    ) -> Result<Provided, DeckError> {
+        self.engine.provide_with_gain(handle, decoder, gain_db)
+    }
+
     /// The off-thread open of `handle` FAILED: clear its pending-open latch so
     /// the driver can request the next track (see [`Engine::abandon_open`]).
     pub fn abandon_open(&mut self, handle: C::Handle) {
@@ -595,6 +608,25 @@ mod tests {
             swapped_to,
             Some(2),
             "Play Next winner plays next, gaplessly"
+        );
+    }
+
+    #[test]
+    fn provide_with_gain_installs_the_tracks_own_gain() {
+        let mut p = player(0);
+        p.set_source(SliceContext::new(vec![0u32]), 0);
+        // Install the current track WITH its gain; the deck must hold that gain rather
+        // than a default, so the first block plays at the right level (the gapless-seam
+        // fix forwards this from the -ng pump at provide-time).
+        while let Some(id) = p.poll_open() {
+            p.provide_with_gain(id, decoder_for(id), -6.0).unwrap();
+        }
+        p.pump().unwrap();
+        assert_eq!(p.current(), Some(0));
+        assert!(
+            (p.deck().replay_gain_db() - (-6.0)).abs() < 1e-6,
+            "provide_with_gain installs the track's own gain at the deck, got {}",
+            p.deck().replay_gain_db()
         );
     }
 
