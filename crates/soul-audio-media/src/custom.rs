@@ -96,9 +96,21 @@ fn slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// The file stem an artist's avatar is stored under.
+/// The file stem an artist's avatar is stored under. An ASCII-alphanumeric name
+/// keeps its readable `slug`, so avatars written by earlier versions are still
+/// found in place. A name with NO ASCII alphanumerics (CJK, Cyrillic, Greek,
+/// Arabic, or punctuation-only like `!!!`) slugs to the empty string, which
+/// would collapse EVERY such artist onto one shared `artist-` file: a later
+/// `set_artist` would delete the earlier artist's avatar and `artist_path`
+/// would return the wrong cover. Fall back to a stable hash of the full name so
+/// each keeps its own slot (two distinct names never share, for any script).
 fn artist_stem(name: &str) -> String {
-    format!("artist-{}", slug(name))
+    let s = slug(name);
+    if s.is_empty() {
+        format!("artist-{:016x}", fnv1a64(name))
+    } else {
+        format!("artist-{s}")
+    }
 }
 
 /// FNV-1a 64-bit hash of `s`, byte-identical to the app's `album_identity_key`
@@ -455,6 +467,53 @@ mod tests {
             .expect("album cover path resolves");
         assert!(path.exists(), "the stored file exists under the store root");
         assert!(path.starts_with(root.path()));
+    }
+
+    #[test]
+    fn distinct_non_ascii_artists_do_not_share_one_avatar_slot() {
+        // REGRESSION: a name with no ASCII alphanumerics slugged to "" (stem
+        // "artist-"), so every CJK / Cyrillic / punctuation-only artist shared a
+        // single file: setting the second DELETED the first and `artist_path`
+        // returned the wrong cover. Each distinct name must keep its own slot.
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut store = CustomStore::open(root.path().to_path_buf());
+
+        let sakamoto = "坂本龍一";
+        let hisaishi = "久石譲";
+        assert_ne!(
+            artist_stem(sakamoto),
+            artist_stem(hisaishi),
+            "two non-ASCII names must not collapse to the same stem"
+        );
+        assert_ne!(
+            artist_stem(sakamoto),
+            "artist-",
+            "a non-ASCII name no longer degenerates to the bare `artist-` stem"
+        );
+
+        let src_a = write_src(src_dir.path(), "a.jpg");
+        let src_b = write_src(src_dir.path(), "b.png");
+        assert!(store.set_artist(sakamoto, &src_a));
+        assert!(store.set_artist(hisaishi, &src_b));
+
+        let pa = store
+            .artist_path(sakamoto)
+            .expect("first artist kept its avatar");
+        let pb = store
+            .artist_path(hisaishi)
+            .expect("second artist has its own avatar");
+        assert_ne!(pa, pb, "the two artists resolve to different files");
+        assert!(pa.exists(), "setting the second did NOT delete the first");
+        assert!(pb.exists());
+
+        // Clearing one leaves the other intact.
+        store.clear_artist(hisaishi);
+        assert!(store.artist_path(hisaishi).is_none());
+        assert!(
+            store.artist_path(sakamoto).is_some_and(|p| p.exists()),
+            "clearing one non-ASCII artist must not clear the other"
+        );
     }
 
     #[test]

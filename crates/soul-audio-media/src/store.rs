@@ -61,6 +61,7 @@ use std::hash::{Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use soul_audio_catalog::{Catalog, SideKind};
 use soul_audio_library::Library;
@@ -86,6 +87,12 @@ const BUCKETS: [u32; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 /// KiB of decoded RGBA; 16 MiB holds several thousand, plenty for a visible grid, and they rebuild
 /// from the hash on demand if evicted.
 const PLACEHOLDER_BUDGET: usize = 16 * 1024 * 1024;
+
+/// How long a FAILED remote fetch stays negatively cached before a later `get`
+/// re-tries it (Fix F). Long enough that a cover whose host is genuinely down
+/// is not re-requested every frame, short enough that recovery from a transient
+/// blip feels live. Local failures ignore this (they are permanent).
+const REMOTE_RETRY_TTL: Duration = Duration::from_secs(30);
 
 /// How a caller configures a [`MediaStore`]: where the two on-disk stores live,
 /// the decoded-image memory budget, and the decode-pool width. The two dirs are
@@ -148,7 +155,12 @@ pub struct MediaStore {
     pool: PoolHandle,
     mem: RefCell<ByteLru<CacheKey>>,
     inflight: RefCell<HashSet<CacheKey>>,
-    failed: RefCell<HashSet<CacheKey>>,
+    /// Negatively-cached decodes. `None` = a permanent failure (a genuinely
+    /// missing or undecodable LOCAL file: retrying it every frame would hammer
+    /// the disk for nothing). `Some(deadline)` = a REMOTE fetch that failed; it
+    /// is retried once the deadline passes, so one network blip does not blacklist
+    /// a cover for the whole session (Fix F). Cleared by [`forget`](Self::forget).
+    failed: RefCell<HashMap<CacheKey, Option<Instant>>>,
     /// Byte-BOUNDED (not an unbounded map): each placeholder is a tiny decoded ThumbHash RGBA,
     /// but browsing a 1M-album grid would otherwise accumulate one per distinct slot forever.
     /// They are cheap to rebuild from the hash, so evicting the LRU under a small budget is free.
@@ -173,7 +185,7 @@ impl MediaStore {
             pool: PoolHandle::new(cfg.workers.max(1)),
             mem: RefCell::new(ByteLru::new(cfg.mem_budget.max(1))),
             inflight: RefCell::new(HashSet::new()),
-            failed: RefCell::new(HashSet::new()),
+            failed: RefCell::new(HashMap::new()),
             placeholders: RefCell::new(ByteLru::new(PLACEHOLDER_BUDGET)),
             stamps: RefCell::new(HashMap::new()),
         }
@@ -241,7 +253,7 @@ impl MediaStore {
                 }
             }
         }
-        if !self.failed.borrow().contains(&ck) && self.inflight.borrow_mut().insert(ck.clone()) {
+        if !self.is_negatively_cached(&ck) && self.inflight.borrow_mut().insert(ck.clone()) {
             self.schedule(ck.clone(), size, content, disk_key);
         }
         MediaFrame {
@@ -304,6 +316,53 @@ impl MediaStore {
         let s = self.stamp_for(req);
         self.stamps.borrow_mut().insert(req.clone(), s);
         s
+    }
+
+    /// Whether `ck` is currently negatively cached, so [`resolve`](Self::resolve)
+    /// must NOT re-schedule it. A permanent (`None`) failure always is. A remote
+    /// failure with a deadline is, until the deadline passes; an expired one is
+    /// swept here and allowed to retry (Fix F). Caller-thread only.
+    fn is_negatively_cached(&self, ck: &CacheKey) -> bool {
+        let entry = self.failed.borrow().get(ck).copied();
+        match entry {
+            None => false,
+            Some(None) => true,
+            Some(Some(deadline)) => {
+                if Instant::now() < deadline {
+                    true
+                } else {
+                    self.failed.borrow_mut().remove(ck);
+                    false
+                }
+            }
+        }
+    }
+
+    /// The negative-cache deadline to record for a FAILED `req`: `Some(now + TTL)`
+    /// for a remote fetch (retry after the blip), `None` for a local failure
+    /// (permanent). See [`REMOTE_RETRY_TTL`] and [`is_remote_request`](Self::is_remote_request).
+    fn remote_retry_deadline(&self, req: &MediaRequest) -> Option<Instant> {
+        self.is_remote_request(req)
+            .then(|| Instant::now() + REMOTE_RETRY_TTL)
+    }
+
+    /// Whether `req` is served by a REMOTE host (so a failure is transient and
+    /// worth retrying): an `AlbumCover` or `Scan` whose album is NOT present in
+    /// the local library. A `TrackCover`, `ArtistAvatar`, `Custom`, `Generated`,
+    /// or a LOCAL album/scan is always local, so its failure is permanent.
+    fn is_remote_request(&self, req: &MediaRequest) -> bool {
+        match req {
+            MediaRequest::AlbumCover {
+                source_uid,
+                album_uid,
+            }
+            | MediaRequest::Scan {
+                source_uid,
+                album_uid,
+                ..
+            } => self.lib.album_id_for(*source_uid, *album_uid).is_none(),
+            _ => false,
+        }
     }
 
     /// The content stamp that keys the disk cache per request variant. The rule
@@ -542,7 +601,8 @@ impl MediaStore {
         }
         match ready {
             Ready::Failed => {
-                self.failed.borrow_mut().insert(ck.clone());
+                let deadline = self.remote_retry_deadline(&ck.0);
+                self.failed.borrow_mut().insert(ck.clone(), deadline);
                 MediaFrame {
                     full: None,
                     placeholder: self.cached_placeholder(&ck),
@@ -1285,6 +1345,92 @@ mod tests {
             AUDIO_KEY_B,
             "the audio key itself did NOT move: the re-key came from the file signal"
         );
+    }
+
+    /// Fix F: a request is classified remote (worth a retry on failure) iff it is
+    /// an album/scan absent from the local library; everything local is not.
+    #[test]
+    fn remote_requests_are_classified_by_locality() {
+        let r = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let cu = tempfile::tempdir().unwrap();
+        let store = store_over(r.path(), c.path(), cu.path());
+        let local = track_id(&store.lib, UID_A);
+        assert!(!store.is_remote_request(&MediaRequest::AlbumCover {
+            source_uid: SRC,
+            album_uid: UID_A,
+        }));
+        assert!(!store.is_remote_request(&MediaRequest::TrackCover(local)));
+        assert!(!store.is_remote_request(&MediaRequest::Generated(1)));
+        assert!(store.is_remote_request(&MediaRequest::AlbumCover {
+            source_uid: SRC,
+            album_uid: 9999,
+        }));
+        assert!(store.is_remote_request(&MediaRequest::Scan {
+            source_uid: SRC,
+            album_uid: 9999,
+            index: 0,
+        }));
+    }
+
+    /// Fix F: a LOCAL failure is permanently negatively cached (a missing file
+    /// must not be re-decoded every frame), but a REMOTE failure carries a
+    /// deadline and is retried once it passes (one blip must not blacklist a
+    /// cover for the whole session). The expired entry is swept on the check.
+    #[test]
+    fn a_local_failure_is_permanent_but_an_expired_remote_one_retries() {
+        let r = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let cu = tempfile::tempdir().unwrap();
+        let store = store_over(r.path(), c.path(), cu.path());
+
+        let local = (MediaRequest::TrackCover(7), Tier::Thumb, 256u32);
+        let remote_live = (
+            MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: 9999,
+            },
+            Tier::Thumb,
+            256u32,
+        );
+        let remote_expired = (
+            MediaRequest::AlbumCover {
+                source_uid: SRC,
+                album_uid: 8888,
+            },
+            Tier::Thumb,
+            256u32,
+        );
+        store.failed.borrow_mut().insert(local.clone(), None);
+        store.failed.borrow_mut().insert(
+            remote_live.clone(),
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        // A deadline of `now` reads as already due on the next `Instant::now()`
+        // (monotonic, non-decreasing), so no sleep is needed to exercise expiry.
+        store
+            .failed
+            .borrow_mut()
+            .insert(remote_expired.clone(), Some(Instant::now()));
+
+        assert!(
+            store.is_negatively_cached(&local),
+            "a local failure stays permanently cached"
+        );
+        assert!(
+            store.is_negatively_cached(&remote_live),
+            "a live remote deadline blocks a retry"
+        );
+        assert!(
+            !store.is_negatively_cached(&remote_expired),
+            "an expired remote deadline allows a retry"
+        );
+        assert!(
+            !store.failed.borrow().contains_key(&remote_expired),
+            "the expired entry is swept so the retry can proceed"
+        );
+        assert!(store.failed.borrow().contains_key(&local));
+        assert!(store.failed.borrow().contains_key(&remote_live));
     }
 
     fn store_over(root: &Path, cache: &Path, custom: &Path) -> MediaStore {

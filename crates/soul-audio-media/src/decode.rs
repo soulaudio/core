@@ -310,7 +310,12 @@ pub(crate) fn downscale_rgba(w: u32, h: u32, rgba: Vec<u8>, max_px: u32) -> (u32
         return (w, h, rgba);
     }
     let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
-        return (w, h, Vec::new());
+        // The buffer length disagreed with `w*h*4`: return a consistently EMPTY
+        // image (`0, 0`) rather than nonzero dims with no pixels, which a
+        // consumer trusting `rgba.len() == w*h*4` (a GPU upload, pixel indexing)
+        // would read out of bounds. Unreachable from the current callers (each
+        // passes a `w*h*4` buffer); a defensive invariant, not a live path.
+        return (0, 0, Vec::new());
     };
     let scale = max_px as f32 / longest as f32;
     let (nw, nh) = (
@@ -343,6 +348,15 @@ pub fn decode_local_image(path: &Path, max_px: u32) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_rgba_returns_an_empty_image_on_a_buffer_mismatch() {
+        // A buffer whose length disagrees with w*h*4 must yield a CONSISTENTLY
+        // empty image (0, 0, []), never nonzero dims with no pixels.
+        let (w, h, rgba) = downscale_rgba(10, 10, vec![1, 2, 3, 4], 4);
+        assert_eq!((w, h), (0, 0));
+        assert!(rgba.is_empty());
+    }
 
     #[test]
     fn decode_any_rgba_decodes_a_tiny_png() {

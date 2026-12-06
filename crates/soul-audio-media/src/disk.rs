@@ -215,8 +215,25 @@ fn encode_jpeg(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Decode stored JPEG bytes back to opaque RGBA (alpha restored as 255).
+/// Decode stored JPEG bytes back to opaque RGBA (alpha restored as 255). Bounds
+/// a corrupt or hostile entry the same way [`crate::decode`] bounds source art:
+/// refuse an oversize buffer, then peek the DECLARED dimensions and reject a
+/// decompression bomb BEFORE `to_rgba8` allocates `w*h*4` (an allocation abort
+/// is uncatchable). A real cache entry is a tiny self-produced downscale, so a
+/// legitimate thumb is never rejected.
 fn decode_jpeg_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() as u64 > crate::decode::MAX_DECODE_BYTES {
+        return None;
+    }
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    if let Some((w, h)) = dims
+        && crate::decode::exceeds_pixel_budget(u64::from(w), u64::from(h))
+    {
+        return None;
+    }
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
     let rgba = img.to_rgba8();
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
@@ -235,6 +252,21 @@ mod tests {
             .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
             .sum();
         sum as f64 / a.len() as f64
+    }
+
+    #[test]
+    fn decode_jpeg_rgba_refuses_an_oversize_buffer_without_decoding() {
+        // A buffer past the decode byte cap is rejected up front (the bomb gate),
+        // not handed to the decoder. Garbage of a sane size is a clean miss too.
+        let too_big = vec![0u8; (crate::decode::MAX_DECODE_BYTES + 1) as usize];
+        assert!(
+            decode_jpeg_rgba(&too_big).is_none(),
+            "oversize buffer rejected"
+        );
+        assert!(
+            decode_jpeg_rgba(b"not a jpeg").is_none(),
+            "garbage is a miss"
+        );
     }
 
     #[test]
