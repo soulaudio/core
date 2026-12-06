@@ -60,6 +60,12 @@ where
         self.engine.provide(handle, decoder)
     }
 
+    /// The off-thread open of `handle` FAILED: clear its pending-open latch so
+    /// the driver can request the next track (see [`Engine::abandon_open`]).
+    pub fn abandon_open(&mut self, handle: C::Handle) {
+        self.engine.abandon_open(handle);
+    }
+
     /// Produce one block of audio.
     pub fn pump(&mut self) -> Result<Progress, DeckError> {
         self.engine.pump()
