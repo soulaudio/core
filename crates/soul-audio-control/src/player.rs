@@ -19,13 +19,15 @@ where
     Hist: QueueBuf<(C::Handle, usize)>,
 {
     engine: Engine<K, D, Queue<C, Up, Hist>, PRELOAD>,
-    /// If the current track is past this many per-channel frames, `prev` restarts
+    /// If the current track is past this many **milliseconds**, `prev` restarts
     /// it instead of stepping back (the ~3-second rule).
     ///
-    /// Unit is per-channel **frames**, not seconds/milliseconds. A caller wanting
-    /// "~3 s" must convert using a representative sample rate — the true
-    /// wall-clock threshold is rate-dependent across a mixed-rate library.
-    prev_restart_frames: u64,
+    /// Stored as a duration (ms), not frames, so `prev` converts it to a frame
+    /// count against the CURRENT track's source rate at call time. A fixed frame
+    /// count baked at one representative rate is wrong for every track at a
+    /// different rate (e.g. a 96 kHz track on a 48 kHz device restarts after
+    /// 1.5 s, not 3), which is why this was left rate-dependent before.
+    prev_restart_ms: u64,
 }
 
 impl<K, D, C, Up, Hist, const PRELOAD: usize> Player<K, D, C, Up, Hist, PRELOAD>
@@ -37,14 +39,14 @@ where
     Hist: QueueBuf<(C::Handle, usize)>,
 {
     /// Wrap a fully-built `engine` (deck + an initial, possibly empty
-    /// `TwoLevelQueue`). `prev_restart_frames` is the prev-3s threshold.
-    pub fn new(
-        engine: Engine<K, D, Queue<C, Up, Hist>, PRELOAD>,
-        prev_restart_frames: u64,
-    ) -> Self {
+    /// `TwoLevelQueue`). `prev_restart_ms` is the prev-restart threshold in
+    /// MILLISECONDS (the ~3 s rule is `3000`); `prev` converts it to frames at
+    /// the current track's source rate, so it is correct across a mixed-rate
+    /// library.
+    pub fn new(engine: Engine<K, D, Queue<C, Up, Hist>, PRELOAD>, prev_restart_ms: u64) -> Self {
         Self {
             engine,
-            prev_restart_frames,
+            prev_restart_ms,
         }
     }
 
@@ -135,12 +137,19 @@ where
     }
 
     /// Previous with the ~3-second rule: if the current track is past
-    /// `prev_restart_frames`, restart it; otherwise step to the previous track.
+    /// `prev_restart_ms`, restart it; otherwise step to the previous track.
+    /// The threshold is converted to frames against the CURRENT track's source
+    /// rate (the same timeline `position_frames` is in), so the wall-clock feel
+    /// is the intended ~3 s regardless of the device rate or a track whose rate
+    /// differs from it. With no current track, `sample_rate()` is 0 so the
+    /// threshold is 0 and `prev` always steps back.
     ///
     /// # Errors
     /// Propagates [`DeckError`].
     pub fn prev(&mut self) -> Result<(), DeckError> {
-        if self.engine.deck().position_frames() > self.prev_restart_frames {
+        let threshold_frames =
+            u64::from(self.engine.deck().sample_rate()).saturating_mul(self.prev_restart_ms) / 1000;
+        if self.engine.deck().position_frames() > threshold_frames {
             self.engine.seek(0)?;
             Ok(())
         } else {
@@ -350,11 +359,12 @@ pub(crate) mod testkit {
         pub value: i32,
         pub frames: u64,
         pub pos: u64,
+        pub rate: u32,
     }
     impl Decoder for ConstDecoder {
         fn stream_info(&self) -> StreamInfo {
             StreamInfo {
-                sample_rate: RATE,
+                sample_rate: self.rate,
                 channels: 1,
                 format: SampleFormat::Int { bits: 16 },
             }
@@ -401,6 +411,16 @@ pub(crate) mod testkit {
             value: (id as i32 + 1) * 100,
             frames: FRAMES,
             pos: 0,
+            rate: RATE,
+        }
+    }
+    /// A long track at an explicit source rate, for the prev-restart rate-awareness test.
+    pub fn decoder_at_rate(id: u32, rate: u32, frames: u64) -> ConstDecoder {
+        ConstDecoder {
+            value: (id as i32 + 1) * 100,
+            frames,
+            pos: 0,
+            rate,
         }
     }
     pub fn sample_of(id: u32) -> i32 {
@@ -410,8 +430,8 @@ pub(crate) mod testkit {
     pub type Ctx = SliceContext<u32, Vec<u32>>;
     pub type P = Player<MockSink, ConstDecoder, Ctx, Deque<u32, 8>, Deque<(u32, usize), 16>, 1>;
 
-    /// A player over an empty context; `prev_restart_frames = threshold`.
-    pub fn player(threshold: u64) -> P {
+    /// A player over an empty context; `prev_restart_ms = threshold_ms`.
+    pub fn player(threshold_ms: u64) -> P {
         let deck = Deck::new(
             MockSink {
                 written: Vec::new(),
@@ -419,7 +439,7 @@ pub(crate) mod testkit {
             Quality::Fast,
         );
         let queue = TwoLevelQueue::new(SliceContext::new(Vec::new()), Deque::new(), Deque::new());
-        Player::new(Engine::new(deck, queue), threshold)
+        Player::new(Engine::new(deck, queue), threshold_ms)
     }
 
     /// Service every open the player wants, opening the id's decoder.
@@ -475,7 +495,8 @@ mod tests {
 
     #[test]
     fn prev_restarts_past_threshold_else_steps_back() {
-        let mut p = player(FRAMES / 2); // threshold = mid-track
+        // Threshold 4 ms = 4 * RATE/1000 = 192 frames at 48 kHz, i.e. ~mid-track (FRAMES/2 = 200).
+        let mut p = player(4);
         p.set_source(SliceContext::new(vec![0u32, 1, 2]), 0); // start on track 0
         testkit::service(&mut p);
         // Play PAST the threshold, then prev → restart (position resets, cursor stays 1).
@@ -502,6 +523,57 @@ mod tests {
             Some(0),
             "prev under threshold steps to the previous track"
         );
+    }
+
+    /// REGRESSION (mixed-rate libraries): the prev-restart threshold is the current
+    /// track's ~3 s, converted at ITS source rate, not a frame count baked at the
+    /// device rate. With the SAME 3000 ms threshold and the SAME 200k-frame position,
+    /// a 48 kHz track is past 3 s (144k frames) so prev RESTARTS, while a 96 kHz track
+    /// is still under 3 s (288k frames) so prev STEPS BACK.
+    #[test]
+    fn prev_restart_threshold_follows_the_tracks_source_rate() {
+        // Decoders at `rate`: a SHORT track 0 (ends fast, so the deck advances to 1 and records
+        // the 0->1 history prev steps back through) and a LONG track 1 (seekable to 200k frames).
+        fn provide_all(p: &mut P, rate: u32) {
+            while let Some(id) = p.poll_open() {
+                let frames = if id == 0 { 512 } else { 400_000 };
+                p.provide(id, decoder_at_rate(id, rate, frames)).unwrap();
+            }
+        }
+        for (rate, expect_restart) in [(48_000u32, true), (96_000u32, false)] {
+            let mut p = player(3000); // the ~3 s rule
+            p.set_source(SliceContext::new(vec![0u32, 1]), 0); // start on track 0
+            provide_all(&mut p, rate);
+            // Pump until the short track 0 ends and track 1 becomes current.
+            for _ in 0..16 {
+                provide_all(&mut p, rate);
+                p.pump().unwrap();
+                if p.current() == Some(1) {
+                    break;
+                }
+            }
+            assert_eq!(
+                p.current(),
+                Some(1),
+                "track 1 is current after track 0 ends"
+            );
+            p.seek_frames(200_000).unwrap();
+            assert_eq!(p.position_frames(), 200_000);
+            p.prev().unwrap();
+            if expect_restart {
+                assert_eq!(
+                    (p.current(), p.position_frames()),
+                    (Some(1), 0),
+                    "at {rate} Hz, 200k frames is past 3 s -> restart (stay on track 1)"
+                );
+            } else {
+                assert_eq!(
+                    p.current(),
+                    Some(0),
+                    "at {rate} Hz, 200k frames is under 3 s -> step back to track 0"
+                );
+            }
+        }
     }
 
     #[test]
