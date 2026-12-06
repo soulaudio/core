@@ -236,12 +236,19 @@ fn grain(seed: u64, gx: u32, gy: u32) -> f32 {
 /// Grain amplitude (luminance, sRGB units), subtle texture, never noise.
 const GRAIN: f32 = 0.045;
 
+/// Map a pixel coordinate onto the fixed 512-unit grain grid (so every size
+/// shows the same texture), computed in 64-bit: `coord * 512` overflows u32
+/// once `px` is in the millions, and a huge `px` must never panic in debug.
+fn grain_coord(coord: u32, px: u32) -> u32 {
+    (u64::from(coord) * 512 / u64::from(px)) as u32
+}
+
 /// Render the cover for `seed` as `px × px` RGBA8 (opaque).
 #[allow(dead_code)]
 pub(crate) fn render_rgba(seed: u64, px: u32) -> Vec<u8> {
     let d = design(seed);
     let px = px.max(1);
-    let mut out = Vec::with_capacity((px * px * 4) as usize);
+    let mut out = Vec::with_capacity(px as usize * px as usize * 4);
     let inv = 1.0 / px as f32;
     for y in 0..px {
         for x in 0..px {
@@ -258,7 +265,7 @@ pub(crate) fn render_rgba(seed: u64, px: u32) -> Vec<u8> {
             }
             let rgb = to_srgb(lab);
             // Grain on a fixed 512-unit grid, so every size shows the same texture.
-            let n = grain(seed, x * 512 / px, y * 512 / px) * GRAIN;
+            let n = grain(seed, grain_coord(x, px), grain_coord(y, px)) * GRAIN;
             for c in rgb {
                 out.push(((c + n).clamp(0.0, 1.0) * 255.0).round() as u8);
             }
@@ -311,6 +318,17 @@ mod tests {
         let seed = 0xDEAD_BEEFu64;
         let rgba = render_rgba(seed, 8);
         assert_eq!(rgba.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn grain_coord_does_not_overflow_for_a_huge_px() {
+        // `coord * 512` overflows u32 once px is in the millions; the 64-bit
+        // intermediate must not panic (debug overflow checks) nor wrap.
+        assert_eq!(grain_coord(0, 1), 0);
+        assert_eq!(grain_coord(1_000_000, 2_000_000), 256); // 1e6*512/2e6
+        let big = 5_000_000u32;
+        let g = grain_coord(big - 1, big); // u32 `(big-1) * 512` would overflow
+        assert!(g < 512, "a grain coordinate stays on the 0..512 grid");
     }
 
     #[test]
