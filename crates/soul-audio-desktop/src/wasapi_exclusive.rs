@@ -424,7 +424,10 @@ fn render_thread(
         return; // caller dropped
     }
 
-    // Prefill the device buffer, start, then pace by the device event.
+    // Prefill the device buffer, start, then pace by the device event. One reusable pack
+    // buffer, owned by this thread, so the paced RT loop below never allocates (see
+    // `write_block`); the prefill sizes it to the full device buffer up front.
+    let mut scratch: Vec<u8> = Vec::new();
     if let Ok(frames) = client.get_available_space_in_frames() {
         write_block(
             &render,
@@ -436,6 +439,7 @@ fn render_thread(
             &mut cons,
             &flush,
             &volume,
+            &mut scratch,
         );
     }
     if client.start_stream().is_err() {
@@ -457,6 +461,7 @@ fn render_thread(
                 &mut cons,
                 &flush,
                 &volume,
+                &mut scratch,
             );
         }
     }
@@ -503,18 +508,25 @@ fn write_block(
     cons: &mut CpalRing,
     flush: &Arc<AtomicBool>,
     volume: &Arc<AtomicU32>,
+    buf: &mut Vec<u8>,
 ) {
     fill.begin(flush, cons);
     let n = frames as usize * channels as usize;
     let bps = store_bits / 8;
-    let mut buf = vec![0u8; n * bps];
+    // Reuse the caller's scratch buffer instead of allocating per fill: this runs on the
+    // paced render thread once per device buffer period, so a fresh `vec![..]` each call was
+    // a heap allocation inside the bit-perfect RT loop (a dropout risk). `frames` never
+    // exceeds the device buffer size, so after the first (prefill) sizing the capacity is
+    // reached and `resize` never reallocates again.
+    buf.clear();
+    buf.resize(n * bps, 0);
     for i in 0..n {
         let target = f32::from_bits(volume.load(Ordering::Relaxed));
         let s = fill.next(cons, flush, target).unwrap_or(0); // canonical-24 i32
         let off = i * bps;
         pack_sample(s, st, store_bits, &mut buf[off..off + bps]);
     }
-    let _ = render.write_to_device(&buf, None);
+    let _ = render.write_to_device(&buf[..], None);
 }
 
 #[cfg(test)]
