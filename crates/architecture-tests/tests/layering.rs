@@ -34,7 +34,8 @@ fn core_only_depends_on_allowlist() {
     for dep in normal_dep_names(core) {
         assert!(
             CORE_ALLOWLIST.contains(&dep.as_str()),
-            "soul-audio-core has a disallowed normal dependency: {dep}"
+            "ADR 0002 (docs/adr/0002-the-shared-layer-stays-dependency-lean.md): soul-audio-core \
+             has a disallowed normal dependency: {dep}"
         );
     }
 }

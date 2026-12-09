@@ -103,6 +103,7 @@ fn lrc_and_sylt_parsing_is_sealed_to_soul_audio_lyrics() {
     assert_sealed_outside(
         LYRICS_ALLOWLIST,
         LYRICS_SEALED,
-        "LRC/SYLT timestamp parsing",
+        "ADR 0004 (docs/adr/0004-each-capability-is-sealed-to-one-crate.md): LRC/SYLT timestamp \
+         parsing",
     );
 }

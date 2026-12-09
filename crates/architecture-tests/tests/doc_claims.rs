@@ -39,10 +39,10 @@ fn the_architecture_doc_states_the_current_index_format_version() {
     let want = format!("**v{}**", soul_audio_index::FORMAT_VERSION);
     assert!(
         arch.contains(&want),
-        "docs/ARCHITECTURE.md does not announce the current `.soulidx` format as \
-         {want}. It is the document that calls the `soul-audio-index` module doc \
-         canonical, so a stale version here sends someone baking cards that the \
-         reader will treat as an empty catalog."
+        "ADR 0008 (docs/adr/0008-spec-docs-are-machine-checked.md): docs/ARCHITECTURE.md does \
+         not announce the current `.soulidx` format as {want}. It is the document that calls the \
+         `soul-audio-index` module doc canonical, so a stale version here sends someone baking \
+         cards that the reader will treat as an empty catalog."
     );
 }
 

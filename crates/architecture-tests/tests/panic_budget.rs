@@ -216,7 +216,8 @@ fn production_code_adds_no_new_panicking_constructs() {
 
     assert!(
         failures.is_empty(),
-        "new panicking constructs in production code:\n{}\n\n\
+        "ADR 0007 (docs/adr/0007-dap-crates-add-no-new-panics.md): new panicking constructs in \
+         production code:\n{}\n\n\
          On the DAP a panic is a dead player mid-album. Either remove the \
          construct, or — if it genuinely expresses an invariant the types \
          cannot carry — raise that crate's number in \

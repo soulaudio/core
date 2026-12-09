@@ -143,8 +143,9 @@ fn dependencies_flow_downward_only() {
                 });
                 assert!(
                     may_depend(from, to),
-                    "ARCHITECTURE VIOLATION: {} ({from:?}) must not depend on {dep} ({to:?}). \
-                     Dependencies flow downward only (docs/ARCHITECTURE.md §3).",
+                    "ADR 0001 (docs/adr/0001-dependencies-flow-downward-only.md): {} ({from:?}) \
+                     must not depend on {dep} ({to:?}). Dependencies flow downward only \
+                     (docs/ARCHITECTURE.md §3).",
                     p.name
                 );
             } else if from == Tier::Kernel {

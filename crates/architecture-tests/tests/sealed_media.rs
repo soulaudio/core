@@ -123,8 +123,9 @@ fn image_decode_is_sealed_to_the_media_crates() {
     assert_sealed_outside(
         DECODE_ALLOWLIST,
         DECODE_SEALED,
-        "arbitrary-bytes image decode (image::load_from_memory / image::ImageReader / \
-         jxl::api::JxlDecoder) -- decode via soul_audio_media::MediaStore, never a raw decoder",
+        "ADR 0004 (docs/adr/0004-each-capability-is-sealed-to-one-crate.md): arbitrary-bytes \
+         image decode (image::load_from_memory / image::ImageReader / jxl::api::JxlDecoder) -- \
+         decode via soul_audio_media::MediaStore, never a raw decoder",
     );
 }
 

@@ -169,6 +169,14 @@ no-alloc and maps onto paged/range reads).
 Invariant → test. All in `crates/architecture-tests/` + the `xtask` embedded
 gate. Adding a crate or a dep that violates these fails CI.
 
+Each settled decision also has a decision record under [docs/adr/](adr/), and
+every architecture test cites its `ADR NNNN` in its failure message so a
+breakage points straight at the rationale. The meta-test
+`every_adr_is_backed_and_every_citation_resolves`
+(`crates/architecture-tests/tests/adr.rs`) keeps the two in lockstep: it fails on
+a dangling citation, an Accepted ADR whose named test is missing, or an Accepted
+ADR no test cites back.
+
 | Invariant (from §2/§3) | Enforced by |
 | --- | --- |
 | T0/T1 build `no_std` for the DAP | `cargo build --target thumbv7em-none-eabihf --no-default-features` (xtask gate) |

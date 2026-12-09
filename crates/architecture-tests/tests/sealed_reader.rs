@@ -100,8 +100,8 @@ fn raw_reader_construction_is_sealed_to_the_sanctioned_crates() {
 
     assert!(
         violations.is_empty(),
-        "raw reader construction found outside the sanctioned crates \
-         {READER_CONSTRUCTION_ALLOWLIST:?}:\n{}\n\n\
+        "ADR 0004 (docs/adr/0004-each-capability-is-sealed-to-one-crate.md): raw reader \
+         construction found outside the sanctioned crates {READER_CONSTRUCTION_ALLOWLIST:?}:\n{}\n\n\
          construct readers via soul_audio_repository::Repository::open / \
          soul_audio_library, never a raw IndexReader::new/CachedSource::new",
         violations.join("\n")
