@@ -56,28 +56,27 @@ pub struct CpalSink {
 /// headphone jack, AirPods / Bluetooth and USB DACs are separate CoreAudio devices that
 /// **disappear** on unplug — so a write fails with [`SinkError::Closed`] and the player
 /// pauses (Apple Music behaviour) instead of the default-output stream silently moving
-/// to the laptop speakers. Elsewhere: always alive (cpal's error callback is the only
-/// signal there).
+/// to the laptop speakers. Elsewhere (and as a backstop on macOS) the cpal stream error
+/// callback flags loss into `errored` (see [`error_flag`](Self::error_flag)).
 struct DeviceAlive {
     #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
     listener: Option<Box<coreaudio::audio_unit::macos_helpers::AliveListener>>,
+    /// Set by the cpal stream error callback (see [`CpalSink::build`]) when the stream
+    /// faults: the device was invalidated by a sample-rate change, unplugged, or lost. On
+    /// Windows/Linux shared mode this is the ONLY device-loss signal; on macOS it backstops
+    /// the CoreAudio liveness listener. Once set, [`gone`](Self::gone) stays `true`, so the
+    /// blocking producer unwedges with [`SinkError::Closed`] and the pump re-opens the device.
+    errored: Arc<AtomicBool>,
 }
 
 impl DeviceAlive {
-    /// No watch (always alive) — the state before a constructor knows the device.
-    fn unwatched() -> Self {
-        Self {
-            #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
-            listener: None,
-        }
-    }
-
     /// Watch the device cpal names `name` (the system default when `None`).
     #[cfg_attr(
         not(all(target_os = "macos", feature = "coreaudio-exclusive")),
         allow(unused_variables)
     )]
     fn watch(name: Option<&str>) -> Self {
+        let errored = Arc::new(AtomicBool::new(false));
         #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
         {
             use coreaudio::audio_unit::macos_helpers as hal;
@@ -90,15 +89,24 @@ impl DeviceAlive {
                 let mut l = Box::new(hal::AliveListener::new(id));
                 l.register().ok().map(|_| l)
             });
-            Self { listener }
+            Self { listener, errored }
         }
         #[cfg(not(all(target_os = "macos", feature = "coreaudio-exclusive")))]
         {
-            Self {}
+            Self { errored }
         }
     }
 
+    /// A handle the cpal stream error callback stores `true` into on a stream fault, so a
+    /// lost device becomes visible to [`gone`](Self::gone) on every platform.
+    fn error_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.errored)
+    }
+
     fn gone(&self) -> bool {
+        if self.errored.load(Ordering::Relaxed) {
+            return true;
+        }
         #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
         {
             self.listener.as_ref().is_some_and(|l| !l.is_alive())
@@ -117,9 +125,7 @@ impl CpalSink {
         let device = cpal::default_host()
             .default_output_device()
             .context("no default output device")?;
-        let mut sink = Self::build(device)?;
-        sink.alive = DeviceAlive::watch(None);
-        Ok(sink)
+        Self::build(device, None)
     }
 
     /// Open a specific output device by name (one of [`output_device_names`]).
@@ -133,9 +139,8 @@ impl CpalSink {
         if let Some((_, device)) = cached_output_devices(false)
             .into_iter()
             .find(|(n, _)| n == name)
-            && let Ok(mut sink) = Self::build(device)
+            && let Ok(sink) = Self::build(device, Some(name))
         {
-            sink.alive = DeviceAlive::watch(Some(name));
             return Ok(sink);
         }
         let device = cached_output_devices(true)
@@ -143,14 +148,12 @@ impl CpalSink {
             .find(|(n, _)| n == name)
             .map(|(_, d)| d)
             .with_context(|| format!("no output device named {name:?}"))?;
-        let mut sink = Self::build(device)?;
-        sink.alive = DeviceAlive::watch(Some(name));
-        Ok(sink)
+        Self::build(device, Some(name))
     }
 
     /// Build a sink on an already-selected device. Input is always canonical
     /// 24-bit PCM (the deck normalizes every track to it).
-    fn build(device: cpal::Device) -> Result<Self> {
+    fn build(device: cpal::Device, name: Option<&str>) -> Result<Self> {
         let supported = device
             .default_output_config()
             .context("querying default output config")?;
@@ -179,7 +182,12 @@ impl CpalSink {
         let cap = (rate as usize * channels as usize * BUFFER_MS) / 1000;
         let (prod, cons) = HeapRb::<i32>::new(cap).split();
         let mut cons = CpalRing(cons);
-        let err_fn = |e| eprintln!("cpal stream error: {e}");
+        // Watch the device for loss, and hand the cpal error callback a flag to raise when
+        // the stream faults (a sample-rate change invalidates it, an unplug, a disconnect):
+        // that makes `alive.gone()` true, so the blocking producer returns `Closed` and the
+        // pump's device-lost recovery re-opens at the new rate instead of wedging forever.
+        let alive = DeviceAlive::watch(name);
+        let err_flag = alive.error_flag();
 
         let flush = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
@@ -220,7 +228,13 @@ impl CpalSink {
                                 data,
                             );
                         },
-                        err_fn,
+                        {
+                            let err_flag = Arc::clone(&err_flag);
+                            move |e| {
+                                eprintln!("cpal stream error: {e}");
+                                err_flag.store(true, Ordering::Relaxed);
+                            }
+                        },
                         None,
                     )
                     .context("building f32 output stream")?
@@ -240,7 +254,13 @@ impl CpalSink {
                                 data,
                             );
                         },
-                        err_fn,
+                        {
+                            let err_flag = Arc::clone(&err_flag);
+                            move |e| {
+                                eprintln!("cpal stream error: {e}");
+                                err_flag.store(true, Ordering::Relaxed);
+                            }
+                        },
                         None,
                     )
                     .context("building i16 output stream")?
@@ -256,7 +276,7 @@ impl CpalSink {
             rate,
             channels,
             format,
-            alive: DeviceAlive::unwatched(), // the constructors install the real watch
+            alive,
         })
     }
 }
@@ -396,5 +416,23 @@ impl Sink for CpalSink {
         }
         self.volume
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fix for the Windows shared-mode device-loss freeze: the flag the cpal error
+    /// callback raises makes `gone()` true, so the blocking producer returns `Closed` and
+    /// the pump's device-lost recovery kicks in instead of wedging forever. `watch(None)`
+    /// touches no real device on a headless runner (no default device, so no listener),
+    /// and the error flag short-circuits `gone()` regardless, so this stays device-free.
+    #[test]
+    fn device_alive_gone_tracks_the_stream_error_flag() {
+        let alive = DeviceAlive::watch(None);
+        assert!(!alive.gone(), "a fresh stream is alive");
+        alive.error_flag().store(true, Ordering::Relaxed);
+        assert!(alive.gone(), "a flagged stream error marks the device gone");
     }
 }
