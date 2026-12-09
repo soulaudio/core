@@ -63,7 +63,11 @@ fn core_io_does_not_allocate() {
 
     let after = ALLOCS.with(Cell::get);
 
-    assert_eq!(before, after, "soul-audio-core io plumbing allocated");
+    assert_eq!(
+        before, after,
+        "ADR 0003 (docs/adr/0003-the-reader-path-never-allocates.md): soul-audio-core io plumbing \
+         allocated"
+    );
 }
 
 /// The `.soulidx` READER path must not allocate — it reads records/strings into

@@ -76,8 +76,9 @@ fn assert_bit_identical(expected: &[f32], actual: &[f32], what: &str) {
     for (i, (e, a)) in expected.iter().zip(actual).enumerate() {
         assert!(
             e.to_bits() == a.to_bits(),
-            "{what}: sample {i} changed: {e} ({:#010x}) -> {a} ({:#010x}). A bypassed stage must \
-             be a true identity, not an approximation — see this file's header.",
+            "ADR 0005 (docs/adr/0005-a-bypassed-stage-is-bit-exact-identity.md): {what}: sample \
+             {i} changed: {e} ({:#010x}) -> {a} ({:#010x}). A bypassed stage must be a true \
+             identity, not an approximation.",
             e.to_bits(),
             a.to_bits()
         );

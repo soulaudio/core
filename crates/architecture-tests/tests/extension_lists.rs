@@ -133,7 +133,8 @@ fn every_fixture_format_is_scannable() {
 
     assert!(
         failures.is_empty(),
-        "extension list(s) have drifted from the formats this workspace decodes:\n{}",
+        "ADR 0006 (docs/adr/0006-the-format-decider-accepts-every-decoded-format.md): extension \
+         list(s) have drifted from the formats this workspace decodes:\n{}",
         failures.join("\n")
     );
 }
