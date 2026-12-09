@@ -12,4 +12,4 @@ workspace = true
 
 [dependencies]
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1.0"

@@ -33,7 +33,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 # strict-UTF-8 attempt is backed by a sniff (chardetng) + decode (encoding_rs)
 # fallback for Windows-1252/Latin-1/Shift-JIS cue sheets.
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1.0"
 
 [dev-dependencies]
 # Round-trips the persisted identity through a real wire format (serde tests).
