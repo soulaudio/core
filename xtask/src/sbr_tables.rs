@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/aac/sbr/tables.rs` — every
+//! Generates `crates/core/src/formats/aac/sbr/tables.rs` — every
 //! transcendental/const table the SBR (Spectral Band Replication) decoder
 //! needs: the shared 640-tap QMF prototype filter, the 32×64 analysis and
 //! 128×64 synthesis QMF modulation cos/sin tables, the 512-entry pseudo-random
@@ -44,7 +44,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/aac/sbr/tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/aac/sbr/tables.rs";
 
 /// The 640-tap QMF prototype filter (`qmf_c` / `sbr_qmf_window_us`), ISO
 /// Table 4.A.87, transcribed VERBATIM from `sbr-reference-verbatim.md` §1 —

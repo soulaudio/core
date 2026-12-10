@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/aac/ps/tables.rs` — every
+//! Generates `crates/core/src/formats/aac/ps/tables.rs` — every
 //! transcendental/const table the Parametric Stereo (PS) decoder needs, so
 //! no downstream PS task (2-8) ever calls `libm` at runtime: the 10 faad2
 //! Huffman decode trees (§3/V1), IID/ICC dequant + mixing-angle tables
@@ -75,7 +75,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/aac/ps/tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/aac/ps/tables.rs";
 
 // =======================================================================
 // V1-V5 verbatim data (see module doc for provenance).

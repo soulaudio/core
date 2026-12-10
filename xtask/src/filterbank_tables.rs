@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/aac/filterbank_tables.rs` —
+//! Generates `crates/core/src/formats/aac/filterbank_tables.rs` —
 //! the AAC-LC filterbank's precomputed trig tables: the radix-2 FFT twiddles,
 //! the IMDCT pre/post twiddles (long N=2048 / short N=256), and the sine + KBD
 //! analysis/synthesis window halves (long + short). Run via
@@ -27,7 +27,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/aac/filterbank_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/aac/filterbank_tables.rs";
 
 /// Base size of the shared FFT twiddle table (largest FFT is N/4 = 512).
 const FFT_TW_N: usize = 512;

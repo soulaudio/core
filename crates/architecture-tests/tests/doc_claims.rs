@@ -51,7 +51,7 @@ fn the_architecture_doc_states_the_current_index_format_version() {
 #[test]
 fn the_architecture_doc_points_at_a_spec_that_exists() {
     let arch = read("docs/ARCHITECTURE.md");
-    let pointer = "crates/soul-audio-index/src/lib.rs";
+    let pointer = "crates/index/src/lib.rs";
     assert!(
         arch.contains(pointer),
         "docs/ARCHITECTURE.md no longer names {pointer} as the canonical layout"
@@ -119,7 +119,7 @@ fn every_container_open_handles_is_in_the_readme_table() {
     // Format { … }` block in `model.rs` — my first draft read `probe.rs`,
     // where the enum is *not* defined, so this loop asserted nothing at all.
     // The variant-count floor below is what would have caught that.
-    let model = read("crates/soul-audio-core/src/model.rs");
+    let model = read("crates/core/src/model.rs");
     let body = model
         .split_once("pub enum Format {")
         .expect("`pub enum Format` moved — update this gate")

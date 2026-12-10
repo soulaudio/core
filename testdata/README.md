@@ -66,7 +66,7 @@ exercises the hard codec paths. These demanding signals do.
 | `tone.dff`  | DSD64 (Philips DSDIFF, raw) — MSB-first/interleaved DFF + `DIIN` tags |
 | `dst-slice.dff` | DST (arithmetic-coded lossless DSD) — the FFmpeg FATE slice (real music, not a tone). Full-pipeline regression-locked; DST *correctness* is in `formats/dst.rs`'s arithmetic encode↔decode unit tests (no DST encoder / ffmpeg can't decode it → no external conformance ref) |
 | `tagged.flac` | native FLAC with ID3-style tags (title/artist/album) — used by the library-scan `Some(tag)` test |
-| `rva2-only.mp3` | `tone.mp3` with an ID3v2.4 tag whose only loudness frames are `RVA2` (track −7.89 dB + 16-bit peak, album −8.52 dB) and **no** `TXXX replaygain_*` — what mp3gain's ID3v2 mode / mutagen-based taggers leave. Read through `read_owned` and cross-checked against lofty's independent RVA2 parse (`crates/soul-audio-tags/tests/replaygain.rs`) |
+| `rva2-only.mp3` | `tone.mp3` with an ID3v2.4 tag whose only loudness frames are `RVA2` (track −7.89 dB + 16-bit peak, album −8.52 dB) and **no** `TXXX replaygain_*` — what mp3gain's ID3v2 mode / mutagen-based taggers leave. Read through `read_owned` and cross-checked against lofty's independent RVA2 parse (`crates/tags/tests/replaygain.rs`) |
 
 DSD is 1-bit at 2.8 MHz, so `tone.dsf` is deliberately shorter (0.5 s) to keep
 it small. The CLI decimates it to multi-bit PCM (DSD64 → 352.8 kHz) and the deck
@@ -112,7 +112,7 @@ gapless WAV→FLAC queue. This is the one check tests can't make — that it act
 
 ## Automated checks
 
-`crates/soul-audio-cli/tests/e2e.rs` decodes these through the CLI and asserts
+`crates/cli/tests/e2e.rs` decodes these through the CLI and asserts
 FLAC, Ogg-FLAC, and ALAC are **bit-exact vs `tone.wav`** (lossless), MP3 decodes
 to plausible audio, and a real FLAC renders through the full pipeline. The
 signal-analysis tests there additionally verify pitch/level/cleanliness and
@@ -122,10 +122,10 @@ channel routing on rendered output (including a rendered ALAC pass). AAC-LC
 the encoder's priming delay — not bit-exact equality or a tight SFDR bar.
 
 Native FLAC is additionally gated in the **core** decode suite
-(`crates/soul-audio-core/tests/decode.rs::open_decodes_native_flac_bit_exact_vs_wav`)
+(`crates/core/tests/decode.rs::open_decodes_native_flac_bit_exact_vs_wav`)
 as a bit-exact match against `tone.wav` (the lossless source). Vorbis and the
 raw-DSD DSDIFF (`tone.dff`) are covered end-to-end in the CLI render suite
-(`crates/soul-audio-cli/tests/e2e.rs`). HE-AAC/SBR (`tone-sbr.m4a`) renders pitch-only through
+(`crates/cli/tests/e2e.rs`). HE-AAC/SBR (`tone-sbr.m4a`) renders pitch-only through
 the CLI e2e, like the other lossy AAC fixtures.
 
 ## Reference-differential runs (local-only, last verified 2026-11-28)
@@ -210,14 +210,14 @@ MSB-first/interleaved) container (ffmpeg *can* decode both, for cross-checking):
 `rva2-only.mp3` is produced by `generate_rva2_mp3.py` (pure stdlib, no ffmpeg):
 ffmpeg has no mapping for relative-volume frames, so the ID3v2.4 `RVA2` tag is
 assembled byte-for-byte there and prepended to `tone.mp3`.
-`dst-slice.dff` is the committed DST FATE slice (`crates/soul-audio-core/testdata/
+`dst-slice.dff` is the committed DST FATE slice (`crates/core/testdata/
 dst-64fs44-2ch.slice.dff`), copied here for the CLI e2e. DST has no open encoder,
 so there is no tone/round-trip fixture for it.
 
 > Minimal decode-correctness **vectors** (DSD/DST slice, IMA-ADPCM, MPEG
 > Layer I/II, VBR MP3, FLAC-in-Ogg, and a synthetic HE-AACv2/Parametric-Stereo
 > `ps-synth.aac` + its ffmpeg reference) live in
-> `crates/soul-audio-core/testdata/`, next to the codec tests that embed them.
+> `crates/core/testdata/`, next to the codec tests that embed them.
 > `ps-synth.aac` is our own tone encoded to HE-AACv2 by a from-source `fdk-aac`
 > build (AOT 29, mono core + PS) — committable, unlike the gitignored,
 > license-restricted `ps-local.*` Coding-Technologies conformance fixture.

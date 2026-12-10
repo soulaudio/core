@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The list under test: (crate path, source file).
-const LISTS: &[(&str, &str)] = &[("soul-audio-import", "crates/soul-audio-import/src/lib.rs")];
+const LISTS: &[(&str, &str)] = &[("soul-audio-import", "crates/import/src/lib.rs")];
 
 /// Extensions in the fixture directories that are **not** audio containers we
 /// scan for: reference decodes, conformance vectors, tooling, docs.
@@ -51,10 +51,7 @@ fn workspace_root() -> PathBuf {
 /// Lower-cased extensions of every file directly inside the fixture dirs.
 fn fixture_extensions() -> BTreeSet<String> {
     let root = workspace_root();
-    let dirs = [
-        root.join("testdata"),
-        root.join("crates/soul-audio-core/testdata"),
-    ];
+    let dirs = [root.join("testdata"), root.join("crates/core/testdata")];
     let mut out = BTreeSet::new();
     for d in &dirs {
         let Ok(rd) = std::fs::read_dir(d) else {

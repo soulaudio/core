@@ -44,7 +44,7 @@ ffmpeg -y -hide_banner -loglevel error -i tone.wav -c:a libmp3lame -b:a 192k ton
 # MPEG Layer I encoder, so the L1 playback fixture reuses the committed conformance
 # vector (copied to `tone-layer1.mp1`; see below).
 ffmpeg -y -hide_banner -loglevel error -i tone.wav -c:a mp2 -b:a 192k tone.mp2
-cp ../crates/soul-audio-core/testdata/layer1-32k-stereo.mp1 tone-layer1.mp1
+cp ../crates/core/testdata/layer1-32k-stereo.mp1 tone-layer1.mp1
 ffmpeg -y -hide_banner -loglevel error -i tone.wav -c:a flac -f ogg tone.ogg
 ffmpeg -y -hide_banner -loglevel error -i tone.wav -c:a alac -movflags +faststart tone.m4a
 

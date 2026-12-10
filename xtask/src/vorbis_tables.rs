@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/vorbis/vorbis_tables.rs` — the
+//! Generates `crates/core/src/formats/vorbis/vorbis_tables.rs` — the
 //! Vorbis decoder's precomputed trig tables: the Vorbis window rising halves for
 //! every supported block size, and a shared cosine quarter-wave table the naïve
 //! IMDCT (spec §4.3.7) indexes instead of calling runtime trig. Run via
@@ -28,7 +28,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/vorbis/vorbis_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/vorbis/vorbis_tables.rs";
 
 /// Largest (long) block size the decoder supports — the Vorbis I ceiling `2^13`.
 /// Must equal `formats::vorbis::MAX_BLOCKSIZE`. Sets the shared cosine table's

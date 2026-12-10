@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/opus/silk/silk_tables.rs` —
+//! Generates `crates/core/src/formats/opus/silk/silk_tables.rs` —
 //! the static SILK tables the from-scratch Opus decoder's SILK front-end needs
 //! (Task 9), so the `no_std` + no-alloc core never computes them at runtime. Run
 //! via `cargo xtask gen-silk-tables`; the output is checked in and CI-guarded by
@@ -26,7 +26,7 @@
 
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/opus/silk/silk_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/opus/silk/silk_tables.rs";
 
 // ===========================================================================
 // Transcribed data (libopus v1.5.2 silk/*.c). See the module docs for the

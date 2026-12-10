@@ -1,0 +1,66 @@
+[package]
+name = "soul-audio-tags"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "no_std, no-alloc audio tag + cover-art reader (ID3v2, VorbisComment, MP4 ilst)."
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+# Opt-in serde impls on EmbeddedCueTrack (the `-ng` head enables this
+# transitively via soul-audio-import's `serde` feature, to persist the warm
+# scan cache's threaded embedded-cue data). Off by default so the no_std /
+# no-alloc surface is unaffected — mirrors soul-audio-catalog's PackedDate.
+serde = ["dep:serde"]
+
+[dependencies]
+soul-audio-core = { path = "../core" }
+embedded-io = { workspace = true }
+# Side-file model enums (SideKind/SideRole/InfoKind) — both crates are no_std kernel tier.
+soul-audio-catalog = { path = "../catalog" }
+
+[dependencies.serde]
+version = "1"
+optional = true
+default-features = false
+features = ["derive"]
+
+[dev-dependencies]
+# Same version the differential test checks our reader against — see
+# tests/differential.rs; `soul-audio-import` is the production consumer of
+# `read_owned` below (crates/import/src/lib.rs).
+lofty = "0.22"
+embedded-io-adapters = { workspace = true, features = ["std"] }
+# `tag_matrix` reads the generator's manifest of known-written tag values.
+serde_json = "1"
+
+# `differential` needs `std::fs::File` + lofty (via the dev-deps above), both
+# only meaningful under `feature = "std"`. `required-features` makes Cargo
+# skip building this test target entirely without it, so a plain `cargo test`
+# (what `cargo xtask verify` runs) never touches `lofty` — the file itself is
+# additionally `#![cfg(feature = "std")]`-gated as a second line of defense.
+[[test]]
+name = "differential"
+required-features = ["std"]
+
+# `replaygain` reads a real MP3 fixture through `read_owned` and cross-checks it
+# against lofty — same two gates as `differential` above.
+[[test]]
+name = "replaygain"
+required-features = ["std"]
+
+# `tag_matrix` checks `read_owned` against tags written by an external tagger
+# (testdata/generate-tag-matrix.py), via `std::fs::File` + serde_json — `std`
+# only, for the same reasons as `differential` above.
+[[test]]
+name = "tag_matrix"
+required-features = ["std"]
+
+# `dump` is a debug/verify tool that reads real files via `read_owned` (the
+# `alloc`/`std` surface), so it only builds with the feature — `cargo test`
+# without it (what `cargo xtask verify` runs) skips the example target.
+[[example]]
+name = "dump"
+required-features = ["std"]
