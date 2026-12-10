@@ -183,6 +183,26 @@ impl FakeHal {
         }
         w.log.push(format!("unplug {name}"));
     }
+    /// Replug `name`: it becomes present and alive again, so a fresh open on the same
+    /// name succeeds. Mirrors `unplug`: if nothing is the system default right now (the
+    /// unplugged device was the only one present), it becomes the default again.
+    pub fn replug(&self, name: &str) {
+        let mut w = self.w();
+        let id = {
+            let d = w
+                .devices
+                .iter_mut()
+                .find(|d| d.profile.name == name)
+                .expect("device");
+            d.present = true;
+            d.alive = true;
+            d.id
+        };
+        if w.default.is_none() {
+            w.default = Some(id);
+        }
+        w.log.push(format!("replug {name}"));
+    }
 
     // ---- observations -----------------------------------------------------------
 

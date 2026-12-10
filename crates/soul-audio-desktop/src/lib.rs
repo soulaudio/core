@@ -15,6 +15,8 @@ pub mod alsa_reserve;
 #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
 pub mod coreaudio_exclusive;
 pub mod decoder;
+/// Cross-platform output-device change detection (DeviceEvent channel).
+pub mod device_watch;
 /// The platform-neutral exclusive-output engine (hog / native rate / restore), driven by a
 /// `Hal` — CoreAudio on macOS, the fake device world in tests.
 #[cfg(any(feature = "playback", feature = "test-util"))]
@@ -45,6 +47,7 @@ pub use decoder::{
     OwnedDecoder, ReadSeek, Src, open_seekable_src, open_track, open_track_dsd, open_track_range,
     vorbis_arena, wavpack_pcm,
 };
+pub use device_watch::{DeviceEvent, DeviceWatcher};
 #[cfg(feature = "playback")]
 pub use sink::{CpalSink, default_output_config, default_output_device_name, output_device_names};
 pub use sources::{file_source, tcp_source};

@@ -521,6 +521,24 @@ fn unplugging_mid_play_fails_fast_instead_of_hanging() {
 }
 
 #[test]
+fn a_device_that_returns_after_unplug_can_be_reopened() {
+    let (hal, name) = world(fixture("usb-uac2-dac-384k"));
+    let mut sink = open(&hal, &name, 96_000).unwrap();
+    sink.write(&[0; 512]).unwrap();
+    hal.unplug(&name);
+    assert_eq!(sink.write(&[0; 512]), Err(SinkError::Closed));
+    // Device returns: a fresh open on the same name succeeds and streams again.
+    hal.replug(&name);
+    let mut sink2 = open(&hal, &name, 96_000).unwrap();
+    sink2.write(&[0; 512]).unwrap();
+    assert_eq!(
+        hal.streaming(),
+        Some((96_000, 2)),
+        "the reopened device streams again"
+    );
+}
+
+#[test]
 fn an_external_rate_change_is_reverted_before_more_audio_plays() {
     // e.g. a driver-initiated switch while we hold hog mode: we must not keep rendering
     // at a rate the hardware is no longer running at (wrong speed / hidden SRC).

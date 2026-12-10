@@ -47,6 +47,13 @@ pub struct CpalSink {
     format: CoreFmt,
     /// Liveness of the device this stream opened on (see [`DeviceAlive`]).
     alive: DeviceAlive,
+    /// The device identity this stream opened on (`None` = system default),
+    /// set in [`new`](Self::new) / [`new_on_device`](Self::new_on_device) /
+    /// [`build_on`](Self::build_on) and read back by [`device_name`](Self::device_name).
+    /// [`reopen`](Sink::reopen) re-resolves this same identity via
+    /// [`resolve_output_device`] so recovery targets the device we were using,
+    /// not whatever happens to be default at the time.
+    device_name: Option<String>,
 }
 
 /// Whether the output device this sink opened on still exists.
@@ -61,7 +68,7 @@ pub struct CpalSink {
 struct DeviceAlive {
     #[cfg(all(target_os = "macos", feature = "coreaudio-exclusive"))]
     listener: Option<Box<coreaudio::audio_unit::macos_helpers::AliveListener>>,
-    /// Set by the cpal stream error callback (see [`CpalSink::build`]) when the stream
+    /// Set by the cpal stream error callback (see [`CpalSink::build_on`]) when the stream
     /// faults: the device was invalidated by a sample-rate change, unplugged, or lost. On
     /// Windows/Linux shared mode this is the ONLY device-loss signal; on macOS it backstops
     /// the CoreAudio liveness listener. Once set, [`gone`](Self::gone) stays `true`, so the
@@ -118,6 +125,14 @@ impl DeviceAlive {
     }
 }
 
+/// Whether a cpal stream error means the output device is gone and the sink must be
+/// rebuilt. DeviceChanged (cpal auto-rerouted, the stream stays live) and Xrun (cpal
+/// recovers on its own) are recoverable and must not flag loss; every other kind is
+/// treated as device loss so the blocking producer unwedges with SinkError::Closed.
+fn device_error_is_fatal(kind: &cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::Xrun)
+}
+
 impl CpalSink {
     /// Open the default output device. Input is always canonical 24-bit PCM (the
     /// deck normalizes every track to it), so no per-source bit depth is needed.
@@ -125,7 +140,7 @@ impl CpalSink {
         let device = cpal::default_host()
             .default_output_device()
             .context("no default output device")?;
-        Self::build(device, None)
+        Self::build_on(device, None)
     }
 
     /// Open a specific output device by name (one of [`output_device_names`]).
@@ -139,7 +154,7 @@ impl CpalSink {
         if let Some((_, device)) = cached_output_devices(false)
             .into_iter()
             .find(|(n, _)| n == name)
-            && let Ok(sink) = Self::build(device, Some(name))
+            && let Ok(sink) = Self::build_on(device, Some(name.to_string()))
         {
             return Ok(sink);
         }
@@ -148,12 +163,14 @@ impl CpalSink {
             .find(|(n, _)| n == name)
             .map(|(_, d)| d)
             .with_context(|| format!("no output device named {name:?}"))?;
-        Self::build(device, Some(name))
+        Self::build_on(device, Some(name.to_string()))
     }
 
     /// Build a sink on an already-selected device. Input is always canonical
-    /// 24-bit PCM (the deck normalizes every track to it).
-    fn build(device: cpal::Device, name: Option<&str>) -> Result<Self> {
+    /// 24-bit PCM (the deck normalizes every track to it). `name` is the device
+    /// identity to remember (`None` = system default) so a later [`reopen`](Sink::reopen)
+    /// can re-resolve the same device via [`resolve_output_device`].
+    fn build_on(device: cpal::Device, name: Option<String>) -> Result<Self> {
         let supported = device
             .default_output_config()
             .context("querying default output config")?;
@@ -171,7 +188,7 @@ impl CpalSink {
         };
         let config: StreamConfig = supported.config();
         let channels = config.channels;
-        let rate = config.sample_rate.0;
+        let rate = config.sample_rate;
 
         // ~200 ms of buffering. Deep enough to ride out pump-thread scheduling
         // jitter (the pump decodes well ahead of real-time, including DSD at
@@ -186,7 +203,7 @@ impl CpalSink {
         // the stream faults (a sample-rate change invalidates it, an unplug, a disconnect):
         // that makes `alive.gone()` true, so the blocking producer returns `Closed` and the
         // pump's device-lost recovery re-opens at the new rate instead of wedging forever.
-        let alive = DeviceAlive::watch(name);
+        let alive = DeviceAlive::watch(name.as_deref());
         let err_flag = alive.error_flag();
 
         let flush = Arc::new(AtomicBool::new(false));
@@ -217,7 +234,7 @@ impl CpalSink {
                 let mut fill = Fill::new(fade_len);
                 device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [f32], _| {
                             fill.begin(&cb_flush, &mut cons);
                             convert::fill_f32(
@@ -230,9 +247,16 @@ impl CpalSink {
                         },
                         {
                             let err_flag = Arc::clone(&err_flag);
-                            move |e| {
-                                eprintln!("cpal stream error: {e}");
-                                err_flag.store(true, Ordering::Relaxed);
+                            move |e: cpal::Error| {
+                                // eprintln on a GUI build with detached stderr can panic on
+                                // the realtime audio thread and abort the process, so always
+                                // log through tracing, never stderr.
+                                if device_error_is_fatal(&e.kind()) {
+                                    tracing::warn!(error = %e, "output device lost; marking sink closed");
+                                    err_flag.store(true, Ordering::Relaxed);
+                                } else {
+                                    tracing::debug!(error = %e, "recoverable output stream error; ignoring");
+                                }
                             }
                         },
                         None,
@@ -243,7 +267,7 @@ impl CpalSink {
                 let mut fill = Fill::new(fade_len);
                 device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [i16], _| {
                             fill.begin(&cb_flush, &mut cons);
                             convert::fill_i16(
@@ -256,9 +280,16 @@ impl CpalSink {
                         },
                         {
                             let err_flag = Arc::clone(&err_flag);
-                            move |e| {
-                                eprintln!("cpal stream error: {e}");
-                                err_flag.store(true, Ordering::Relaxed);
+                            move |e: cpal::Error| {
+                                // eprintln on a GUI build with detached stderr can panic on
+                                // the realtime audio thread and abort the process, so always
+                                // log through tracing, never stderr.
+                                if device_error_is_fatal(&e.kind()) {
+                                    tracing::warn!(error = %e, "output device lost; marking sink closed");
+                                    err_flag.store(true, Ordering::Relaxed);
+                                } else {
+                                    tracing::debug!(error = %e, "recoverable output stream error; ignoring");
+                                }
                             }
                         },
                         None,
@@ -277,8 +308,47 @@ impl CpalSink {
             channels,
             format,
             alive,
+            device_name: name,
         })
     }
+
+    /// The device identity this sink opened on (`None` = system default): what
+    /// [`reopen`](Sink::reopen) re-resolves against via [`resolve_output_device`]
+    /// so recovery targets the same device instead of whatever is default now.
+    fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
+    }
+
+    /// Fold a freshly built sink (from [`reopen`](Sink::reopen)) into `self`:
+    /// its stream, ring producer, flush/volume handles (tied to the new
+    /// stream's callback), rate, channels, format and liveness tracking all
+    /// replace `self`'s. The old stream (and its `alive` listener/flag) drops
+    /// here, which is what tears it down. `other.alive.errored` starts
+    /// `false` (a fresh [`DeviceAlive::watch`]), so `self` is live again; the
+    /// deck re-applies the live volume right after via `resync_to_sink` (a
+    /// freshly reopened device starts at unity), so `adopt` does not need to
+    /// carry the old volume level forward itself.
+    fn adopt(&mut self, other: CpalSink) {
+        *self = other;
+    }
+}
+
+/// Re-resolve an output device by stored name, falling back to the current
+/// system default. Used by [`CpalSink::reopen`](Sink::reopen) so recovery
+/// targets the device we were using, not whatever is default right now.
+fn resolve_output_device(name: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    if let Some(name) = name
+        && let Ok(mut devices) = host.output_devices()
+        && let Some(dev) = devices.find(|d| {
+            d.description()
+                .map(|desc| desc.name() == name)
+                .unwrap_or(false)
+        })
+    {
+        return Ok(dev);
+    }
+    host.default_output_device().context("no output device")
 }
 
 /// How long an enumerated output-device list is reused before re-enumerating. cpal's
@@ -315,7 +385,14 @@ fn cached_output_devices(force: bool) -> Vec<(String, cpal::Device)> {
     }
     let devices: Vec<(String, cpal::Device)> = cpal::default_host()
         .output_devices()
-        .map(|devs| devs.filter_map(|d| d.name().ok().map(|n| (n, d))).collect())
+        .map(|devs| {
+            devs.filter_map(|d| {
+                d.description()
+                    .ok()
+                    .map(|desc| (desc.name().to_string(), d))
+            })
+            .collect()
+        })
         .unwrap_or_default();
     *guard = Some(DeviceCache {
         at: std::time::Instant::now(),
@@ -340,7 +417,7 @@ pub fn output_device_names() -> Vec<String> {
 pub fn default_output_device_name() -> Option<String> {
     cpal::default_host()
         .default_output_device()
-        .and_then(|d| d.name().ok())
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
 }
 
 /// The `(sample_rate, channels)` of an output device's default (shared-mixer)
@@ -362,7 +439,7 @@ pub fn default_output_config(name: Option<&str>) -> Option<(u32, u16)> {
         None => cpal::default_host().default_output_device()?,
     };
     let cfg = device.default_output_config().ok()?;
-    Some((cfg.sample_rate().0, cfg.channels()))
+    Some((cfg.sample_rate(), cfg.channels()))
 }
 
 impl Sink for CpalSink {
@@ -417,6 +494,22 @@ impl Sink for CpalSink {
         self.volume
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+
+    /// Shared mode adopts the device's CURRENT mix format, so the requested
+    /// `rate` is advisory, not a demand: there is no exclusive-mode "release and
+    /// re-acquire at a chosen rate" here, only "rebuild on the same device at
+    /// whatever it now reports", which is how a shared device recovers after
+    /// its sample rate changed underneath it (or after it was lost and came
+    /// back). The deck calls `resync_to_sink` right after, which retargets the
+    /// resampler to [`stream_info`](Sink::stream_info)'s rate, so ignoring
+    /// `rate` here is safe.
+    fn reopen(&mut self, _rate: u32) -> Result<(), SinkError> {
+        let device = resolve_output_device(self.device_name()).map_err(|_| SinkError::Closed)?;
+        let rebuilt =
+            CpalSink::build_on(device, self.device_name.clone()).map_err(|_| SinkError::Closed)?;
+        self.adopt(rebuilt);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -434,5 +527,30 @@ mod tests {
         assert!(!alive.gone(), "a fresh stream is alive");
         alive.error_flag().store(true, Ordering::Relaxed);
         assert!(alive.gone(), "a flagged stream error marks the device gone");
+    }
+
+    /// The cpal error callback must not flag loss for a cpal-handled event: DeviceChanged
+    /// means cpal already rerouted the stream (still live) and Xrun means cpal recovers on
+    /// its own. Every other kind is a real loss that must rebuild the sink.
+    #[test]
+    fn only_fatal_cpal_errors_flag_device_loss() {
+        assert!(!device_error_is_fatal(&cpal::ErrorKind::DeviceChanged));
+        assert!(!device_error_is_fatal(&cpal::ErrorKind::Xrun));
+        assert!(device_error_is_fatal(&cpal::ErrorKind::DeviceNotAvailable));
+        assert!(device_error_is_fatal(&cpal::ErrorKind::StreamInvalidated));
+    }
+
+    /// A sink opened via `new` must remember `None` (system default) as its device
+    /// identity, which is what `reopen` re-resolves against via
+    /// `resolve_output_device`. Ignored because it opens the real default output
+    /// device: the dev box's audio device can be in a wedged state where opening
+    /// it hangs, so this is left for a machine with a working device (the
+    /// hardware reopen path itself is covered by the ignored
+    /// `wasapi_reopen_probe.rs`).
+    #[test]
+    #[ignore = "opens the default output device"]
+    fn cpal_sink_reports_its_device_name_for_reopen() {
+        let sink = CpalSink::new().expect("default device in dev env");
+        assert_eq!(sink.device_name(), None);
     }
 }

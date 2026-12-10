@@ -426,18 +426,18 @@ fn loopback_once(name: &str, rate: u32) -> Result<usize, String> {
     let input = cpal::default_host()
         .input_devices()
         .unwrap()
-        .find(|d| d.name().is_ok_and(|n| n == name))
+        .find(|d| d.description().is_ok_and(|desc| desc.name() == name))
         .expect("loopback input side");
     let cfg = cpal::StreamConfig {
         channels: 2,
-        sample_rate: cpal::SampleRate(rate),
+        sample_rate: rate,
         buffer_size: cpal::BufferSize::Default,
     };
     let captured = std::sync::Arc::new(Mutex::new(Vec::<f32>::new()));
     let cap = std::sync::Arc::clone(&captured);
     let stream = input
         .build_input_stream(
-            &cfg,
+            cfg,
             move |d: &[f32], _| cap.lock().unwrap().extend_from_slice(d),
             |e| eprintln!("capture error {e}"),
             None,

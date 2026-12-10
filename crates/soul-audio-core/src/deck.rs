@@ -311,6 +311,14 @@ pub struct Deck<K, D, const PRELOAD: usize, P = crate::dsp::NoStorage> {
     preloads: [Option<Track<D>>; PRELOAD],
     preload_len: usize,
     state: DeckState,
+    /// Output-recovery flag: set when a sink write reports the device lost
+    /// ([`SinkError::Closed`]) and cleared by a successful
+    /// [`recover_output`](Self::recover_output). While set, [`pump`](Self::pump)
+    /// yields a non-error [`Progress::Idle`] instead of propagating the loss, so
+    /// a recoverable device change never surfaces as a hard error to the caller.
+    /// The deck owns no clock; the caller re-attempts `recover_output` on the
+    /// [`next_backoff`](crate::recovery::next_backoff) cadence while this is true.
+    recovering: bool,
     /// Seek de-click fade length in output frames: `round(FADE_MS * sink_rate /
     /// 1000)`. Fixed per sink; a seek arms `Track::fade_remaining` to this.
     fade_len: u32,
@@ -351,6 +359,7 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<
             preloads: core::array::from_fn(|_| None),
             preload_len: 0,
             state: DeckState::Stopped,
+            recovering: false,
             // round(FADE_MS * sink_rate / 1000) with integer rounding (no f32::round
             // in no_std). `+ 500` is the round-half-up bias for the /1000 divide.
             fade_len: (FADE_MS * si.sample_rate + 500) / 1000,
@@ -661,6 +670,47 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<
         Ok(())
     }
 
+    /// Whether the deck is **recovering** a lost output device: a sink write
+    /// reported the device gone ([`SinkError::Closed`]) and no
+    /// [`recover_output`](Self::recover_output) has succeeded since. While this
+    /// is true, [`pump`](Self::pump) produces silence
+    /// ([`Progress::Idle`]) rather than erroring, so the caller never sees a hard
+    /// error for a recoverable loss; it drives `recover_output` on the
+    /// [`next_backoff`](crate::recovery::next_backoff) cadence until it returns.
+    #[must_use]
+    pub fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    /// Re-attempt to reopen the current output device at its current config and
+    /// retarget the resampler, clearing the recovering flag on success. This is
+    /// the recovery **mechanism**: the deck owns no clock, so the caller invokes
+    /// it on the [`next_backoff`](crate::recovery::next_backoff) schedule for as
+    /// long as [`is_recovering`](Self::is_recovering).
+    ///
+    /// It reuses the [`reopen_sink_at`](Self::reopen_sink_at) primitive: the SAME
+    /// sink object re-acquires its device at the deck's current sink rate (a
+    /// shared sink reopens at its fixed rate; an exclusive sink re-takes the
+    /// device, falling back to a supported rate), then rebuilds the current
+    /// track's channel map + resampler against whatever rate the sink actually
+    /// ended at (a now-matched rate becomes a bit-perfect pass-through). The flag
+    /// is cleared only after both steps succeed, so a failed attempt leaves the
+    /// deck recovering for the next retry.
+    ///
+    /// # Errors
+    /// [`SinkError::Closed`] if the device still cannot be reacquired (keep
+    /// retrying), or [`SinkError::Unsupported`] if it reopened but the current
+    /// track cannot be re-piped to the resulting rate.
+    pub fn recover_output(&mut self) -> Result<(), SinkError> {
+        self.sink.reopen(self.sink_rate)?;
+        // The device is back; retarget the pipeline to the sink's (possibly new)
+        // rate. A rebuild failure here is a configuration problem, not a device
+        // loss, so report it as Unsupported and stay recovering for a retry.
+        self.resync_to_sink().map_err(|_| SinkError::Unsupported)?;
+        self.recovering = false;
+        Ok(())
+    }
+
     fn pop_preload(&mut self) -> Track<D> {
         let track = self.preloads[0].take().expect("preload present");
         for i in 1..self.preload_len {
@@ -690,6 +740,9 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<
         self.current = None;
         self.clear_preloads();
         self.state = DeckState::Stopped;
+        // A stopped deck is not recovering anything; clearing it here keeps a
+        // later play() from being wedged by a stale output-loss flag.
+        self.recovering = false;
     }
 
     /// Forward the target volume to the sink (0.0..=1.0), where it is applied at
@@ -919,11 +972,31 @@ impl<K: Sink, D: SeekableDecoder, const PRELOAD: usize, P: AsRef<[f32]> + AsMut<
         if self.state != DeckState::Playing {
             return Ok(Progress::Idle);
         }
+        // Recovering a lost output device: produce nothing. The sink cannot be
+        // written, and decoding a block would advance the track position and
+        // drop that audio for no output. The caller drives recover_output() on
+        // the next_backoff cadence; pump resumes once it succeeds.
+        if self.recovering {
+            return Ok(Progress::Idle);
+        }
         if self.current.is_none() {
             self.state = DeckState::Ended;
             return Ok(Progress::Ended);
         }
-        let done = self.produce_block()?;
+        let done = match self.produce_block() {
+            Ok(done) => done,
+            // A sink write reporting the device gone is a RECOVERABLE loss, not a
+            // hard error: flip to recovering and yield idle silence rather than
+            // propagating. Every other error (decode / resample / an unsupported
+            // sink config) still propagates. The one in-flight block is dropped
+            // (the device is already gone), and the short-circuit above stops any
+            // further decode until recover_output() succeeds.
+            Err(DeckError::Sink(SinkError::Closed)) => {
+                self.recovering = true;
+                return Ok(Progress::Idle);
+            }
+            Err(e) => return Err(e),
+        };
         if !done {
             return Ok(Progress::Played);
         }
