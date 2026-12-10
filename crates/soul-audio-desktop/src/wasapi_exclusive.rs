@@ -433,6 +433,7 @@ fn device_lost(flag: &AtomicBool) -> bool {
 
 /// The render thread: opens the device, hands the ring producer back, then event-driven
 /// writes the device's native-format bytes until stopped.
+#[allow(clippy::too_many_arguments)]
 fn render_thread(
     name: Option<String>,
     rate: u32,

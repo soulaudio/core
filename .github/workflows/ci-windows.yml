@@ -1,0 +1,41 @@
+name: CI Windows
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-lint:
+    name: windows device-free lint
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # rust-toolchain.toml pins the channel; add the lint components explicitly.
+      - name: Set up Rust
+        run: rustup component add rustfmt clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      # GitHub Windows runners have no real audio device, so this job compiles and
+      # lints only (no device-opening tests). It guards the Windows-only surface
+      # that the Ubuntu and macOS CI jobs never build: the WASAPI exclusive sink and
+      # the device_watch IMMNotificationClient listener. clippy --all-targets
+      # compiles the integration tests but never runs them, so no device is opened.
+      - name: Clippy (Windows surface, device-free)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy -p soul-audio-desktop --all-targets --features playback,wasapi-exclusive -- -D warnings
+          cargo clippy -p soul-audio-desktop --all-targets --features playback,wasapi-exclusive,test-util -- -D warnings
+
+      - name: Fmt check
+        run: cargo fmt --all -- --check
