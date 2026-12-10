@@ -36,6 +36,9 @@ workflows:
         - 'taiki-e/install-action@v2.90.16'
     '.github/workflows/ci-verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/ci-windows.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/pr-title.yml': []
 dependencies:
     'actions/checkout@v7.0.1':
