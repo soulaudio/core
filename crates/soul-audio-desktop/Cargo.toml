@@ -14,13 +14,17 @@ soul-audio-core = { path = "../soul-audio-core" }
 embedded-io = { workspace = true }
 embedded-io-adapters = { workspace = true, features = ["std"] }
 anyhow = "1"
+# Used by the cpal sink's stream error callback (`playback`) to log through a real
+# subscriber instead of `eprintln!` (which can panic on a GUI build's detached stderr,
+# on the realtime audio thread). Already present transitively in the lock graph.
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
 [features]
 default = []
 # AAC decode is patent-gated OFF by default in soul-audio-core (Via LA). Forward the opt-in
 # so the desktop harness's AAC codec-detection coverage can be enabled; products never set it.
 aac = ["soul-audio-core/aac"]
-playback = ["dep:cpal", "dep:ringbuf"]
+playback = ["dep:cpal", "dep:ringbuf", "dep:tracing"]
 # WASAPI exclusive / bit-perfect output (Windows only). Reuses the shared ring + the
 # real-time fill from `playback`; adds the `wasapi` backend for exclusive-mode streams.
 wasapi-exclusive = ["playback", "dep:wasapi"]
@@ -49,7 +53,7 @@ serde_json = "1"
 soul-audio-desktop = { path = ".", features = ["test-util"] }
 
 [dependencies.cpal]
-version = "0.15"
+version = "0.18.2"
 optional = true
 
 [dependencies.ringbuf]
@@ -64,11 +68,11 @@ optional = true
 version = "0.27"
 optional = true
 
-# ALSA PCM access (Linux only, MIT/Apache-2.0). Pinned to the same 0.9 line cpal 0.15
+# ALSA PCM access (Linux only, MIT/Apache-2.0). Pinned to the same 0.11 line cpal 0.18
 # links on Linux so the graph keeps one copy. Its wrappers are SAFE, so this crate stays
 # `forbid(unsafe_code)`; libasound is already a build dependency of the cpal backend.
 [target.'cfg(target_os = "linux")'.dependencies.alsa]
-version = "0.10"
+version = "0.11"
 optional = true
 
 # The D-Bus device-reservation client (Linux only, MIT). `zbus` is pure Rust — no
@@ -80,10 +84,13 @@ optional = true
 # `default-features = false` drops the executor it needs and the crate does not build.
 features = ["blocking-api"]
 
-# CoreAudio AUHAL + HAL device helpers (macOS only, MIT/Apache-2.0). Pinned to the same
-# 0.11 line cpal 0.15 uses, with the same minimal feature set, so the graph keeps one
-# copy. Its `macos_helpers` expose hog mode / nominal-rate / physical-format control as
-# SAFE functions, so this crate stays `forbid(unsafe_code)`.
+# CoreAudio AUHAL + HAL device helpers (macOS only, MIT/Apache-2.0). Pinned to 0.11, the
+# line cpal 0.15 used. cpal 0.18.2 now requires coreaudio-rs ^0.14.2; unlike `alsa-sys`,
+# `coreaudio-sys` (what 0.11 depends on) carries no `links` key, so Cargo resolves both
+# side by side instead of erroring, and the graph currently carries two independent
+# CoreAudio binding generations until the port below is done. Its `macos_helpers` expose
+# hog mode / nominal-rate / physical-format control as SAFE functions, so this crate
+# stays `forbid(unsafe_code)`.
 #
 # Do not bump ahead of cpal. 0.12 replaced the `coreaudio-sys` bindgen bindings with the
 # `objc2-*` crates, so a one-sided bump links two independent CoreAudio binding stacks

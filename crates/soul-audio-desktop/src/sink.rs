@@ -118,6 +118,14 @@ impl DeviceAlive {
     }
 }
 
+/// Whether a cpal stream error means the output device is gone and the sink must be
+/// rebuilt. DeviceChanged (cpal auto-rerouted, the stream stays live) and Xrun (cpal
+/// recovers on its own) are recoverable and must not flag loss; every other kind is
+/// treated as device loss so the blocking producer unwedges with SinkError::Closed.
+fn device_error_is_fatal(kind: &cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::Xrun)
+}
+
 impl CpalSink {
     /// Open the default output device. Input is always canonical 24-bit PCM (the
     /// deck normalizes every track to it), so no per-source bit depth is needed.
@@ -171,7 +179,7 @@ impl CpalSink {
         };
         let config: StreamConfig = supported.config();
         let channels = config.channels;
-        let rate = config.sample_rate.0;
+        let rate = config.sample_rate;
 
         // ~200 ms of buffering. Deep enough to ride out pump-thread scheduling
         // jitter (the pump decodes well ahead of real-time, including DSD at
@@ -217,7 +225,7 @@ impl CpalSink {
                 let mut fill = Fill::new(fade_len);
                 device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [f32], _| {
                             fill.begin(&cb_flush, &mut cons);
                             convert::fill_f32(
@@ -230,9 +238,16 @@ impl CpalSink {
                         },
                         {
                             let err_flag = Arc::clone(&err_flag);
-                            move |e| {
-                                eprintln!("cpal stream error: {e}");
-                                err_flag.store(true, Ordering::Relaxed);
+                            move |e: cpal::Error| {
+                                // eprintln on a GUI build with detached stderr can panic on
+                                // the realtime audio thread and abort the process, so always
+                                // log through tracing, never stderr.
+                                if device_error_is_fatal(&e.kind()) {
+                                    tracing::warn!(error = %e, "output device lost; marking sink closed");
+                                    err_flag.store(true, Ordering::Relaxed);
+                                } else {
+                                    tracing::debug!(error = %e, "recoverable output stream error; ignoring");
+                                }
                             }
                         },
                         None,
@@ -243,7 +258,7 @@ impl CpalSink {
                 let mut fill = Fill::new(fade_len);
                 device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [i16], _| {
                             fill.begin(&cb_flush, &mut cons);
                             convert::fill_i16(
@@ -256,9 +271,16 @@ impl CpalSink {
                         },
                         {
                             let err_flag = Arc::clone(&err_flag);
-                            move |e| {
-                                eprintln!("cpal stream error: {e}");
-                                err_flag.store(true, Ordering::Relaxed);
+                            move |e: cpal::Error| {
+                                // eprintln on a GUI build with detached stderr can panic on
+                                // the realtime audio thread and abort the process, so always
+                                // log through tracing, never stderr.
+                                if device_error_is_fatal(&e.kind()) {
+                                    tracing::warn!(error = %e, "output device lost; marking sink closed");
+                                    err_flag.store(true, Ordering::Relaxed);
+                                } else {
+                                    tracing::debug!(error = %e, "recoverable output stream error; ignoring");
+                                }
                             }
                         },
                         None,
@@ -315,7 +337,14 @@ fn cached_output_devices(force: bool) -> Vec<(String, cpal::Device)> {
     }
     let devices: Vec<(String, cpal::Device)> = cpal::default_host()
         .output_devices()
-        .map(|devs| devs.filter_map(|d| d.name().ok().map(|n| (n, d))).collect())
+        .map(|devs| {
+            devs.filter_map(|d| {
+                d.description()
+                    .ok()
+                    .map(|desc| (desc.name().to_string(), d))
+            })
+            .collect()
+        })
         .unwrap_or_default();
     *guard = Some(DeviceCache {
         at: std::time::Instant::now(),
@@ -340,7 +369,7 @@ pub fn output_device_names() -> Vec<String> {
 pub fn default_output_device_name() -> Option<String> {
     cpal::default_host()
         .default_output_device()
-        .and_then(|d| d.name().ok())
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
 }
 
 /// The `(sample_rate, channels)` of an output device's default (shared-mixer)
@@ -362,7 +391,7 @@ pub fn default_output_config(name: Option<&str>) -> Option<(u32, u16)> {
         None => cpal::default_host().default_output_device()?,
     };
     let cfg = device.default_output_config().ok()?;
-    Some((cfg.sample_rate().0, cfg.channels()))
+    Some((cfg.sample_rate(), cfg.channels()))
 }
 
 impl Sink for CpalSink {
@@ -434,5 +463,16 @@ mod tests {
         assert!(!alive.gone(), "a fresh stream is alive");
         alive.error_flag().store(true, Ordering::Relaxed);
         assert!(alive.gone(), "a flagged stream error marks the device gone");
+    }
+
+    /// The cpal error callback must not flag loss for a cpal-handled event: DeviceChanged
+    /// means cpal already rerouted the stream (still live) and Xrun means cpal recovers on
+    /// its own. Every other kind is a real loss that must rebuild the sink.
+    #[test]
+    fn only_fatal_cpal_errors_flag_device_loss() {
+        assert!(!device_error_is_fatal(&cpal::ErrorKind::DeviceChanged));
+        assert!(!device_error_is_fatal(&cpal::ErrorKind::Xrun));
+        assert!(device_error_is_fatal(&cpal::ErrorKind::DeviceNotAvailable));
+        assert!(device_error_is_fatal(&cpal::ErrorKind::StreamInvalidated));
     }
 }
