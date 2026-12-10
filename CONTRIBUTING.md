@@ -1,7 +1,7 @@
-# Contributing to soul-audio-core
+# Contributing to Soul Audio Core
 
 Thanks for your interest! This is a `no_std`, no-alloc, `#![forbid(unsafe_code)]`
-audio library — contributions are welcome as long as they keep those invariants.
+audio library - contributions are welcome as long as they keep those invariants.
 
 ## Getting started
 
@@ -20,7 +20,7 @@ The pinned toolchain is in `rust-toolchain.toml`; `rustup` installs it (and the
 
 ## Ground rules
 
-- **No `unsafe`** in `soul-audio-core` — it is `#![forbid(unsafe_code)]`. The
+- **No `unsafe`** in `soul-audio-core` - it is `#![forbid(unsafe_code)]`. The
   library must also stay **`no_std` and allocation-free**; `cargo xtask verify`
   cross-builds for `thumbv7em-none-eabihf` to enforce this.
 - **Decoders are bit-exact** where the format allows. New codec work must come
@@ -34,7 +34,7 @@ The pinned toolchain is in `rust-toolchain.toml`; `rustup` installs it (and the
   [Conventional Commits](https://www.conventionalcommits.org): `feat(core): …`,
   `fix(tags): …`, `test(core): …`, etc. CI enforces this on PR titles (the repo
   squash-merges, so the PR title becomes the commit subject).
-- Keep history free of tool-attribution trailers — no `Co-Authored-By` for AI
+- Keep history free of tool-attribution trailers - no `Co-Authored-By` for AI
   tools, no "Generated with …" lines. A local `commit-msg` hook (via
   [lefthook](https://github.com/evilmartians/lefthook)) enforces both rules; run
   `lefthook install` once after cloning.
@@ -44,7 +44,7 @@ The pinned toolchain is in `rust-toolchain.toml`; `rustup` installs it (and the
 ## Reporting bugs / proposing features
 
 Use the issue templates. For **security** issues, do **not** open a public
-issue — see [SECURITY.md](SECURITY.md).
+issue - see [SECURITY.md](SECURITY.md).
 
 ## Licensing
 

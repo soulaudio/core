@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report security issues **privately** — either via GitHub's
+Please report security issues **privately** - either via GitHub's
 [private vulnerability reporting](https://github.com/soulaudio/soul-audio-core/security/advisories/new)
 (the repository's **Security** tab → *Report a vulnerability*) or by email to
 **security@datadir.co**. Do not open a public issue for security problems.
