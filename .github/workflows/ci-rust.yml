@@ -48,6 +48,19 @@ jobs:
           fi
           echo "gate target branch: $target"
           if [ "$target" = "main" ]; then
+            # A docs-only PR into main skips the full build / test / cross-build
+            # gate. Same rule as the gate's classify() (xtask/src/gate.rs): *.md,
+            # docs/, and LICENSE never affect a build. Pushes to main still run the
+            # full gate as the authoritative post-merge backstop.
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git fetch --no-tags origin main
+              changed="$(git diff --name-only origin/main...HEAD)"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(\.md$|^docs/|^LICENSE$)'; then
+                echo "docs-only PR into main -> fmt-only gate (no build)"
+                cargo fmt --all -- --check
+                exit 0
+              fi
+            fi
             cargo xtask ci
           else
             git fetch --no-tags origin "$target"
