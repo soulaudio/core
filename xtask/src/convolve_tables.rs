@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/dsp/convolve_tables.rs` — the
+//! Generates `crates/core/src/dsp/convolve_tables.rs` — the
 //! convolution engine's radix-2 FFT twiddle table. Run via
 //! `cargo xtask gen-convolve-tables`; the output is checked in and CI-guarded
 //! by [`check`] (wired into `xtask verify`), exactly like the filterbank and
@@ -28,7 +28,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/dsp/convolve_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/dsp/convolve_tables.rs";
 
 /// The convolver's FFT size — twice [`PARTITION`](self::PARTITION_DOC) (256),
 /// so each zero-padded partition's linear convolution fits. Must equal

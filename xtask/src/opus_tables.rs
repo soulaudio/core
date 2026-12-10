@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/formats/opus/opus_tables.rs` — the
+//! Generates `crates/core/src/formats/opus/opus_tables.rs` — the
 //! static CELT tables the from-scratch Opus decoder needs, so the `no_std` +
 //! no-alloc core never computes trig or combinatorics at runtime. Run via
 //! `cargo xtask gen-opus-tables`; the output is checked in and CI-guarded by
@@ -44,7 +44,7 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/formats/opus/opus_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/formats/opus/opus_tables.rs";
 
 // ---------------------------------------------------------------------------
 // Standard-mode geometry (libopus static_modes_float.h `mode48000_960_120`).

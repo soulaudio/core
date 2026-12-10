@@ -71,7 +71,7 @@ cargo run --release -p soul-audio-cli --features playback -- play a.flac b.mp3 c
 
 `render` is the offline counterpart of `play` — the same `Engine`/`Deck` pipeline
 into a file `Sink` instead of cpal. Because it needs no hardware, it is how the
-playback pipeline is tested end-to-end in CI (`crates/soul-audio-cli/tests/e2e.rs`
+playback pipeline is tested end-to-end in CI (`crates/cli/tests/e2e.rs`
 asserts gapless concatenation, resampling, and channel mapping on the rendered
 output).
 
@@ -127,7 +127,7 @@ The buffer can be any size — the decoder emits what fits and keeps the rest.
 `decode_into` never allocates. For very large files, stream the bytes instead of
 reading them all: wrap a `std::fs::File` with
 [`embedded-io-adapters`](https://crates.io/crates/embedded-io-adapters) and the
-crate's `BufReader` (see `crates/soul-audio-cli/src/sources.rs`).
+crate's `BufReader` (see `crates/cli/src/sources.rs`).
 
 ### Resample to another rate
 
@@ -193,9 +193,9 @@ where "block" means "wait for the next DMA buffer". The concrete sink owns a
 lock-free SPSC ring whose consumer is the real-time callback / DMA ISR.
 
 The desktop wiring is a worked example: the cpal `Sink` is in
-[`crates/soul-audio-cli/src/cpal_sink.rs`](crates/soul-audio-cli/src/cpal_sink.rs),
+[`crates/cli/src/cpal_sink.rs`](crates/cli/src/cpal_sink.rs),
 and the pump-thread + loader-thread driver over the `Engine` is in
-[`crates/soul-audio-cli/src/driver.rs`](crates/soul-audio-cli/src/driver.rs) — copy
+[`crates/cli/src/driver.rs`](crates/cli/src/driver.rs) — copy
 them, or implement `Sink` + a loader for your own platform.
 
 ### Seeking
@@ -271,13 +271,13 @@ bytes ─▶ probe ─▶ Decoder ─▶ [Resampler] ─▶ normalize ─▶ Dec
 
 | Crate | Role |
 |---|---|
-| `crates/soul-audio-core` | The library: decoders, resampler, `Sink` trait, `Deck`. `#![no_std]`, no-alloc, `forbid(unsafe_code)`. |
-| `crates/soul-audio-engine` | Portable playback queue (cursor + repeat + gapless) over a `Deck`. `#![no_std]`, depends only on core. |
-| `crates/soul-audio-queue` | Two-level queue: source context + Up-Next/history, shuffle/repeat (`#![no_std]`; `alloc` feature). |
-| `crates/soul-audio-control` | Portable no_std `Player` facade (transport intents, prev-3s rule) over engine + queue. |
-| `crates/soul-audio-desktop` | Desktop building blocks: owned file decoder + cpal `CpalSink` (behind the `playback` feature). |
-| `crates/soul-audio-cli` | Desktop harness: `decode` + gapless `play` (cpal sink + threaded driver). |
-| `crates/soul-audio-firmware` | STM32H743 + Embassy shell (`thumbv7em-none-eabihf`). |
+| `crates/core` | The library: decoders, resampler, `Sink` trait, `Deck`. `#![no_std]`, no-alloc, `forbid(unsafe_code)`. |
+| `crates/engine` | Portable playback queue (cursor + repeat + gapless) over a `Deck`. `#![no_std]`, depends only on core. |
+| `crates/queue` | Two-level queue: source context + Up-Next/history, shuffle/repeat (`#![no_std]`; `alloc` feature). |
+| `crates/control` | Portable no_std `Player` facade (transport intents, prev-3s rule) over engine + queue. |
+| `crates/desktop` | Desktop building blocks: owned file decoder + cpal `CpalSink` (behind the `playback` feature). |
+| `crates/cli` | Desktop harness: `decode` + gapless `play` (cpal sink + threaded driver). |
+| `crates/firmware` | STM32H743 + Embassy shell (`thumbv7em-none-eabihf`). |
 | `crates/architecture-tests` | Runtime no-alloc + dependency-layering invariants. |
 | `xtask` | Pure-Rust automation (`verify` / `gen-resample-tables`). |
 | `testdata/` | Committed decode/resample fixtures. |
@@ -295,7 +295,7 @@ cargo build -p soul-audio-core --target thumbv7em-none-eabihf --no-default-featu
 
 The playback pipeline is verified end-to-end **without an audio device**: the
 `render` command runs the same engine/deck path as `play` into a file, and
-`crates/soul-audio-cli/tests/e2e.rs` asserts on the rendered PCM — gapless
+`crates/cli/tests/e2e.rs` asserts on the rendered PCM — gapless
 concatenation, resampling (up/down), channel mapping, plus FFT signal analysis
 for pitch, level, cleanliness (SFDR) and stereo routing. Real per-format
 fixtures in `testdata/` are decoded in the same suite and checked bit-exact

@@ -73,30 +73,30 @@ use std::path::{Path, PathBuf};
 /// new `unwrap` fails CI.
 const BUDGET: &[(&str, usize)] = &[
     // Cross-built for thumbv7em by `xtask verify`.
-    ("soul-audio-core", 46),
+    ("core", 46),
     // 7: idiomatic infallible conversions — `h[4..12].try_into().expect("8 bytes")`
     // over a statically-8-byte slice (the expect can never fire; it carries the
     // length invariant the slice type cannot). The tag fuzz gate drives malformed
     // input through these parsers without tripping them.
-    ("soul-audio-tags", 7),
-    ("soul-audio-artbake", 0),
-    ("soul-audio-control", 0),
-    ("soul-audio-dsp", 0),
-    ("soul-audio-engine", 0),
-    ("soul-audio-firmware", 0),
-    ("soul-audio-loudness", 0),
-    ("soul-audio-playlist", 0),
-    ("soul-audio-history", 0),
-    ("soul-audio-queue", 0),
+    ("tags", 7),
+    ("artbake", 0),
+    ("control", 0),
+    ("dsp", 0),
+    ("engine", 0),
+    ("firmware", 0),
+    ("loudness", 0),
+    ("playlist", 0),
+    ("history", 0),
+    ("queue", 0),
     // `no_std` libraries the above link: catalog + index are firmware
     // dependencies, eq is a `soul-audio-dsp` dependency.
-    ("soul-audio-catalog", 0),
+    ("catalog", 0),
     // 8: all in the feature-gated baker (`build/`, desktop-only — never linked
     // into the firmware reader) or the desktop `owned` name wrappers, each an
     // invariant-expect of the bake (a pushed group, a segmented track, a
     // reserved span, ASCII-only edits). The no_std reader carries none.
-    ("soul-audio-index", 8),
-    ("soul-audio-eq", 0),
+    ("index", 8),
+    ("eq", 0),
 ];
 
 /// Matches the attribute that opens a test module, in either spelling used in
@@ -280,7 +280,7 @@ fn the_scanner_counts_what_it_claims_to() {
 
     // And it finds real files: `soul-audio-core` is known to have some, so a
     // zero here means the scan path or the walker broke.
-    let core = workspace_root().join("crates/soul-audio-core/src");
+    let core = workspace_root().join("crates/core/src");
     let total: usize = rust_files(&core).iter().map(|f| scan(f).0).sum();
     assert!(
         total > 0,

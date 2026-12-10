@@ -1,0 +1,25 @@
+[package]
+name = "soul-audio-library"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sanctioned desktop/server library data-access: owns Repository<MultiCatalog> + id/locator plumbing (read side)."
+
+[lints]
+workspace = true
+
+[dependencies]
+soul-audio-repository = { path = "../repository", features = ["std"] }
+soul-audio-multicatalog = { path = "../multicatalog" }
+soul-audio-catalog = { path = "../catalog", features = ["std"] }
+soul-audio-playlist = { path = "../playlist" }
+soul-audio-import = { path = "../import" }
+soul-audio-lyrics = { path = "../lyrics" }
+# `std` for `read_owned` (the owned/alloc tag reader) in the embedded-lyrics fallback.
+soul-audio-tags = { path = "../tags", features = ["std"] }
+embedded-io-adapters = { workspace = true, features = ["std"] }
+anyhow = "1"
+
+[dev-dependencies]
+soul-audio-index = { path = "../index", features = ["build"] }

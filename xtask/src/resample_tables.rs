@@ -1,4 +1,4 @@
-//! Generates `crates/soul-audio-core/src/resample_tables.rs` — Kaiser-windowed
+//! Generates `crates/core/src/resample_tables.rs` — Kaiser-windowed
 //! sinc prototype tables for the resampler, in the **libsamplerate** layout:
 //! a single oversampled *half* of the (symmetric) prototype, walked by the kernel
 //! with a ratio-scaled increment so the cutoff and effective tap count adapt to
@@ -75,7 +75,7 @@ fn emit_arr(name: &str, t: &[f32], out: &mut String) {
     out.push_str("];\n");
 }
 
-const TABLES_PATH: &str = "crates/soul-audio-core/src/resample_tables.rs";
+const TABLES_PATH: &str = "crates/core/src/resample_tables.rs";
 
 /// Regenerate the coefficient-table source file.
 pub fn run() -> Result<(), String> {

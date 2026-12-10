@@ -13,7 +13,7 @@ updates:
     ignore:
       # `coreaudio-rs` is deliberately pinned to the 0.11 line **cpal depends
       # on**, so the graph carries one copy of the CoreAudio bindings (see the
-      # comment on the dependency in `crates/soul-audio-desktop/Cargo.toml`).
+      # comment on the dependency in `crates/desktop/Cargo.toml`).
       #
       # 0.12+ replaced the `coreaudio-sys` bindgen bindings with the `objc2-*`
       # crates, so moving ahead of cpal means two independent binding stacks

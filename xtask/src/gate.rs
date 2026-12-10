@@ -108,14 +108,22 @@ fn classify(files: &[String]) -> Scope {
     let mut pkgs = BTreeSet::new();
     for f in files {
         if let Some(rest) = f.strip_prefix("crates/") {
-            let pkg = rest.split('/').next().unwrap_or("");
-            if pkg.is_empty() {
+            let dir = rest.split('/').next().unwrap_or("");
+            if dir.is_empty() {
                 return Scope::Full(format!("unclassified path: {f}"));
             }
-            if SHARED_CRATES.contains(&pkg) {
+            // Directories are short (`crates/queue`) but packages keep the
+            // `soul-audio-` prefix (`soul-audio-queue`); architecture-tests is
+            // the one crate whose directory already equals its package name.
+            let pkg = if dir == "architecture-tests" {
+                dir.to_string()
+            } else {
+                format!("soul-audio-{dir}")
+            };
+            if SHARED_CRATES.contains(&pkg.as_str()) {
                 return Scope::Full(format!("shared no_std crate changed ({pkg})"));
             }
-            pkgs.insert(pkg.to_string());
+            pkgs.insert(pkg);
         } else if f.starts_with("docs/") || f.ends_with(".md") || f == "LICENSE" {
             // Docs never affect a build — ignore.
         } else {
@@ -241,7 +249,7 @@ mod tests {
     #[test]
     fn leaf_crate_scopes_to_itself() {
         assert_eq!(
-            scope(&["crates/soul-audio-multicatalog/src/lib.rs"]).unwrap(),
+            scope(&["crates/multicatalog/src/lib.rs"]).unwrap(),
             vec!["soul-audio-multicatalog".to_string()]
         );
     }
@@ -250,9 +258,9 @@ mod tests {
     fn multiple_leaf_crates_collect_deduped() {
         assert_eq!(
             scope(&[
-                "crates/soul-audio-import/src/lib.rs",
-                "crates/soul-audio-cli/src/main.rs",
-                "crates/soul-audio-import/Cargo.toml",
+                "crates/import/src/lib.rs",
+                "crates/cli/src/main.rs",
+                "crates/import/Cargo.toml",
             ])
             .unwrap(),
             vec![
@@ -271,7 +279,7 @@ mod tests {
     #[test]
     fn the_eq_crate_forces_full_because_it_is_shared_and_no_std() {
         assert!(
-            scope(&["crates/soul-audio-eq/src/lib.rs"]).is_err(),
+            scope(&["crates/eq/src/lib.rs"]).is_err(),
             "a change to soul-audio-eq must force the FULL gate: it is strictly no_std, it feeds \
              the DAP cross-build, and it owns the values signal_integrity.rs pins"
         );
@@ -295,16 +303,16 @@ mod tests {
         // always-tested list is doing real work rather than being masked by
         // everything forcing full anyway.
         assert!(
-            scope(&["crates/soul-audio-multicatalog/src/lib.rs"]).is_ok(),
+            scope(&["crates/multicatalog/src/lib.rs"]).is_ok(),
             "a leaf crate should still scope, otherwise ALWAYS_TESTED is untested in practice"
         );
     }
 
     #[test]
     fn shared_crate_forces_full() {
-        assert!(scope(&["crates/soul-audio-index/src/lib.rs"]).is_err());
-        assert!(scope(&["crates/soul-audio-core/src/decode.rs"]).is_err());
-        assert!(scope(&["crates/soul-audio-firmware/src/main.rs"]).is_err());
+        assert!(scope(&["crates/index/src/lib.rs"]).is_err());
+        assert!(scope(&["crates/core/src/decode.rs"]).is_err());
+        assert!(scope(&["crates/firmware/src/main.rs"]).is_err());
     }
 
     #[test]
@@ -331,19 +339,13 @@ mod tests {
 
     #[test]
     fn a_shared_change_dominates_a_leaf_change() {
-        assert!(
-            scope(&[
-                "crates/soul-audio-multicatalog/src/lib.rs",
-                "crates/soul-audio-tags/src/lib.rs",
-            ])
-            .is_err()
-        );
+        assert!(scope(&["crates/multicatalog/src/lib.rs", "crates/tags/src/lib.rs",]).is_err());
     }
 
     #[test]
     fn docs_alongside_a_leaf_change_keep_the_leaf() {
         assert_eq!(
-            scope(&["README.md", "crates/soul-audio-cli/src/main.rs",]).unwrap(),
+            scope(&["README.md", "crates/cli/src/main.rs",]).unwrap(),
             vec!["soul-audio-cli".to_string()]
         );
     }
