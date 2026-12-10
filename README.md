@@ -7,20 +7,20 @@
 ![Soul Audio](docs/soul-mark-dark.png#gh-dark-mode-only)
 ![Soul Audio](docs/soul-mark-light.png#gh-light-mode-only)
 
-# soul-audio-core
+# Soul Audio Core
 
 A cross-platform, **`no_std` / no-alloc / `forbid(unsafe_code)`** audio
-**decode + resample + playback** library in Rust — one core that runs identically
+**decode + resample + playback** library in Rust - one core that runs identically
 on the desktop and on an STM32H743 (bare-metal, Embassy).
 
 The pipeline is **decode → resample → sink**:
 
 - **Decode** WAV, FLAC (incl. FLAC-in-Ogg), MP3 (Layers I/II/III), AAC (AAC-LC,
   HE-AAC/SBR, HE-AACv2/PS), ALAC, Ogg Vorbis, Opus, and DSD to interleaved `i32`
-  PCM. Every codec is a from-scratch Rust decoder — no C bindings.
+  PCM. Every codec is a from-scratch Rust decoder - no C bindings.
 - **Resample** to any rate with a windowed-sinc converter (anti-aliased both
   directions, Fast/HQ tiers, runtime-variable ratio).
-- **Play** through a `Sink` — a cpal output device on the desktop (an SAI/I²S DMA
+- **Play** through a `Sink` - a cpal output device on the desktop (an SAI/I²S DMA
   sink on the STM32 is implemented, pending on-hardware bring-up).
 
 Every codec is validated against external references (ffmpeg, minimp3, kjmp2,
@@ -34,22 +34,22 @@ allows, and the whole decode + seek surface is fuzzed for panic/hang safety.
 | **WAV** | PCM integer (8/16/24/32), IEEE float (32/64), G.711 A-law/µ-law, IMA/DVI-ADPCM, RF64/BW64 (>4 GiB), RIFX (big-endian), up to 8 channels |
 | **FLAC** | Full decode, optional CRC-8/16 verification, up to 8 channels, sample-accurate seeking, **FLAC-in-Ogg** (also sample-accurate seeking). Hi-res included: the subset's larger blocks above 48 kHz (8192 at 96 kHz, 16384 at 192 kHz) decode bit-exact, with the decode planes sized from the stream's own declared block size |
 | **MP3** | MPEG-1/2/2.5 **Layers I, II, and III**, VBR (Xing/Info/VBRI), frame-granular + time seeking |
-| **AAC** *(opt-in)* | **AAC-LC** (mono … 7.1, incl. 5.1 multichannel), **HE-AAC** (SBR), **HE-AACv2** (Parametric Stereo); MP4/M4A and raw ADTS (`.aac`); sample-accurate seeking. **Behind the `aac` feature and off by default** — AAC is patent-encumbered (Via LA), and a clean-room implementation does not clear it, so a default build declines an AAC stream as `Unsupported` |
+| **AAC** *(opt-in)* | **AAC-LC** (mono … 7.1, incl. 5.1 multichannel), **HE-AAC** (SBR), **HE-AACv2** (Parametric Stereo); MP4/M4A and raw ADTS (`.aac`); sample-accurate seeking. **Behind the `aac` feature and off by default** - AAC is patent-encumbered (Via LA), and a clean-room implementation does not clear it, so a default build declines an AAC stream as `Unsupported` |
 | **ALAC** | Apple Lossless, MP4/M4A container, sample-accurate seeking |
 | **Vorbis** | Ogg Vorbis, full decode (floor 1), up to 8 channels (5.1/7.1), page-granular seeking |
-| **Opus** | From-scratch RFC 6716 decoder — SILK, CELT, and hybrid modes; Ogg-encapsulated (RFC 7845), RFC 8251-conformant; mono/stereo sample-accurate seeking, plus multichannel surround (5.1/7.1, mapping family 1/255; decode-only) |
+| **Opus** | From-scratch RFC 6716 decoder - SILK, CELT, and hybrid modes; Ogg-encapsulated (RFC 7845), RFC 8251-conformant; mono/stereo sample-accurate seeking, plus multichannel surround (5.1/7.1, mapping family 1/255; decode-only) |
 | **DSD** | DSF and DFF/DSDIFF, DoP passthrough, decimation to PCM, DST decompression |
-| **AIFF / AIFF-C** | Big-endian integer PCM (8/16/24/32, true depth preserved) and the `sowt` little-endian variant, IEEE float (32/64), G.711 A-law/µ-law — the same conversion path WAV uses |
-| **WavPack** | **Lossless** `.wv`: 8/16/24-bit integer, joint stereo, the full decorrelation term set, and **multichannel** (5.0/5.1 — a frame is a run of ≤2-channel sub-blocks stitched at their channel offsets, with the stream's WAVEFORMATEXTENSIBLE mask giving the layout; verified bit-exact against ffmpeg). Hybrid/lossy, float, DSD and the `wvc`/`wvx` streams decline as `Unsupported`, as does a file whose encoder chose blocks larger than the staging region: files from WavPack's own encoder decode at every rate (it uses ~0.25 s blocks), but **ffmpeg-encoded stereo above 48 kHz** is declined for now (~0.5 s blocks) — see the module doc and #170 |
+| **AIFF / AIFF-C** | Big-endian integer PCM (8/16/24/32, true depth preserved) and the `sowt` little-endian variant, IEEE float (32/64), G.711 A-law/µ-law - the same conversion path WAV uses |
+| **WavPack** | **Lossless** `.wv`: 8/16/24-bit integer, joint stereo, the full decorrelation term set, and **multichannel** (5.0/5.1 - a frame is a run of ≤2-channel sub-blocks stitched at their channel offsets, with the stream's WAVEFORMATEXTENSIBLE mask giving the layout; verified bit-exact against ffmpeg). Hybrid/lossy, float, DSD and the `wvc`/`wvx` streams decline as `Unsupported`, as does a file whose encoder chose blocks larger than the staging region: files from WavPack's own encoder decode at every rate (it uses ~0.25 s blocks), but **ffmpeg-encoded stereo above 48 kHz** is declined for now (~0.5 s blocks) - see the module doc and #170 |
 | **CAF** | Apple Core Audio Format: `lpcm` (integer 8/16/24/32, big- **or** little-endian, and IEEE float) and `alac`; reads the `chan` channel layout, and handles a `data` chunk declared "to end of file" |
-| **Matroska / WebM** | `.mka`/`.webm` audio: **Opus**, **FLAC**, and **AAC** (opt-in, as above) through `open`; **Vorbis** decodes too but is constructed by hand (it needs the arena). Seeking uses the container Cues index — frame-granular at its ms resolution, sample-exact for FLAC, with a linear fallback when a file has no Cues |
+| **Matroska / WebM** | `.mka`/`.webm` audio: **Opus**, **FLAC**, and **AAC** (opt-in, as above) through `open`; **Vorbis** decodes too but is constructed by hand (it needs the arena). Seeking uses the container Cues index - frame-granular at its ms resolution, sample-exact for FLAC, with a linear fallback when a file has no Cues |
 
 Output is interleaved `i32` in the source's sample range (16/24/32-bit), matching
 across every format.
 
 `open` handles WAV, AIFF/AIFF-C, FLAC, Ogg-FLAC, MP3, ALAC, Opus, WavPack, CAF,
-and Matroska/WebM directly — plus AAC (MP4 + ADTS) when the `aac` feature is on.
-**DSD** and **Ogg Vorbis** are constructed by hand instead of through `open` —
+and Matroska/WebM directly - plus AAC (MP4 + ADTS) when the `aac` feature is on.
+**DSD** and **Ogg Vorbis** are constructed by hand instead of through `open` -
 DSD needs an explicit output mode (native / DoP / decimate) and Vorbis needs a
 caller-provided decode arena (see the DSD section below).
 
@@ -69,7 +69,7 @@ cargo run --release -p soul-audio-cli -- render a.flac b.mp3 --out mix.pcm --rat
 cargo run --release -p soul-audio-cli --features playback -- play a.flac b.mp3 c.wav
 ```
 
-`render` is the offline counterpart of `play` — the same `Engine`/`Deck` pipeline
+`render` is the offline counterpart of `play` - the same `Engine`/`Deck` pipeline
 into a file `Sink` instead of cpal. Because it needs no hardware, it is how the
 playback pipeline is tested end-to-end in CI (`crates/cli/tests/e2e.rs`
 asserts gapless concatenation, resampling, and channel mapping on the rendered
@@ -80,7 +80,7 @@ default build omits it and prints a hint. Tracks play back-to-back with no gap
 (the next one is decoded ahead on a loader thread), e.g.:
 
 ```
-device: 48000 Hz 2ch (canonical 24-bit) — 3 track(s)
+device: 48000 Hz 2ch (canonical 24-bit) - 3 track(s)
 ▶ track 0
 ▶ track 1 (gapless)
 ▶ track 2 (gapless)
@@ -95,7 +95,7 @@ The crate is not on crates.io yet; depend on it by path or git:
 
 ```toml
 [dependencies]
-soul-audio-core = { git = "https://…/soul-audio-core", package = "soul-audio-core" }
+soul-audio-core = { git = "https://…/core", package = "soul-audio-core" }
 ```
 
 ### Decode a file to PCM
@@ -123,7 +123,7 @@ loop {
 }
 ```
 
-The buffer can be any size — the decoder emits what fits and keeps the rest.
+The buffer can be any size - the decoder emits what fits and keeps the rest.
 `decode_into` never allocates. For very large files, stream the bytes instead of
 reading them all: wrap a `std::fs::File` with
 [`embedded-io-adapters`](https://crates.io/crates/embedded-io-adapters) and the
@@ -161,20 +161,20 @@ loop {
 Playback is a portable mechanism plus a per-platform shell. The library gives you
 two pieces; you supply the concrete `Sink` and the track source:
 
-- **`Deck<Sink, Decoder, PRELOAD>`** — the producer-side player. Per block it does
+- **`Deck<Sink, Decoder, PRELOAD>`** - the producer-side player. Per block it does
   **decode → resample → normalize → volume → channel-map → write**, resampling only
   when rates differ and duplicating mono → stereo automatically. It holds `PRELOAD`
   already-opened decoders and swaps to one at end-of-track for **gapless**
   transitions. It normalizes every track to canonical 24-bit, so the sink is
   bit-depth-agnostic. Transport: `load` / `preload` / `advance` / `play` / `pause` /
   `stop` / `seek` / `set_volume`; `pump()` does one block and returns `Progress`.
-- **`soul-audio-engine`'s `Engine`** — the queue on top of a `Deck`: a cursor,
+- **`soul-audio-engine`'s `Engine`** - the queue on top of a `Deck`: a cursor,
   `Normal`/`RepeatOne`/`RepeatAll`, and `next`/`prev`/`goto`. It decides which track
   index plays next and drives the deck's gapless preload, doing **no I/O**: it emits
   `poll_open() -> Option<index>` and you hand the opened decoder back via
   `provide(index, decoder)`. Opening (slow) happens on your loader thread.
 
-Both are `no_std`, no-alloc, sync — the same code runs on the STM32 and the desktop.
+Both are `no_std`, no-alloc, sync - the same code runs on the STM32 and the desktop.
 Output goes to any `Sink`:
 
 ```rust
@@ -188,20 +188,20 @@ pub trait Sink {
 ```
 
 `Sink::write` applies backpressure (blocks when the device buffer is full), which
-paces the pump to the device clock — the same shape works for an embedded DMA sink,
+paces the pump to the device clock - the same shape works for an embedded DMA sink,
 where "block" means "wait for the next DMA buffer". The concrete sink owns a
 lock-free SPSC ring whose consumer is the real-time callback / DMA ISR.
 
 The desktop wiring is a worked example: the cpal `Sink` is in
 [`crates/cli/src/cpal_sink.rs`](crates/cli/src/cpal_sink.rs),
 and the pump-thread + loader-thread driver over the `Engine` is in
-[`crates/cli/src/driver.rs`](crates/cli/src/driver.rs) — copy
+[`crates/cli/src/driver.rs`](crates/cli/src/driver.rs) - copy
 them, or implement `Sink` + a loader for your own platform.
 
 ### Seeking
 
 The `AnyDecoder` that `open` returns seeks over a **seekable** source (one
-backed by a slice or file — not a live stream; the `SeekSource` bound enforces
+backed by a slice or file - not a live stream; the `SeekSource` bound enforces
 this at compile time), and so do the concrete decoders directly:
 
 ```rust,ignore
@@ -218,7 +218,7 @@ AAC (AAC-LC/HE-AAC/HE-AACv2, MP4 + ADTS), ALAC, and Opus are **sample-accurate**
 MP3 is **frame-granular** (a short warm-up transient after a seek, inherent to
 the format). An out-of-range target clamps to the stream length rather than
 erroring. (DSD and Ogg Vorbis, constructed directly rather than via `open`,
-expose their own `seek_to` — Vorbis page-granular.)
+expose their own `seek_to` - Vorbis page-granular.)
 
 ### DSD
 
@@ -237,7 +237,7 @@ let n = pcm.decode_into(&mut buf)?;               // via the Decoder trait
 ```
 
 `DopAdapter` instead wraps the 1-bit stream in DoP frames for a DoP-capable DAC.
-Each frame is a 24-bit word — `0x05`/`0xFA` marker byte, then 16 DSD bits —
+Each frame is a 24-bit word - `0x05`/`0xFA` marker byte, then 16 DSD bits -
 delivered as a **canonical signed-24 sample**: the word's bit pattern
 sign-extended, so a `0xFA`-marked word is a negative `i32`. Read the word back
 as `sample as u32 & 0x00FF_FFFF`; the device must run at `dsd_rate / 16`,
@@ -262,7 +262,7 @@ bytes ─▶ probe ─▶ Decoder ─▶ [Resampler] ─▶ normalize ─▶ Dec
 - **`soul-audio-engine`** (also `no_std`) is the portable queue on top of a `Deck`:
   cursor + repeat modes + `next`/`prev`/`goto`, driving gapless preload with no I/O.
 - The **concrete sinks and track sources** live in the shells because they need
-  std / hardware — cpal on the desktop, SAI/I²S DMA on the STM32. The `Deck` +
+  std / hardware - cpal on the desktop, SAI/I²S DMA on the STM32. The `Deck` +
   `Engine` above them are identical on both.
 - Async lives only in the firmware shell (Embassy, for DMA/I²S); the core stays
   runtime-agnostic.
@@ -295,7 +295,7 @@ cargo build -p soul-audio-core --target thumbv7em-none-eabihf --no-default-featu
 
 The playback pipeline is verified end-to-end **without an audio device**: the
 `render` command runs the same engine/deck path as `play` into a file, and
-`crates/cli/tests/e2e.rs` asserts on the rendered PCM — gapless
+`crates/cli/tests/e2e.rs` asserts on the rendered PCM - gapless
 concatenation, resampling (up/down), channel mapping, plus FFT signal analysis
 for pitch, level, cleanliness (SFDR) and stereo routing. Real per-format
 fixtures in `testdata/` are decoded in the same suite and checked bit-exact
@@ -306,7 +306,7 @@ cargo xtask qa-audio             # by-ear QA: play every testdata/ fixture + a g
 cargo xtask bench-check          # release benches vs the .soulidx budgets (own CI job, not in `ci`)
 ```
 
-`qa-audio` is the one check tests can't make — that it actually *sounds* right
+`qa-audio` is the one check tests can't make - that it actually *sounds* right
 through a real device. It plays the same signal in each format (WAV/FLAC/MP3/
 Ogg-FLAC, plus a DSD64 DSF decimated to PCM) with what to listen for, then a
 gapless WAV→FLAC queue. Needs the `playback` feature (pulled in automatically).
@@ -331,28 +331,28 @@ the RFC 8251 test vectors. Decode goldens generated with ffmpeg.
 
 ## License
 
-Licensed under the **[Apache License 2.0](LICENSE)** — fully open source, free to
+Licensed under the **[Apache License 2.0](LICENSE)** - fully open source, free to
 use, modify, and redistribute, including in commercial and closed-source
 products. Copyright © 2026 datadir s. r. o. (Sebastián Stupák). See
 [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ### Why open source
 
-We ship this in the open because we can get things wrong — and audio codecs are
+We ship this in the open because we can get things wrong - and audio codecs are
 an easy place to get things wrong. We'd rather you could read the code, check our
 math, fix it, and build on it than take our word for it. The whole point is to
-let the community build on this effort — another player, an embedded target, a
-decoder you lift into your own project — instead of reinventing it from the specs.
+let the community build on this effort - another player, an embedded target, a
+decoder you lift into your own project - instead of reinventing it from the specs.
 
-### Credit — a request, not a requirement
+### Credit - a request, not a requirement
 
 If you ship something built on soul-audio-core, we'd genuinely love a visible
-mention — drop this anywhere users can see it (an About / Credits screen or your
+mention - drop this anywhere users can see it (an About / Credits screen or your
 docs):
 
 > Powered by **[Soul Audio](https://github.com/soulaudio)**
 
-It's a courtesy we appreciate, not a license condition — and please also keep the
+It's a courtesy we appreciate, not a license condition - and please also keep the
 upstream credits in **Credits** above. The name "Soul Audio" and the logo are
 trademarks of datadir s. r. o.; please use them to credit us, not in a way that
 implies we endorse your product.
