@@ -45,25 +45,154 @@ impl FakeEmitter {
 
 // No native listener yet on Linux: the sound server migrates streams below
 // cpal, so the poll fallback plus the reactive SinkError::Closed path (Plan B)
-// carry recovery there. This is also the stand-in for macOS until A7 lands the
-// CoreAudio listener; narrow this further only one platform at a time to avoid
-// a duplicate-definition error against a freshly added real listener.
+// carry recovery there. macOS has its own real listener below (A7); narrow
+// this further only one platform at a time to avoid a duplicate-definition
+// error against a freshly added real listener.
 //
 // Holds the Sender (rather than dropping it) so the Receiver returned by
 // DeviceWatcher::spawn() stays open-but-silent on these targets instead of
 // disconnecting the moment the watcher starts.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 struct PlatformWatcher {
     #[allow(dead_code)]
     tx: Sender<DeviceEvent>,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl PlatformWatcher {
     fn start(tx: Sender<DeviceEvent>) -> Self {
         PlatformWatcher { tx }
     }
     fn stop(self) {}
+}
+
+// macOS: liveness + nominal-rate listeners from coreaudio-rs's safe
+// `macos_helpers` wrapper -- the same wrapper `sink.rs`'s `DeviceAlive` already
+// uses under this crate's `forbid(unsafe_code)`. There is no safe wrapper for
+// `kAudioHardwarePropertyDefaultOutputDevice` (a hand-rolled
+// `AudioObjectAddPropertyListener` would need `unsafe`, which this crate
+// forbids), so `DefaultOutputChanged` is NOT pushed natively here; it is
+// covered entirely by Plan B's cross-platform ~1Hz poll (B3) instead. This
+// section only ever posts `CurrentDeviceInvalidated`.
+//
+// `AliveListener` is state-only in this coreaudio-rs version (no push
+// channel), so it is polled on a dedicated thread; `RateListener` pushes
+// through its own `Sender<f64>`, so that side is purely reactive
+// (`recv_timeout` doubles as the poll tick for the alive check). Both
+// listeners are boxed before `register()` -- CoreAudio keeps a raw pointer to
+// each as its client data, so the listener must not move after registering,
+// the same reason `sink.rs`'s `DeviceAlive::watch` boxes its `AliveListener`
+// -- and live on this thread until `stop()` joins it, so their `Drop`
+// unregisters them before the thread exits.
+#[cfg(target_os = "macos")]
+const MAC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(target_os = "macos")]
+struct MacWatchHandle {
+    shutdown_tx: Sender<()>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacWatchHandle {
+    fn register(tx: Sender<DeviceEvent>) -> Option<Self> {
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let join = std::thread::Builder::new()
+            .name("soul-audio-device-watch".to_string())
+            .spawn(move || watch_mac_device(tx, shutdown_rx))
+            .ok()?;
+        Some(MacWatchHandle {
+            shutdown_tx,
+            join: Some(join),
+        })
+    }
+
+    fn stop(mut self) {
+        // Best-effort: if the thread already exited on its own (e.g. it never
+        // resolved a device), the send is a silent no-op and join() returns
+        // immediately.
+        let _ = self.shutdown_tx.send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+// Runs entirely on its own thread: resolve the current default output
+// device, register a boxed AliveListener and a boxed RateListener on it,
+// then park polling both until told to stop. If there is no default output
+// device (a headless CI runner) or both registrations fail, there is
+// nothing to watch; just park so stop() still joins cleanly.
+#[cfg(target_os = "macos")]
+fn watch_mac_device(tx: Sender<DeviceEvent>, shutdown_rx: std::sync::mpsc::Receiver<()>) {
+    use coreaudio::audio_unit::macos_helpers as hal;
+
+    let Some(device_id) = hal::get_default_device_id(false) else {
+        let _ = shutdown_rx.recv();
+        return;
+    };
+
+    let mut alive_listener = Box::new(hal::AliveListener::new(device_id));
+    let alive_registered = alive_listener.register().is_ok();
+
+    let (rate_tx, rate_rx) = std::sync::mpsc::channel::<f64>();
+    let mut rate_listener = Box::new(hal::RateListener::new(device_id, Some(rate_tx)));
+    let rate_registered = rate_listener.register().is_ok();
+
+    if !alive_registered && !rate_registered {
+        let _ = shutdown_rx.recv();
+        return;
+    }
+
+    let mut was_alive = true;
+    loop {
+        match rate_rx.recv_timeout(MAC_POLL_INTERVAL) {
+            // A nominal-rate change invalidates whatever stream was opened at
+            // the old rate; the new rate value itself is not needed, only
+            // that it changed.
+            Ok(_rate) => {
+                let _ = tx.send(DeviceEvent::CurrentDeviceInvalidated);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if shutdown_rx.try_recv().is_ok() {
+            break;
+        }
+        // AliveListener only maintains a state flag (no push channel in this
+        // coreaudio-rs version); poll it here and post only on the alive ->
+        // not-alive transition, so one unplug produces one event instead of
+        // one per tick.
+        let now_alive = alive_listener.is_alive();
+        if was_alive && !now_alive {
+            let _ = tx.send(DeviceEvent::CurrentDeviceInvalidated);
+        }
+        was_alive = now_alive;
+    }
+
+    drop(rate_listener);
+    drop(alive_listener);
+}
+
+#[cfg(target_os = "macos")]
+struct PlatformWatcher {
+    // Owns the dedicated thread that registers and polls the listeners; its
+    // Drop (via stop()'s join) unregisters them before the thread exits.
+    handle: Option<MacWatchHandle>,
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformWatcher {
+    fn start(tx: Sender<DeviceEvent>) -> Self {
+        PlatformWatcher {
+            handle: MacWatchHandle::register(tx),
+        }
+    }
+    fn stop(self) {
+        if let Some(handle) = self.handle {
+            handle.stop();
+        }
+    }
 }
 
 // Windows: a real IMMNotificationClient listener registered on a dedicated,
