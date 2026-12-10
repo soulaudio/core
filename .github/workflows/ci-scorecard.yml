@@ -1,4 +1,4 @@
-name: Scorecard
+name: CI - Scorecard
 
 # OpenSSF Scorecard — scores the repo's supply-chain / security posture (branch
 # protection, pinned dependencies, token permissions, dangerous workflows, …).

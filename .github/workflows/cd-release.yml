@@ -1,4 +1,4 @@
-name: CD
+name: CD - Release
 
 # Cut a GitHub release when a version tag is pushed. The full gate must pass
 # first. (Publishing the crates to crates.io can be added here later, once the

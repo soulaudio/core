@@ -1,4 +1,4 @@
-name: CodeQL
+name: CI - CodeQL
 
 # Static analysis (SAST) for the Rust workspace. Rust CodeQL is GA and the only
 # supported build mode is `none`: the rust-analyzer-based extractor reads the
