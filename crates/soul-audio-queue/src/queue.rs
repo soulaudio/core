@@ -23,6 +23,12 @@ where
     pos: usize,
     /// `Some` = shuffled by this seed; `None` = linear.
     seed: Option<u64>,
+    /// A single-transposition overlay on the seed permutation, `(play_pos, natural)`: holds the
+    /// current track at a CHOSEN play position (the one it already had) when shuffle is toggled,
+    /// instead of the random spot the bare permutation would put it, so the number of tracks still
+    /// upcoming does not jump across toggles. Swaps that position with wherever the permutation
+    /// naturally maps the current track.
+    anchor: Option<(usize, usize)>,
     upnext: Up,
     /// `prev` history: `(handle, natural source index)`. The natural index is
     /// seed-invariant, so `prev` resolves the correct source anchor even if
@@ -48,6 +54,7 @@ where
             cur: None,
             pos: 0,
             seed: None,
+            anchor: None,
             upnext,
             history,
             repeat: Repeat::Off,
@@ -62,6 +69,8 @@ where
     pub fn set_source(&mut self, ctx: C, start: usize) {
         self.ctx = ctx;
         self.history.clear();
+        // The anchor is a position in the OLD context; a fresh context invalidates it.
+        self.anchor = None;
         self.reseat_from_pos(start);
     }
 
@@ -78,11 +87,25 @@ where
         if on == self.seed.is_some() && (!on || self.seed == Some(seed)) {
             return;
         }
-        // Anchor: keep the current natural index fixed across the change.
+        // The current track keeps playing; only the ORDER of what is upcoming changes.
         let natural_now = self.natural(self.pos);
+        let keep_pos = self.pos;
+        self.anchor = None;
         self.seed = on.then_some(seed);
-        // Recompute pos so `cur` stays the same track under the new ordering.
-        self.pos = self.play_pos(natural_now);
+        if on {
+            // Hold the current track at its CURRENT play position, so toggling shuffle reorders the
+            // upcoming tracks WITHOUT changing how many are still to play. A bare seed change drops
+            // the current track to its random position under the new permutation, randomly changing
+            // how many tracks sit "ahead" vs "already played" (so the count of songs still to play
+            // jumped on every toggle). The anchor is a single transposition holding the current
+            // track at its position while the stateless permutation orders the rest.
+            let base_pos = self.play_pos(natural_now);
+            self.anchor = (base_pos != keep_pos).then_some((keep_pos, natural_now));
+            self.pos = keep_pos;
+        } else {
+            // Linear: resume natural order from the current track's natural position.
+            self.pos = natural_now;
+        }
     }
 
     /// Regenerate the shuffle order with a new seed (must be shuffled), keeping
@@ -95,20 +118,49 @@ where
 
     // --- internal helpers --------------------------------------------------
 
-    /// Natural (unshuffled) index for a play-order position.
-    fn natural(&self, p: usize) -> usize {
+    /// The bare seed permutation (no anchor): natural index at play-order position `p`.
+    fn base_natural(&self, p: usize) -> usize {
         match self.seed {
             Some(s) => shuffle_index(s, p, self.ctx.len()),
             None => p,
         }
     }
 
-    /// Play-order position for a natural index (inverse of `natural`).
-    fn play_pos(&self, natural: usize) -> usize {
+    /// Inverse of [`base_natural`](Self::base_natural): play-order position of a natural index.
+    fn base_play_pos(&self, natural: usize) -> usize {
         match self.seed {
             Some(s) => unshuffle_index(s, natural, self.ctx.len()),
             None => natural,
         }
+    }
+
+    /// Natural (unshuffled) index for a play-order position, with the [`anchor`](Self::anchor)
+    /// transposition applied so the current track sits at its chosen position.
+    fn natural(&self, p: usize) -> usize {
+        if let Some((apos, anat)) = self.anchor {
+            if p == apos {
+                return anat;
+            }
+            // The position the bare permutation maps to the anchor track takes the track the
+            // bare permutation had at the anchor position (the two swapped positions).
+            if self.base_natural(p) == anat {
+                return self.base_natural(apos);
+            }
+        }
+        self.base_natural(p)
+    }
+
+    /// Play-order position for a natural index (inverse of [`natural`](Self::natural)).
+    fn play_pos(&self, natural: usize) -> usize {
+        if let Some((apos, anat)) = self.anchor {
+            if natural == anat {
+                return apos;
+            }
+            if self.base_play_pos(natural) == apos {
+                return self.base_play_pos(anat);
+            }
+        }
+        self.base_play_pos(natural)
     }
 
     /// The source handle at play-order position `p`.
@@ -428,6 +480,10 @@ where
             cur: snap.cur,
             pos: snap.pos.min(len.saturating_sub(1)),
             seed: snap.seed,
+            // `cur` is restored verbatim, so a restart re-derives the shuffle order from the bare
+            // seed (the toggle-time anchor is not persisted). TODO: persist the anchor in Snapshot
+            // so a restored shuffle session keeps the exact play order it had.
+            anchor: None,
             upnext: up,
             history: hist,
             repeat: snap.repeat,
@@ -721,6 +777,54 @@ mod tests {
             Some(restored),
             "pos anchor survives reshuffle"
         );
+    }
+
+    #[test]
+    fn toggling_shuffle_keeps_the_current_and_the_upcoming_count_stable() {
+        // User repro: play an album part-way, then toggle shuffle on/off repeatedly. The current
+        // track must keep playing and the COUNT of songs still to play must NOT jump (shuffle
+        // reorders the upcoming without moving the current track forward or back in the queue).
+        let items = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let mut s = q(&items);
+        s.advance(Advance::Natural);
+        s.advance(Advance::Natural);
+        s.advance(Advance::Natural);
+        let cur = s.current().unwrap();
+        let upcoming_before = s.upcoming_iter().count();
+        assert_eq!(
+            (cur, upcoming_before),
+            (40, 4),
+            "on the 4th of 8 tracks, 4 still upcoming"
+        );
+        let mut seed = 100;
+        for i in 0..8 {
+            s.set_shuffle(i % 2 == 0, seed);
+            seed += 1;
+            assert_eq!(
+                s.current(),
+                Some(cur),
+                "the current track keeps playing across toggles"
+            );
+            assert_eq!(
+                s.upcoming_iter().count(),
+                upcoming_before,
+                "toggling shuffle must not change how many tracks are still upcoming (no jump)"
+            );
+            // Every upcoming track is a distinct real context track, and never the current one.
+            let up: Vec<u32> = s.upcoming_iter().collect();
+            let mut uniq = up.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            assert_eq!(
+                uniq.len(),
+                up.len(),
+                "no repeats within the upcoming window"
+            );
+            assert!(
+                up.iter().all(|t| items.contains(t) && *t != cur),
+                "upcoming are other context tracks"
+            );
+        }
     }
 
     // --- bounded "Up Next" projection (upcoming_iter / upcoming_n) -----------
