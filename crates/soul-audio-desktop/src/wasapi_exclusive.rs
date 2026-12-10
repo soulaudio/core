@@ -248,7 +248,13 @@ impl Sink for WasapiExclusiveSink {
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
+        // Wait for the render thread to play out what's buffered; device lost (the
+        // render thread saw AUDCLNT_E_DEVICE_INVALIDATED and exited without draining
+        // the ring) -> Closed, instead of spinning here forever. Mirrors CpalSink::flush.
         while self.prod.occupied_len() > 0 {
+            if device_lost(&self.errored) {
+                return Err(SinkError::Closed);
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         Ok(())
@@ -411,9 +417,9 @@ fn map_init_error(e: &dyn core::fmt::Display) -> ExclusiveError {
 /// Whether a WASAPI call failed with `AUDCLNT_E_DEVICE_INVALIDATED` (HRESULT
 /// `0x88890004`): the device this client opened on was removed, disabled, or
 /// reconfigured (format/rate change) while the exclusive stream was running. Same
-/// substring match on the formatted error as [`map_init_error`] uses for its codes —
-/// the `windows_core::Error` the `wasapi` crate wraps formats as the raw HRESULT, with
-/// no separate typed error-code accessor to match on instead.
+/// substring match on the formatted error as [`map_init_error`] uses for its codes
+/// (the `windows_core::Error` the `wasapi` crate wraps formats as the raw HRESULT,
+/// with no separate typed error-code accessor to match on instead).
 fn is_device_invalidated(e: &dyn core::fmt::Display) -> bool {
     e.to_string().to_ascii_lowercase().contains("0x88890004")
 }
@@ -519,7 +525,7 @@ fn render_thread(
                 errored.store(true, Ordering::Relaxed);
                 break;
             }
-            Err(_) => {} // other/transient — keep pacing by the event, as before
+            Err(_) => {} // other/transient (keep pacing by the event, as before)
         }
     }
     let _ = client.stop_stream();
@@ -663,7 +669,7 @@ mod tests {
     /// Mirrors `device_error_is_fatal`/`DeviceAlive::gone` in `sink.rs`: once the render
     /// thread raises `errored` (on `AUDCLNT_E_DEVICE_INVALIDATED`), `device_lost` must see
     /// it so `WasapiExclusiveSink::write` reports `SinkError::Closed` instead of `Ok`
-    /// forever. Device-free, like the file's other tests — this exercises only the flag.
+    /// forever. Device-free, like the file's other tests (this exercises only the flag).
     #[cfg(all(test, windows))]
     #[test]
     fn exclusive_write_reports_closed_once_errored() {
@@ -673,5 +679,38 @@ mod tests {
         assert!(!device_lost(&errored));
         errored.store(true, Ordering::Relaxed);
         assert!(device_lost(&errored));
+    }
+
+    /// The flush() hang this guards against: the old `flush` was an unconditional
+    /// `while occupied_len() > 0 { sleep }` with no liveness check, so once the render
+    /// thread exits on `AUDCLNT_E_DEVICE_INVALIDATED` without draining the ring, flush
+    /// would spin forever. Device-free, like the file's other tests: a sink is built
+    /// directly (no render thread) with frames already buffered in the ring and
+    /// `errored` pre-set, as the render thread leaves it on exit, so `flush` must
+    /// return `SinkError::Closed` promptly instead of hanging.
+    #[cfg(all(test, windows))]
+    #[test]
+    fn exclusive_flush_reports_closed_once_errored() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        let (mut prod, _cons) = HeapRb::<i32>::new(16).split();
+        push_blocking(&mut prod, &[0, 0, 0, 0], || false)
+            .expect("pushing into a fresh ring never blocks");
+
+        let mut sink = WasapiExclusiveSink {
+            prod,
+            flush: Arc::new(AtomicBool::new(false)),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            stop: Arc::new(AtomicBool::new(false)),
+            errored: Arc::new(AtomicBool::new(true)),
+            thread: None,
+            name: None,
+            rate: 44_100,
+            channels: 2,
+            format: CoreFmt::Int { bits: 24 },
+        };
+
+        assert!(matches!(sink.flush(), Err(SinkError::Closed)));
     }
 }
