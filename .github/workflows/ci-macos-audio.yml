@@ -1,4 +1,4 @@
-name: CI (macOS audio)
+name: CI - macOS audio
 
 # The CoreAudio exclusive / bit-perfect sink (`soul-audio-desktop`, feature
 # `coreaudio-exclusive`) only compiles on macOS, so the Linux gate never sees it.

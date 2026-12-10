@@ -221,7 +221,8 @@ enum SetupOutcome {
 
 // Owns the dedicated thread that initializes COM, registers the listener,
 // parks until told to stop, then drops the registration (synchronous
-// unregister) and uninitializes COM.
+// unregister). COM is released when the thread exits (see run, which does not
+// call the now-unsafe wasapi::deinitialize under this crate's forbid(unsafe_code)).
 #[cfg(windows)]
 struct WatchHandle {
     shutdown_tx: Sender<()>,
@@ -264,15 +265,16 @@ impl WatchHandle {
     }
 }
 
-// Runs entirely on the dedicated thread: initialize COM, register, park,
-// then (inside setup_and_park) unregister before returning here to
-// uninitialize COM. This thread is freshly spawned solely for this function
-// and touches COM nowhere else, so initialize/uninitialize pair up on it
-// exactly once; unlike a borrowed or thread-pool thread, it cannot already be
-// in a different apartment mode, so there is no RPC_E_CHANGED_MODE case to
-// tolerate here (contrast the render thread this crate's wasapi_exclusive
-// module also owns, which uses the same initialize_mta()-and-never-uninit
-// pattern for a shorter-lived, one-shot stream thread).
+// Runs entirely on the dedicated thread: initialize COM, register, park, then
+// (inside setup_and_park) unregister before returning here. This thread is
+// freshly spawned solely for this function and touches COM nowhere else, so it
+// cannot already be in a different apartment mode: there is no RPC_E_CHANGED_MODE
+// case to tolerate here. It does NOT call wasapi::deinitialize() to balance the
+// init: wasapi 0.28 made deinitialize() unsafe, which this crate's
+// forbid(unsafe_code) disallows, and the thread is about to exit anyway, so
+// Windows releases its COM apartment on thread termination. This matches the
+// initialize_mta-and-never-uninit pattern the wasapi_exclusive render thread
+// (also owned by this crate) already uses for its one-shot stream thread.
 #[cfg(windows)]
 fn run(
     tx: Sender<DeviceEvent>,
@@ -285,8 +287,6 @@ fn run(
     }
 
     setup_and_park(tx, shutdown_rx, ready_tx);
-
-    wasapi::deinitialize();
 }
 
 #[cfg(windows)]
@@ -353,9 +353,9 @@ fn setup_and_park(
     let _ = shutdown_rx.recv();
 
     // Dropping `registration` unregisters synchronously here, before this
-    // function returns and `run` calls wasapi::deinitialize(): it waits for
-    // any callback already in flight, and our callbacks never call back into
-    // COM or block, so this cannot deadlock against them.
+    // function returns: it waits for any callback already in flight, and our
+    // callbacks never call back into COM or block, so this cannot deadlock
+    // against them.
     drop(registration);
     drop(enumerator);
 }

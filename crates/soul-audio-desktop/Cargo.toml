@@ -70,7 +70,7 @@ optional = true
 # COM sink. Also backs `wasapi-exclusive`'s AUDCLNT_SHAREMODE_EXCLUSIVE bit-
 # perfect output, bypassing the OS mixer, when that feature is on.
 [target.'cfg(windows)'.dependencies.wasapi]
-version = "0.27"
+version = "0.28"
 
 # ALSA PCM access (Linux only, MIT/Apache-2.0). Pinned to the same 0.11 line cpal 0.18
 # links on Linux so the graph keeps one copy. Its wrappers are SAFE, so this crate stays

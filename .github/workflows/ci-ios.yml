@@ -1,4 +1,4 @@
-name: CI (iOS build)
+name: CI - iOS build
 
 # First step toward an iOS Soul Player: prove the audio stack cross-compiles for iPhone
 # (aarch64-apple-ios) and the Apple-silicon simulator (aarch64-apple-ios-sim). The no_std
