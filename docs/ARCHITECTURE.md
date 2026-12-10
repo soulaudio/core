@@ -1,10 +1,10 @@
-# Soul Audio — committed architecture
+# Soul Audio - committed architecture
 
 > **This document is the committed architecture. It is the single source of
 > truth.** Changing anything here is a deliberate act: it requires a discussion
 > and an update to this document *and* the architecture tests that enforce it.
 > Code, specs, and agents must conform to this; if reality and this doc
-> disagree, that is a bug in one of them — reconcile, don't drift.
+> disagree, that is a bug in one of them - reconcile, don't drift.
 >
 > The architecture is **machine-enforced** (see §7). The tests are the
 > guardrail; this document is the explanation.
@@ -12,14 +12,14 @@
 ## 1. Essence
 
 **One `no_std` brain and one on-disk format (`.soulidx`), consumed through a
-small set of ports by three bodies — a desktop app, an e-ink DAP, and a server —
+small set of ports by three bodies - a desktop app, an e-ink DAP, and a server -
 where the only things that differ are the transport, the rendering, and how much
 you optimize on top.**
 
 The organizing principle: **the build target is the arbiter.** If code compiles
 under `no_std` + no-alloc + `forbid(unsafe_code)` + `thumbv7em-none-eabihf`, it
 belongs in the shared layer. If it cannot, it is *by definition* a platform
-adapter. Placement is not a matter of taste — it is a test (§7).
+adapter. Placement is not a matter of taste - it is a test (§7).
 
 ## 2. Committed decisions
 
@@ -53,7 +53,7 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
    `soul_audio_tags::side`, shared with the organizer.
    **Album identity** is `(album root folder, title, MusicBrainz release id)`:
    the album root is a track's folder, or its parent when that folder is a disc
-   folder (`CD1`, `Disc 2 - Liyue`, …) below the scan root — one rule,
+   folder (`CD1`, `Disc 2 - Liyue`, …) below the scan root - one rule,
    `soul_audio_tags::disc_folder`, shared by the importer and the organizer.
    Spec:
    [`shared-catalog-index-architecture`](superpowers/specs/2026-11-08-shared-catalog-index-architecture.md),
@@ -73,7 +73,7 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
    hands out are **checked** (overflow errors, never silently masks), and a
    persistent reference is `(source_uid, uid)` (`TrackRef`), not a packed id.
 7. **Local directories persist as local `.soulidx` caches** (dogfood the format,
-   avoid re-scanning big libraries; re-bake on change — a warm rescan with no
+   avoid re-scanning big libraries; re-bake on change - a warm rescan with no
    changes opens no file; incremental index *segments* are a reserved seam, the
    `DELTA` section tag). A single-file album with a cue sheet (sidecar `.cue`
    or FLAC-embedded CUESHEET) is scanned into **virtual tracks** via
@@ -92,9 +92,9 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
     `.soulidx` + audio + sync over HTTP Range. It keeps an **authoritative
     mutable store** (a real DB is fine *here*) and bakes **immutable `.soulidx`
     snapshots** (atomic swap) for clients. **SQLite/Postgres may appear only as a
-    server-side adapter — never in the core or on the DAP.**
+    server-side adapter - never in the core or on the DAP.**
 11. **Browse is pre-baked; search/filter at scale is a baked index, not a scan**
-    (scans are the DAP-card fallback only — remote/large needs few round-trips).
+    (scans are the DAP-card fallback only - remote/large needs few round-trips).
 12. **Multi-user / server write-sync is deferred but seam-reserved**: the op-log
     is multi-writer by construction; content upload + auth + permissions are a
     server-phase adapter, not a core change.
@@ -104,7 +104,7 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
     (tracks/albums/artists/side-file metadata), and `MediaStore`
     (`soul-audio-media`) for all visual **media** (cover/scan/avatar/generated/
     custom pixels). Nothing else reads a track/image/side file off disk or runs
-    an image decoder — want data, go through `Library`; want a picture, go
+    an image decoder - want data, go through `Library`; want a picture, go
     through `MediaStore`. Enforced by `sealed_reader.rs` (data) and
     `sealed_media.rs` (media), §7.
 
@@ -120,8 +120,8 @@ build.
 
 | Tier | Constraint | Members |
 | --- | --- | --- |
-| **T0 — kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-repository` (sanctioned caching read layer over the index), `soul-audio-loudness` |
-| **T1 — no_std + alloc** | `no_std`; may use `alloc`; no `std`-only dep; deps ⊆ {`embedded-io`, `libm`} ∪ T0 ∪ T1 (+ `serde` behind an **optional** feature, off by default — keeps the no-default surface within the set) | `soul-audio-queue`, `soul-audio-engine`, `soul-audio-control`, `soul-audio-eq` (RBJ EQ design; no-alloc + `libm`), `soul-audio-dsp` (DSP-chain + audio-profile model; optional serde exchange format), `soul-audio-playlist` (editable playlist model + durable track locators + cover selection; DAP-reusable), `soul-audio-history` (play-history + listening-statistics log; DAP-reusable) |
+| **T0 - kernel** | `no_std`, no-alloc, `forbid(unsafe)`; normal deps ⊆ {`embedded-io`} ∪ T0 | `soul-audio-core`, `soul-audio-tags`, `soul-audio-catalog`, `soul-audio-index` (reader surface), `soul-audio-repository` (sanctioned caching read layer over the index), `soul-audio-loudness` |
+| **T1 - no_std + alloc** | `no_std`; may use `alloc`; no `std`-only dep; deps ⊆ {`embedded-io`, `libm`} ∪ T0 ∪ T1 (+ `serde` behind an **optional** feature, off by default - keeps the no-default surface within the set) | `soul-audio-queue`, `soul-audio-engine`, `soul-audio-control`, `soul-audio-eq` (RBJ EQ design; no-alloc + `libm`), `soul-audio-dsp` (DSP-chain + audio-profile model; optional serde exchange format), `soul-audio-playlist` (editable playlist model + durable track locators + cover selection; DAP-reusable), `soul-audio-history` (play-history + listening-statistics log; DAP-reusable) |
 | **Firmware** | `no_std` binary; may depend on T0/T1 + embedded HAL; **never** a std-adapter | `soul-audio-firmware` |
 | **Std adapter** | `std`; may depend on T0/T1 + std-adapters | `soul-audio-desktop`, `soul-audio-cli`, `soul-audio-import`, `soul-audio-organize`, `soul-audio-artbake`, `soul-audio-multicatalog`, `soul-audio-library`, `soul-audio-lyrics`; *planned:* `soul-audio-remote`, `soul-audio-server`, `soul-audio-mutable` |
 | **Tests** | may depend on anything; nothing depends on it | `architecture-tests` |
@@ -142,20 +142,20 @@ Ports are defined by the consumer tier (T0/T1); adapters live in their platform
 tier. A port must never force an owned collection across it (keeps the DAP
 no-alloc and maps onto paged/range reads).
 
-## 5. Deployment topology — three bodies, one core
+## 5. Deployment topology - three bodies, one core
 
 | | Transport | Catalog | Audio | Render | Mutation |
 | --- | --- | --- | --- | --- | --- |
 | **Desktop** (Tauri) | in-process; HTTP Range for remote sources | `MultiCatalog` over local caches + remote | direct (local) / range (remote) | Svelte | op-log file |
 | **DAP** (firmware) | SD | one SD `.soulidx` | direct from SD | e-ink 1-bit | card op-file |
-| **Server** | serves HTTP Range | DB authority → baked `.soulidx` snapshot | range | — | DB + op-log sync |
+| **Server** | serves HTTP Range | DB authority → baked `.soulidx` snapshot | range | - | DB + op-log sync |
 
-## 6. Lifecycle, query mechanisms, sync (summary — depth in the specs)
+## 6. Lifecycle, query mechanisms, sync (summary - depth in the specs)
 
 - **Lifecycle:** scan (std) → catalog → **bake** (std) → `.soulidx` (+ blobs) →
   **read** (no-alloc) over file/SD/range → browse / filter / search / locate /
   decode / sink → **mutate** (op-log).
-- **Three query mechanisms:** (1) **pre-baked** (orders, facet directories —
+- **Three query mechanisms:** (1) **pre-baked** (orders, facet directories -
   albums/artists/folders/genres), (2) **shared runtime logic** (navigation, a
   no-alloc search/filter baseline, playlist ops), (3) **platform override**
   (desktop richer search index, the e-ink art baker).
@@ -184,8 +184,8 @@ ADR no test cites back.
 | Every crate is classified; deps flow one way; no_std tiers carry no std dep; firmware excludes std adapters | `tiers.rs` (manifest-driven, `cargo_metadata`) |
 | Core/catalog/index stay lean (exact allowlists) | `layering.rs` |
 | The card index is reached only through the repository or internal bakers (no direct-dep bypass) | `layering.rs` (`index_is_only_reached_through_the_repository_or_internal_bakers`) |
-| Raw reader construction (`IndexReader::new`/`CachedSource::new`) is sealed to repository/library/index — closes the symbol-level escape hatch the dep-edge tests above can't see (e.g. via `soul-audio-repository`'s public re-export) | `sealed_reader.rs` |
-| Image decode (`image::load_from_memory`/`image::ImageReader`, `jxl::api::JxlDecoder`) is sealed to `soul-audio-media`/`soul-audio-artbake`; cover-selection ranking (`COVER_STEMS`) is sealed to `soul-audio-tags` + its two sanctioned callers — the second (media) entry point of decision 13 | `sealed_media.rs` |
+| Raw reader construction (`IndexReader::new`/`CachedSource::new`) is sealed to repository/library/index - closes the symbol-level escape hatch the dep-edge tests above can't see (e.g. via `soul-audio-repository`'s public re-export) | `sealed_reader.rs` |
+| Image decode (`image::load_from_memory`/`image::ImageReader`, `jxl::api::JxlDecoder`) is sealed to `soul-audio-media`/`soul-audio-artbake`; cover-selection ranking (`COVER_STEMS`) is sealed to `soul-audio-tags` + its two sanctioned callers - the second (media) entry point of decision 13 | `sealed_media.rs` |
 | `.soulidx` round-trips (bake → read) | `soul-audio-index/tests/roundtrip.rs` |
 | `.soulidx` v9 optional sections, segments and limits round-trip | `soul-audio-index/tests/{roundtrip,v9_sections,segments,bake_stream}.rs` |
 | Desktop pipeline (scan → bake → read) | `soul-audio-import/tests/` |
@@ -198,15 +198,15 @@ ADR no test cites back.
 
 **Reserved rules:** `tiers.rs` also lists the still-planned std-adapter crates
 (`remote`/`server`/`mutable`) with their tier; the test skips crates not yet in
-the workspace and enforces the moment they appear — so a new crate can only land
+the workspace and enforces the moment they appear - so a new crate can only land
 in its documented tier. (`artbake` and `multicatalog` have since landed and are
 classified as Std adapters above.)
 
 ## 8. Specs (depth)
 
-- [`2026-11-08-shared-catalog-index-architecture`](superpowers/specs/2026-11-08-shared-catalog-index-architecture.md) — the shared layer, ports, `.soulidx`, test-first plan.
-- [`2026-11-08-dap-export-and-blobs`](superpowers/specs/2026-11-08-dap-export-and-blobs.md) — export, `art.blob`/`extended.blob`, track→file location.
-- [`2026-11-08-sources-sync-and-server`](superpowers/specs/2026-11-08-sources-sync-and-server.md) — sources/`MultiCatalog`, transports, op-log/CRDT, the three sync flows, the server.
+- [`2026-11-08-shared-catalog-index-architecture`](superpowers/specs/2026-11-08-shared-catalog-index-architecture.md) - the shared layer, ports, `.soulidx`, test-first plan.
+- [`2026-11-08-dap-export-and-blobs`](superpowers/specs/2026-11-08-dap-export-and-blobs.md) - export, `art.blob`/`extended.blob`, track→file location.
+- [`2026-11-08-sources-sync-and-server`](superpowers/specs/2026-11-08-sources-sync-and-server.md) - sources/`MultiCatalog`, transports, op-log/CRDT, the three sync flows, the server.
 - Playback/codec/engine design docs: see `docs/superpowers/specs/2026-08-*`…`2026-10-*`.
 
 ## 9. Deferred (seams reserved, not built)
@@ -215,7 +215,7 @@ Multi-user auth + permissions; content upload/ingest; server DB authority +
 snapshot baker; OpenSubsonic facade; managed-library (sync-to-device, file
 organization); cross-source dedup; incremental index segments (the `DELTA`
 section tag is reserved in v9, with no reader/writer); enrichment backend. Each
-is a new adapter or field behind an existing port — none changes the core, the
+is a new adapter or field behind an existing port - none changes the core, the
 format, or the DAP.
 
 ## 10. Change process
