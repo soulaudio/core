@@ -27,7 +27,7 @@ aac = ["soul-audio-core/aac"]
 playback = ["dep:cpal", "dep:ringbuf", "dep:tracing"]
 # WASAPI exclusive / bit-perfect output (Windows only). Reuses the shared ring + the
 # real-time fill from `playback`; adds the `wasapi` backend for exclusive-mode streams.
-wasapi-exclusive = ["playback", "dep:wasapi"]
+wasapi-exclusive = ["playback"]
 # CoreAudio exclusive / bit-perfect output (macOS only): hog mode + per-track nominal
 # sample-rate switching + widest integer physical format. Reuses the shared ring + the
 # real-time fill from `playback`; adds a direct `coreaudio-rs` dep (the same 0.11 cpal
@@ -62,11 +62,14 @@ optional = true
 version = "0.6"
 optional = true
 
-# WASAPI exclusive-mode backend (Windows only, MIT-licensed). Opens the DAC with
-# AUDCLNT_SHAREMODE_EXCLUSIVE for bit-perfect output, bypassing the OS mixer.
+# WASAPI (Windows only, MIT-licensed). Not optional: `device_watch`'s real
+# IMMNotificationClient output-device-change listener (always compiled, no
+# feature gate) uses its safe DeviceEnumerator/DeviceEventCallbacks wrapper so
+# this crate's `forbid(unsafe_code)` holds without a hand-rolled windows-rs
+# COM sink. Also backs `wasapi-exclusive`'s AUDCLNT_SHAREMODE_EXCLUSIVE bit-
+# perfect output, bypassing the OS mixer, when that feature is on.
 [target.'cfg(windows)'.dependencies.wasapi]
 version = "0.27"
-optional = true
 
 # ALSA PCM access (Linux only, MIT/Apache-2.0). Pinned to the same 0.11 line cpal 0.18
 # links on Linux so the graph keeps one copy. Its wrappers are SAFE, so this crate stays
