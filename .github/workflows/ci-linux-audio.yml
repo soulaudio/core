@@ -1,4 +1,4 @@
-name: CI (Linux audio)
+name: CI - Linux audio
 
 # The ALSA exclusive / bit-perfect sink (`soul-audio-desktop`, feature
 # `alsa-exclusive`) only compiles on Linux AND only under that feature, so the main
