@@ -8,6 +8,9 @@ workflows:
         - 'anchore/sbom-action@v0.24.4'
         - 'softprops/action-gh-release@v3.0.5'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/ci-codeql.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
     '.github/workflows/ci-ios.yml':
         - 'actions/checkout@v7.0.1'
         - 'swatinem/rust-cache@v2.9.3'
@@ -21,22 +24,19 @@ workflows:
     '.github/workflows/ci-rust.yml':
         - 'actions/checkout@v7.0.1'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/ci-scorecard.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
+        - 'ossf/scorecard-action@v2.6.0'
     '.github/workflows/ci-security.yml':
         - 'actions/checkout@v7.0.1'
         - 'anchore/sbom-action@v0.24.4'
         - 'embarkstudios/cargo-deny-action@v2.1.5'
         - 'taiki-e/install-action@v2.90.16'
-    '.github/workflows/codeql.yml':
+    '.github/workflows/ci-verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
-        - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
     '.github/workflows/pr-title.yml': []
-    '.github/workflows/scorecard.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'actions/upload-artifact@v7.0.2'
-        - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
-        - 'ossf/scorecard-action@v2.6.0'
-    '.github/workflows/verify-lockfile.yml':
-        - 'actions/checkout@v7.0.1'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
