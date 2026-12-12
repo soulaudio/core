@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest a codec, container, DSP capability, or engine feature
+title: "Feature: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! The more you tell us about the **problem**, the easier
+        it is to find the right fit, even if it ends up different from the proposal.
+  - type: checkboxes
+    id: before-you-submit
+    attributes:
+      label: Before you submit
+      description: A couple of quick checks that save everyone time.
+      options:
+        - label: I searched the [existing issues](https://github.com/soulaudio/core/issues?q=is%3Aissue) and did not find this already requested.
+          required: true
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/soulaudio/core/blob/main/CODE_OF_CONDUCT.md).
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: What are you trying to do that the library does not support today? Focus on the problem, not a specific fix.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What would you like to see? Link a spec or reference if relevant. It is fine to leave this blank.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or prior art
+      description: Other approaches you considered, or how other engines/libraries handle this.
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Fit with the project's constraints
+      description: soul-audio-core is no_std and forbids unsafe; this helps us scope the work.
+      options:
+        - label: This can be done without `unsafe` and without heap allocation in `soul-audio-core`.
