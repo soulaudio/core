@@ -46,6 +46,23 @@ The pinned toolchain is in `rust-toolchain.toml`; `rustup` installs it (and the
 Use the issue templates. For **security** issues, do **not** open a public
 issue - see [SECURITY.md](SECURITY.md).
 
+## Working across the two repos
+
+Soul Audio is split across two repositories:
+
+- **[soulaudio/core](https://github.com/soulaudio/core)** (this repo) implements the
+  engine: decode, resample, DSP, indexing, gapless playback.
+- **[soulaudio/player](https://github.com/soulaudio/player)** is the desktop player
+  that consumes the engine and provides the UI and visualization.
+
+When a change spans both, file the **implementation** issue here and the
+**integration / UX** issue in the player repo, then cross-reference them with a
+full `owner/repo#number` link in a "Related" line (GitHub renders those as live
+cross-repo links). Tag core issues that are driven by or block the player with the
+**`player`** label; the player repo uses a matching **`needs-core`** label for
+issues waiting on engine work here. Note this is about *issue* titles and labels:
+PR titles still follow Conventional Commits (see above).
+
 ## Licensing
 
 Soul Audio is licensed under the **[Apache License 2.0](LICENSE)**.
