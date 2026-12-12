@@ -746,6 +746,52 @@ impl Default for AlbumLoudness {
     }
 }
 
+/// Approximate whole-album ReplayGain from per-track summaries WITHOUT re-reading the
+/// audio, for a player that has cached per-track loudness but not the gating
+/// histograms the exact [`AlbumLoudness`] needs. `tracks` are `(integrated_lufs,
+/// true_peak_dbtp, duration_secs)`; returns `(album_gain_db, album_peak_linear)` to
+/// `target_lufs`, or `None` if no track has a finite loudness and positive duration.
+///
+/// Method: the duration-weighted energy mean of the tracks' integrated loudness (the
+/// per-track `-0.691` LUFS offset cancels, so summing `10^(L/10)` weighted by duration
+/// is the pooled album energy), with a **track-level relative gate** (drop tracks more
+/// than 10 LU below the album mean, recompute once) mirroring the album block-gate so
+/// a quiet interlude does not drag the album level down. This tracks the exact
+/// `AlbumLoudness` result within a few tenths of a LU (see `tests/conformance`); use
+/// `AlbumLoudness` itself when the per-track analyzers (or their histograms) are
+/// available.
+#[must_use]
+pub fn approx_album_gain(tracks: &[(f32, f32, f64)], target_lufs: f32) -> Option<(f32, f32)> {
+    // Duration-weighted energy mean over the tracks at/above `gate_lufs`.
+    let mean = |gate_lufs: f64| -> Option<f64> {
+        let (mut energy, mut secs) = (0.0f64, 0.0f64);
+        for &(lufs, _, dur) in tracks {
+            if lufs.is_finite() && dur > 0.0 && f64::from(lufs) >= gate_lufs {
+                energy += dur * powf(10.0, f64::from(lufs) / 10.0);
+                secs += dur;
+            }
+        }
+        if secs > 0.0 {
+            Some(energy / secs)
+        } else {
+            None
+        }
+    };
+    let m1 = mean(f64::NEG_INFINITY)?;
+    // Track-level relative gate: album mean minus 10 LU, then re-mean above it.
+    let threshold = 10.0 * log10(m1) + REL_GATE_OFFSET_LU;
+    let album_energy = mean(threshold).unwrap_or(m1);
+    let gain = target_lufs - (10.0 * log10(album_energy)) as f32;
+    // Album peak = the loudest track's true peak (linear, 1.0 = full scale).
+    let mut peak = 0.0f64;
+    for &(_, tp_dbtp, _) in tracks {
+        if tp_dbtp.is_finite() {
+            peak = peak.max(powf(10.0, f64::from(tp_dbtp) / 20.0));
+        }
+    }
+    Some((gain, peak as f32))
+}
+
 /// Momentary gating-block length: 400 ms = 4 × 100 ms sub-blocks (BS.1770 "M").
 const MOMENTARY_BLOCKS: usize = 4;
 

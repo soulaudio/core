@@ -110,3 +110,49 @@ fn integrated_lufs_is_linear_in_level() {
         "halving amplitude should drop integrated loudness ~6.02 LU, got {drop} ({loud} - {quiet})"
     );
 }
+
+/// `stepped_sine` makes a 1 kHz sine whose level steps every 3 s through `amps`
+/// (fractions of full scale); a single-element slice is a steady tone of that length.
+fn amp_sine(fs: u32, channels: usize, dbfs: f64, blocks: usize) -> Vec<i32> {
+    let amp = 10f64.powf(dbfs / 20.0);
+    stepped_sine(fs, channels, &vec![amp; blocks])
+}
+
+/// The cheap per-track-summary album gain ([`approx_album_gain`], what the player uses
+/// when it has cached per-track loudness but not the gating histograms) must track the
+/// exact whole-album [`AlbumLoudness`] measurement within a tight tolerance, including
+/// on an album with a quiet interlude, where the track-level relative gate is what
+/// keeps the approximation honest (a plain duration-weighted mean drifts ~0.7 LU there).
+#[test]
+fn approx_album_gain_matches_exact_album_loudness() {
+    use soul_audio_loudness::{AlbumLoudness, REPLAYGAIN2_TARGET_LUFS, approx_album_gain};
+    let fs = 48_000u32;
+    let ch = 2usize;
+    // Each album is a list of (dBFS, 3-second blocks).
+    let albums: &[&[(f64, usize)]] = &[
+        &[(-18.0, 4), (-18.0, 4), (-18.0, 4)],            // uniform
+        &[(-12.0, 6), (-30.0, 2), (-14.0, 5)],            // a quiet interlude
+        &[(-10.0, 8), (-26.0, 6)],                        // loud + a long quiet track
+        &[(-8.0, 3), (-20.0, 4), (-14.0, 5), (-24.0, 2)], // wide spread
+    ];
+    for (ai, album) in albums.iter().enumerate() {
+        let mut exact = AlbumLoudness::new();
+        let mut summaries: Vec<(f32, f32, f64)> = Vec::new();
+        for &(dbfs, blocks) in *album {
+            let pcm = amp_sine(fs, ch, dbfs, blocks);
+            let mut an = R128Analyzer::new(fs, ch as u8);
+            an.feed(&pcm);
+            exact.add_track(&an);
+            let m = an.metrics();
+            summaries.push((m.integrated_lufs, m.true_peak_dbtp, (blocks * 3) as f64));
+        }
+        let exact_gain = exact.replay_gain_db(REPLAYGAIN2_TARGET_LUFS);
+        let (approx_gain, _peak) =
+            approx_album_gain(&summaries, REPLAYGAIN2_TARGET_LUFS).expect("finite album");
+        let delta = (exact_gain - approx_gain).abs();
+        assert!(
+            delta <= 0.3,
+            "album {ai}: exact {exact_gain:.3} dB vs approx {approx_gain:.3} dB (Δ {delta:.3}) exceeds 0.3 LU"
+        );
+    }
+}
