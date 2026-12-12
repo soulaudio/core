@@ -187,6 +187,26 @@ fn hist_accumulate(hist: &[u32; HIST_BINS], threshold_lufs: f64) -> (u64, f64) {
     (count, sum_z)
 }
 
+/// Two-pass gated integrated loudness (LUFS) over a 400 ms gating-block histogram,
+/// or [`NO_LOUDNESS`] if nothing cleared the gates. The shared core of per-track
+/// ([`R128Analyzer::integrated_lufs`]) and whole-album
+/// ([`AlbumLoudness::integrated_lufs`]) integration: pass 1 means the absolute-gated
+/// (−70 LUFS) blocks to set the −10 LU relative threshold; pass 2 means the blocks
+/// at/above it (BS.1770-4 / EBU R128).
+fn integrated_from_hist(hist: &[u32; HIST_BINS]) -> f32 {
+    let (count, sum_z) = hist_accumulate(hist, ABS_GATE_LUFS);
+    if count == 0 {
+        return NO_LOUDNESS;
+    }
+    let mean_z_abs = sum_z / count as f64;
+    let rel_threshold = LUFS_OFFSET + 10.0 * log10(mean_z_abs) + REL_GATE_OFFSET_LU;
+    let (count2, sum_z2) = hist_accumulate(hist, rel_threshold);
+    if count2 == 0 {
+        return NO_LOUDNESS;
+    }
+    (LUFS_OFFSET + 10.0 * log10(sum_z2 / count2 as f64)) as f32
+}
+
 /// The loudness (LUFS) at percentile `frac` (0..1) of the histogram's samples that
 /// clear `rel_threshold`, walking bins low→high — `total` is the gated sample count.
 fn hist_percentile(hist: &[u32; HIST_BINS], rel_threshold: f64, total: u64, frac: f64) -> f64 {
@@ -556,26 +576,7 @@ impl R128Analyzer {
     /// Integrated loudness (LUFS) over everything fed, or [`NO_LOUDNESS`] if no
     /// gating block cleared the absolute/relative gate.
     pub fn integrated_lufs(&self) -> f32 {
-        // Pass 1: mean block energy over the absolute-gated blocks (= all
-        // histogrammed blocks), to derive the relative threshold.
-        let (count, sum_z) = self.accumulate(ABS_GATE_LUFS);
-        if count == 0 {
-            return NO_LOUDNESS;
-        }
-        let mean_z_abs = sum_z / count as f64;
-        let rel_threshold = LUFS_OFFSET + 10.0 * log10(mean_z_abs) + REL_GATE_OFFSET_LU;
-        // Pass 2: mean block energy over blocks at/above the relative gate.
-        let (count2, sum_z2) = self.accumulate(rel_threshold);
-        if count2 == 0 {
-            return NO_LOUDNESS;
-        }
-        (LUFS_OFFSET + 10.0 * log10(sum_z2 / count2 as f64)) as f32
-    }
-
-    /// Sum block count and reconstructed block energy over this analyzer's
-    /// integrated histogram for bins whose loudness is `>= threshold_lufs`.
-    fn accumulate(&self, threshold_lufs: f64) -> (u64, f64) {
-        hist_accumulate(&self.hist, threshold_lufs)
+        integrated_from_hist(&self.hist)
     }
 
     /// Peak sample magnitude in dBFS (ReplayGain-1.0-style sample peak; a true
@@ -588,16 +589,23 @@ impl R128Analyzer {
         }
     }
 
+    /// The album-poolable linear peak magnitude (1.0 = full scale): the oversampled
+    /// true peak where available (< 192 kHz), else the sample peak. Private; feeds
+    /// [`true_peak_dbtp`](Self::true_peak_dbtp) and [`AlbumLoudness::add_track`].
+    fn true_peak_linear(&self) -> f64 {
+        if self.tp_factor >= 2 {
+            self.true_peak
+        } else {
+            self.sample_peak
+        }
+    }
+
     /// Max **true-peak** in dBTP (BS.1770-4 Annex 2 inter-sample peak via 4×/2×
     /// oversampling; at ≥192 kHz the sample peak already captures it). `-inf` if
     /// silent. Unlike [`sample_peak_dbfs`](Self::sample_peak_dbfs) this catches
     /// inter-sample overshoots a sample-peak meter misses.
     pub fn true_peak_dbtp(&self) -> f32 {
-        let p = if self.tp_factor >= 2 {
-            self.true_peak
-        } else {
-            self.sample_peak
-        };
+        let p = self.true_peak_linear();
         if p <= 0.0 {
             f32::NEG_INFINITY
         } else {
@@ -651,6 +659,90 @@ impl R128Analyzer {
             plr,
             dr: self.dynamic_range(),
         }
+    }
+}
+
+/// Whole-album loudness accumulator for ReplayGain **album gain**.
+///
+/// Album gain (ITU-R BS.1770 / EBU R128 / ReplayGain 2.0) is the integrated loudness
+/// of the album measured as **one continuous programme**, NOT the mean of the
+/// per-track gains. This pools each track's 400 ms gating-block histogram and gates
+/// **once** over the union (libebur128's `loudness_global_multiple` definition), so
+/// short tracks and silence weight correctly and the loudness relationships *between*
+/// tracks survive when the single album gain is applied to every track. The album
+/// peak is the max track true-peak, for clip prevention.
+///
+/// O(1) memory (one histogram), `no_std`, DAP-reusable: feed each album track through
+/// an [`R128Analyzer`], then [`add_track`](Self::add_track) it here.
+#[derive(Clone)]
+pub struct AlbumLoudness {
+    hist: [u32; HIST_BINS],
+    /// Max true-peak across tracks, linear (1.0 = full scale).
+    true_peak: f64,
+    tracks: u32,
+}
+
+impl AlbumLoudness {
+    /// An empty accumulator (no tracks folded in yet).
+    #[must_use]
+    pub fn new() -> Self {
+        AlbumLoudness {
+            hist: [0; HIST_BINS],
+            true_peak: 0.0,
+            tracks: 0,
+        }
+    }
+
+    /// Fold a finished per-track [`R128Analyzer`] (the whole track already fed) into
+    /// the album measurement: pool its gating-block histogram and carry its true-peak
+    /// into the album max. Call once per album track.
+    pub fn add_track(&mut self, track: &R128Analyzer) {
+        for (slot, &cnt) in self.hist.iter_mut().zip(track.hist.iter()) {
+            *slot = slot.saturating_add(cnt);
+        }
+        let tp = track.true_peak_linear();
+        if tp > self.true_peak {
+            self.true_peak = tp;
+        }
+        self.tracks = self.tracks.saturating_add(1);
+    }
+
+    /// How many tracks have been folded in.
+    #[must_use]
+    pub fn tracks(&self) -> u32 {
+        self.tracks
+    }
+
+    /// Album integrated loudness (LUFS) over the pooled blocks, or [`NO_LOUDNESS`] if
+    /// nothing cleared the gates.
+    #[must_use]
+    pub fn integrated_lufs(&self) -> f32 {
+        integrated_from_hist(&self.hist)
+    }
+
+    /// Album ReplayGain (dB) to reach `target_lufs` (e.g. [`REPLAYGAIN2_TARGET_LUFS`]);
+    /// `0.0` if the album loudness is undefined. Applied identically to every track.
+    #[must_use]
+    pub fn replay_gain_db(&self, target_lufs: f32) -> f32 {
+        let i = self.integrated_lufs();
+        if i.is_finite() { target_lufs - i } else { 0.0 }
+    }
+
+    /// Album max true-peak (dBTP), the largest across tracks; [`NO_LOUDNESS`] if every
+    /// track was silent. Feeds album-gain clip prevention.
+    #[must_use]
+    pub fn true_peak_dbtp(&self) -> f32 {
+        if self.true_peak <= 0.0 {
+            NO_LOUDNESS
+        } else {
+            (20.0 * log10(self.true_peak)) as f32
+        }
+    }
+}
+
+impl Default for AlbumLoudness {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1211,5 +1303,81 @@ mod tests {
             (l - (-23.0)).abs() <= 0.1,
             "integrated={l} LUFS, want -23.0 ±0.1 (abs+rel gate)"
         );
+    }
+
+    /// A one-track album reads exactly that track's integrated loudness (the pooled
+    /// histogram IS the track's histogram).
+    #[test]
+    fn single_track_album_equals_that_track() {
+        let mut t = R128Analyzer::new(48_000, 2);
+        t.feed(&sine(1000.0, sine_peak_at_dbfs(-20.0), 6.0, 48_000, 2));
+        let mut album = AlbumLoudness::new();
+        album.add_track(&t);
+        assert_eq!(album.tracks(), 1);
+        assert!(
+            (album.integrated_lufs() - t.integrated_lufs()).abs() <= 1e-4,
+            "1-track album {} != track {}",
+            album.integrated_lufs(),
+            t.integrated_lufs()
+        );
+    }
+
+    /// Album gain is the whole-album programme loudness, NOT the mean of the per-track
+    /// gains. A loud 20 s track (≈−14 LUFS) and a quiet 4 s one (≈−30 LUFS): the
+    /// per-track gains to −18 are ≈−4 and ≈+12 (average ≈+4), but the energy-weighted
+    /// album (B's quiet blocks fall below the −10 LU relative gate) is dominated by A,
+    /// so the album gain is ≈−4 — nowhere near the +4 average.
+    #[test]
+    fn album_gain_is_the_whole_programme_not_the_track_average() {
+        let mut a = R128Analyzer::new(48_000, 2);
+        a.feed(&sine(1000.0, sine_peak_at_dbfs(-14.0), 20.0, 48_000, 2));
+        let mut b = R128Analyzer::new(48_000, 2);
+        b.feed(&sine(1000.0, sine_peak_at_dbfs(-30.0), 4.0, 48_000, 2));
+
+        let mut album = AlbumLoudness::new();
+        album.add_track(&a);
+        album.add_track(&b);
+        assert_eq!(album.tracks(), 2);
+
+        let album_gain = album.replay_gain_db(REPLAYGAIN2_TARGET_LUFS);
+        let a_gain = a.replay_gain_db(REPLAYGAIN2_TARGET_LUFS);
+        let b_gain = b.replay_gain_db(REPLAYGAIN2_TARGET_LUFS);
+        let track_avg = (a_gain + b_gain) / 2.0;
+        assert!(
+            (album_gain - a_gain).abs() <= 0.7,
+            "album gain {album_gain} should track the dominant loud track {a_gain}"
+        );
+        assert!(
+            (album_gain - track_avg).abs() > 3.0,
+            "album gain {album_gain} must differ from the per-track average {track_avg}"
+        );
+    }
+
+    /// The album true-peak is the max across its tracks (clip prevention must respect
+    /// the loudest track).
+    #[test]
+    fn album_true_peak_is_the_track_max() {
+        let mut quiet = R128Analyzer::new(48_000, 2);
+        quiet.feed(&sine(1000.0, sine_peak_at_dbfs(-6.0), 2.0, 48_000, 2));
+        let mut hot = R128Analyzer::new(48_000, 2);
+        hot.feed(&sine(1000.0, sine_peak_at_dbfs(-3.0), 2.0, 48_000, 2));
+        let mut album = AlbumLoudness::new();
+        album.add_track(&quiet);
+        album.add_track(&hot);
+        let tp = album.true_peak_dbtp();
+        assert!(
+            (tp - (-3.0)).abs() <= 0.3,
+            "album true-peak {tp} dBTP, want the loudest track's ~-3.0"
+        );
+    }
+
+    /// An empty album has no loudness and a 0 dB gain (nothing to normalize yet).
+    #[test]
+    fn empty_album_has_no_loudness() {
+        let album = AlbumLoudness::new();
+        assert_eq!(album.tracks(), 0);
+        assert_eq!(album.integrated_lufs(), NO_LOUDNESS);
+        assert_eq!(album.replay_gain_db(REPLAYGAIN2_TARGET_LUFS), 0.0);
+        assert_eq!(album.true_peak_dbtp(), NO_LOUDNESS);
     }
 }
