@@ -32,8 +32,13 @@ const HIST_BINS: usize = 751;
 
 /// Short-term window: 3 s = 30 × 100 ms sub-blocks.
 const ST_BLOCKS: usize = 30;
-/// LRA short-term sampling hop: 1 s = 10 × 100 ms sub-blocks (EBU Tech 3342).
-const ST_HOP: u32 = 10;
+/// LRA short-term sampling hop: every 100 ms sub-block, matching libebur128's
+/// short-term update rate so the gated short-term distribution (and its P95−P10
+/// loudness range) tracks the reference on wide-range material. A coarser 1 s hop
+/// undersampled the distribution 10x and drifted the LRA on very dynamic tracks
+/// (e.g. a game-OST track measured 20.5 LU vs ffmpeg's 18.7). EBU Tech 3342 does not
+/// fix the hop; this matches the de-facto reference.
+const ST_HOP: u32 = 1;
 /// LRA relative gate: −20 LU below the absolute-gated short-term mean (EBU Tech
 /// 3342 — distinct from the integrated loudness's −10 LU gate).
 const LRA_REL_GATE_LU: f64 = -20.0;
