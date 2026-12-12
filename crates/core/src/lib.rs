@@ -27,7 +27,7 @@ pub mod resample;
 pub mod sink;
 pub mod subrange;
 
-pub use deck::{Deck, DeckError, DeckState, DecodeInfo, Progress};
+pub use deck::{Deck, DeckError, DeckState, DecodeInfo, Progress, VOLUME_TAPER_DB, volume_gain};
 pub use decoder::{DecodeError, Decoder, DsdDecoder, DsdSeek, SeekableDecoder};
 pub use demux::{Demuxer, FlacDemuxer, Mp3Demuxer, Packet, WavDemuxer};
 pub use dispatch::{AnyDecoder, decoder_scratch_len, open, open_seekable};
