@@ -1263,9 +1263,9 @@ fn floor_i32(x: f32) -> i32 {
 /// in-range exponent) and a fractional part in `[0,1)` from a Taylor series of
 /// `2^f = e^{f·ln2}` (coefficients `(ln2)^k / k!`), accurate to under `1e-5`
 /// over the unit interval — the `exp2`/bit-trick house style of [`libm_exp2`]
-/// and `formats::aac::sbr`'s `pow2`. `db` is pre-clamped by its only caller to
-/// `[-60, 24]`; the exponent is clamped again defensively so the exponent-bit
-/// construction can never go out of range.
+/// and `formats::aac::sbr`'s `pow2`. `db` stays within `[-60, 24]` at every call
+/// site (ReplayGain, and [`volume_gain`]'s `[-60, 0]`); the exponent is clamped
+/// again defensively so the exponent-bit construction can never go out of range.
 fn pow10_db(db: f32) -> f32 {
     use core::f32::consts::{LN_2, LOG2_10};
     let y = ((db / 20.0) * LOG2_10).clamp(-40.0, 40.0);
@@ -1281,6 +1281,38 @@ fn pow10_db(db: f32) -> f32 {
                         + f * (0.001_333_356 + f * (0.000_154_035 + f * 0.000_015_253))))));
     let two_ip = f32::from_bits(((ip + 127) as u32) << 23); // 2^ip
     two_ip * p
+}
+
+/// The decibel range the volume fader spans below unity: the bottom of the
+/// fader sits this far under 0 dB. 60 dB is the pro-audio / software-player
+/// norm, keeping the whole travel useful rather than crowding every audible
+/// level into the top few percent (what a plain linear fraction does).
+pub const VOLUME_TAPER_DB: f32 = 60.0;
+
+/// Map a user volume FRACTION (`0.0..=1.0` — what a slider or rotary encoder
+/// reports) to the LINEAR amplitude the deck multiplies by, via a decibel taper
+/// so equal fader travel is roughly equal *perceived*-loudness change. Hearing
+/// is logarithmic, so a fraction used directly as amplitude wastes most of its
+/// lower half (0.5 is only −6 dB, still almost full-loudness); this spreads the
+/// audible range across the whole fader over [`VOLUME_TAPER_DB`] dB.
+///
+/// Silence at `0.0`, unity (`1.0`, a bit-exact 0 dB passthrough) at `1.0`; the
+/// midpoint `0.5` sits at −30 dB. Shared by the desktop host and the DAP
+/// firmware so both heads feel identical. A NaN or non-positive fraction is
+/// silence (matching [`Deck::set_volume`]'s NaN-is-refused policy) and anything
+/// at or above `1.0` is unity; the returned gain is what `set_volume` expects.
+#[must_use]
+pub fn volume_gain(fraction: f32) -> f32 {
+    // NaN and `<= 0.0` both fall to silence, the same way the deck refuses a NaN
+    // volume rather than clamping it (clamp would pass NaN straight through).
+    if fraction.is_nan() || fraction <= 0.0 {
+        return 0.0;
+    }
+    if fraction >= 1.0 {
+        return 1.0;
+    }
+    // db in [-VOLUME_TAPER_DB, 0): within pow10_db's supported range.
+    pow10_db((fraction - 1.0) * VOLUME_TAPER_DB)
 }
 
 #[cfg(test)]
@@ -3121,5 +3153,43 @@ mod tests {
                 "pow10_db({db}) = {got}, powf ref {want}"
             );
         }
+    }
+
+    #[test]
+    fn volume_gain_is_a_60db_perceptual_taper() {
+        // Endpoints are exact: true silence at 0, bit-exact unity at 1.
+        assert_eq!(volume_gain(0.0), 0.0);
+        assert_eq!(volume_gain(1.0), 1.0);
+        // The midpoint sits at -30 dB (half of the 60 dB span), not the -6 dB a
+        // linear fraction would give.
+        assert!((volume_gain(0.5) - 10f32.powf(-30.0 / 20.0)).abs() < 1e-4);
+        // Every interior fraction matches 10^((f-1)*60/20) (std powf reference).
+        for &f in &[0.1f32, 0.25, 0.5, 0.75, 0.9, 0.99] {
+            let got = volume_gain(f);
+            let want = 10f32.powf((f - 1.0) * VOLUME_TAPER_DB / 20.0);
+            assert!(
+                (got / want - 1.0).abs() < 1e-4,
+                "volume_gain({f}) = {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_gain_is_monotonic_and_clamps_out_of_range() {
+        // Strictly non-decreasing across the fader travel.
+        let mut prev = 0.0f32;
+        for i in 0..=20 {
+            let f = i as f32 / 20.0;
+            let g = volume_gain(f);
+            assert!(g >= prev, "not monotonic at {f}: {g} < {prev}");
+            prev = g;
+        }
+        // Out-of-range and non-finite inputs fall to the endpoints; NaN is
+        // silence, matching Deck::set_volume's NaN-is-refused policy.
+        assert_eq!(volume_gain(-0.3), 0.0);
+        assert_eq!(volume_gain(1.5), 1.0);
+        assert_eq!(volume_gain(f32::NAN), 0.0);
+        assert_eq!(volume_gain(f32::INFINITY), 1.0);
+        assert_eq!(volume_gain(f32::NEG_INFINITY), 0.0);
     }
 }
