@@ -10,6 +10,9 @@
 //! cargo test -p soul-audio-loudness --test ffmpeg_crosscheck -- --ignored --nocapture
 //! ```
 //!
+//! Point it at a bigger, real library (it recurses into subdirectories) with
+//! `SOUL_LOUDNESS_CORPUS=/path/to/library SOUL_LOUDNESS_MAX_FILES=250`.
+//!
 //! It cross-checks **integrated LUFS**, **LRA**, and **true-peak (dBTP)** against
 //! ffmpeg's `ebur128=peak=true` summary, and **DR** against an exact (sorted
 //! order-statistics) `dr14_t.meter` reference computed over the same decoded PCM —
@@ -25,7 +28,11 @@ use soul_audio_core::decoder::Decoder;
 use soul_audio_desktop::open_track;
 use soul_audio_loudness::{LoudnessMetrics, R128Analyzer};
 
-const LIB: &str = r"D:\dev\soulaudio\testing-audio-library";
+/// Default corpus when the `SOUL_LOUDNESS_CORPUS` env var is unset (a flat folder of
+/// reference files). Set `SOUL_LOUDNESS_CORPUS` to a real library root (it recurses
+/// into subdirectories) and `SOUL_LOUDNESS_MAX_FILES` to validate against a bigger
+/// group.
+const DEFAULT_LIB: &str = r"D:\dev\soulaudio\testing-audio-library";
 const TOL_LUFS: f32 = 0.5; // integrated
 const TOL_LRA: f32 = 1.2; // LRA (histogram quantization vs ffmpeg's exact queue)
 const TOL_TP: f32 = 1.0; // true-peak (interpolator differences)
@@ -35,7 +42,7 @@ const TOL_DR: i32 = 1; // DR14 integer (histogram bin quantization vs exact sort
 const EXTS: &[&str] = &[
     "wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wv", "aiff", "caf",
 ];
-const MAX_FILES: usize = 8;
+const DEFAULT_MAX_FILES: usize = 8;
 
 /// Our analysis of a track: the analyzer's metrics plus the canonicalized PCM it
 /// saw (so the test can also compute the EXACT DR14 reference over the same samples).
@@ -157,22 +164,47 @@ fn ffmpeg_metrics(path: &Path) -> Option<(f32, f32, f32)> {
     Some((i?, lra?, tp?))
 }
 
-/// Up to `MAX_FILES` PCM files in the corpus, sorted by name.
+/// The corpus root: `SOUL_LOUDNESS_CORPUS` if set, else [`DEFAULT_LIB`].
+fn corpus_path() -> PathBuf {
+    std::env::var_os("SOUL_LOUDNESS_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_LIB))
+}
+
+/// How many files to cross-check: `SOUL_LOUDNESS_MAX_FILES` if set, else
+/// [`DEFAULT_MAX_FILES`].
+fn max_files() -> usize {
+    std::env::var("SOUL_LOUDNESS_MAX_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_FILES)
+}
+
+/// Up to [`max_files`] PCM files in the corpus, RECURSING into subdirectories (so a
+/// real artist/album/track library validates, not only a flat folder), sorted by path.
 fn corpus_files(lib: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(lib)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
                 .unwrap_or(false)
-        })
-        .collect();
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(lib, &mut files);
     files.sort();
-    files.truncate(MAX_FILES);
+    files.truncate(max_files());
     files
 }
 
@@ -191,9 +223,9 @@ fn loudness_metrics_match_ffmpeg() {
 }
 
 fn run_crosscheck() {
-    let lib = PathBuf::from(LIB);
+    let lib = corpus_path();
     if !lib.is_dir() {
-        eprintln!("SKIP: corpus {LIB} not present");
+        eprintln!("SKIP: corpus {} not present", lib.display());
         return;
     }
     if Command::new("ffmpeg").arg("-version").output().is_err() {

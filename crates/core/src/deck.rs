@@ -2477,6 +2477,72 @@ mod tests {
         assert_eq!(c, d, "attenuation clamps to -60 dB");
     }
 
+    /// ReplayGain must PRESERVE dynamics: it is one scalar, so every sample scales by
+    /// the same factor and the loud:quiet ratio is untouched (no compression, no
+    /// limiting). A ramp (sample value = frame index) sweeps a wide level range, so a
+    /// level-dependent process (a compressor/limiter) would show a DIFFERENT gain ratio
+    /// at different levels. A constant-signal test cannot catch that (a compressor on a
+    /// steady tone looks like a static gain); this can. -6.0206 dB (x0.5), chosen so
+    /// nothing clips.
+    #[test]
+    fn replay_gain_preserves_dynamics_no_compression() {
+        fn run_ramp(frames: u64, gain_db: Option<f32>) -> Vec<i32> {
+            let sink = MockSink {
+                rate: 48_000,
+                ch: 1,
+                written: Vec::new(),
+                last_volume: None,
+            };
+            let mut deck: Deck<_, _, 1> = Deck::new(sink, Quality::Fast);
+            if let Some(db) = gain_db {
+                deck.set_replay_gain(db);
+            }
+            deck.load(RampDecoder {
+                ch: 1,
+                frames,
+                pos: 0,
+                delay: 0,
+                playable: None,
+            })
+            .unwrap();
+            run(&mut deck);
+            deck.sink.written
+        }
+        let frames = 4000; // ramp 0..3999, all well under full scale (no clip)
+        let plain = run_ramp(frames, None);
+        let scaled = run_ramp(frames, Some(-6.0206)); // x0.5
+        assert_eq!(plain.len(), scaled.len(), "same frame count");
+        // The applied gain ratio is CONSTANT across every level (0.5 everywhere), so
+        // the dynamics are preserved exactly. A compressor would bend this ratio.
+        let mut checked = 0;
+        for (&p, &s) in plain.iter().zip(&scaled) {
+            if p.abs() >= 1000 {
+                let ratio = f64::from(s) / f64::from(p);
+                assert!(
+                    (ratio - 0.5).abs() < 0.01,
+                    "at level {p} the gain ratio is {ratio:.4}, not 0.5: dynamics altered (compression?)"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 1000,
+            "the ramp must exercise many distinct levels"
+        );
+        // Crest factor (peak / RMS) is a scale-invariant dynamics measure: a pure gain
+        // leaves it unchanged, a compressor crushes it. It must match in vs out.
+        let crest = |xs: &[i32]| -> f64 {
+            let peak = xs.iter().map(|&x| f64::from(x).abs()).fold(0.0, f64::max);
+            let ms = xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / xs.len() as f64;
+            if ms > 0.0 { peak / ms.sqrt() } else { 0.0 }
+        };
+        let (ci, co) = (crest(&plain), crest(&scaled));
+        assert!(
+            (ci - co).abs() / ci < 0.01,
+            "crest factor changed {ci:.4} -> {co:.4}: dynamics not preserved (compression?)"
+        );
+    }
+
     // --- the DSP chain in the deck ---------------------------------------
 
     /// A non-flat biquad — enough to make the EQ stage active and audibly

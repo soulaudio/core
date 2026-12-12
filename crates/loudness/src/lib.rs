@@ -18,5 +18,5 @@ mod math;
 
 pub use analyzer::{
     AlbumLoudness, LiveLoudnessMeter, LoudnessMetrics, NO_LOUDNESS, R128Analyzer,
-    REPLAYGAIN2_TARGET_LUFS,
+    REPLAYGAIN2_TARGET_LUFS, approx_album_gain,
 };
