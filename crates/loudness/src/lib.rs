@@ -12,11 +12,17 @@
 //! fixed-bin histogram (libebur128's histogram mode) so the analyzer holds
 //! O(1) memory regardless of track length — it runs on the DAP as well as the
 //! desktop.
+//!
+//! It also provides a [`TruePeakLimiter`]: a transparent, look-ahead brickwall
+//! limiter driven by the same BS.1770 true-peak detector, used as the DSP
+//! chain's output-stage safety net so EQ boosts can never cross 0 dBFS.
 
 mod analyzer;
+mod limiter;
 mod math;
 
 pub use analyzer::{
     AlbumLoudness, LiveLoudnessMeter, LoudnessMetrics, NO_LOUDNESS, R128Analyzer,
     REPLAYGAIN2_TARGET_LUFS, approx_album_gain,
 };
+pub use limiter::TruePeakLimiter;

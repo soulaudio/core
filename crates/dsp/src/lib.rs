@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 // through this crate (the desktop host used to re-export it from its own `eq` module).
 pub use soul_audio_eq::{
     Band, BandKind, FREQ_MAX, FREQ_MIN, GAIN_LIMIT_DB, MAX_BANDS, Q_MAX, Q_MIN, band_magnitude_db,
-    default_bands, design, eq_magnitude_db, format_autoeq, parse_autoeq,
+    default_bands, design, eq_magnitude_db, format_autoeq, headroom_db, parse_autoeq,
 };
 
 #[cfg(feature = "serde")]
@@ -42,6 +42,11 @@ pub struct EqUnit {
     pub preamp_db: f32,
     /// Whether this unit is engaged. A disabled unit is a bit-exact passthrough.
     pub enabled: bool,
+    /// Whether to fold a transparent **auto-headroom** pull-down into this unit's
+    /// preamp so its own boosts can't clip (foobar2000 / AutoEQ's "prevent clipping",
+    /// applied per card). On by default; a downstream true-peak limiter still guards
+    /// the chain output when this is off.
+    pub auto_headroom: bool,
     /// An optional user-given name for this unit (shown as "<name> (EQ)" in the UI,
     /// persisted so it travels with an audio profile / DAP export). `None` means the
     /// unit is unnamed and shows just its type ("EQ").
@@ -54,6 +59,7 @@ impl Default for EqUnit {
             bands: default_bands().to_vec(),
             preamp_db: 0.0,
             enabled: true,
+            auto_headroom: true,
             name: None,
         }
     }
@@ -65,6 +71,18 @@ impl EqUnit {
     #[must_use]
     pub fn affects(&self) -> bool {
         self.enabled && (self.preamp_db.abs() > 1e-3 || self.bands.iter().any(Band::affects))
+    }
+
+    /// The extra transparent headroom pull-down (dB, `<= 0`) this unit contributes:
+    /// the negative preamp that cancels its own peak boost, or `0.0` when the unit is
+    /// disabled, has auto-headroom off, or has no net boost. See [`headroom_db`].
+    #[must_use]
+    pub fn auto_headroom_db(&self) -> f32 {
+        if self.enabled && self.auto_headroom {
+            headroom_db(&self.bands, self.preamp_db)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -158,24 +176,55 @@ impl DspUnit {
     }
 }
 
+/// The chain's output-stage **true-peak limiter** config: an invisible safety net that
+/// guarantees the signal never crosses 0 dBFS even when a boost (or an inter-sample
+/// peak) slips past the per-card auto-headroom. The real-time limiter itself lives in
+/// `soul-audio-loudness` ([`soul_audio_loudness::TruePeakLimiter`]); this is only the
+/// portable switch + ceiling both heads bake into a profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LimiterConfig {
+    /// Whether the output limiter runs (it engages only when the chain is otherwise
+    /// active, so a flat/bypassed chain stays a bit-exact passthrough).
+    pub enabled: bool,
+    /// True-peak ceiling in dBTP (e.g. `-0.3`). The output true-peak is held at/below
+    /// it; a little below 0 dBFS leaves room for the DAC's reconstruction overshoot.
+    pub ceiling_dbtp: f32,
+}
+
+impl Default for LimiterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // Just below 0 dBFS: a hair of margin so the 24-bit conversion never clips
+            // and the DAC has reconstruction room, while the limiter stays idle until the
+            // signal genuinely approaches full scale (an "only on true overs" safety net,
+            // not the -1 dBTP delivery ceiling that would duck legal hot material).
+            ceiling_dbtp: -0.3,
+        }
+    }
+}
+
 /// The DSP chain: an ordered list of typed DSP units (the signal flows through them in
 /// order) plus a `generation` counter the applying sink watches to know when to
-/// redesign its filters.
+/// redesign its filters, and an output-stage limiter config.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DspChain {
     /// The DSP units, applied front-to-back. Reordering changes processing order.
     pub units: Vec<DspUnit>,
     /// Bumped on every change so the applier knows to redesign.
     pub generation: u64,
+    /// The output-stage true-peak limiter (safety net); on by default.
+    pub limiter: LimiterConfig,
 }
 
 impl DspChain {
-    /// A chain of the given units, generation 0.
+    /// A chain of the given units, generation 0, with the default output limiter.
     #[must_use]
     pub fn new(units: Vec<DspUnit>) -> Self {
         Self {
             units,
             generation: 0,
+            limiter: LimiterConfig::default(),
         }
     }
 
@@ -190,6 +239,27 @@ impl DspChain {
     pub fn bump(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+/// Produce a copy of `units` with each EQ unit's transparent auto-headroom folded into
+/// its preamp (honouring the per-unit `auto_headroom` flag). This is the **live** chain
+/// a head pushes to its engine: the *stored* profile keeps the user's raw preamps,
+/// while the engine sees the headroom-adjusted ones so boosts don't clip. Shared by the
+/// desktop host and the DAP so both compute headroom identically; the downstream
+/// true-peak limiter ([`LimiterConfig`]) still guards whatever the estimate under-counts.
+#[must_use]
+pub fn chain_with_headroom(units: &[DspUnit]) -> Vec<DspUnit> {
+    units
+        .iter()
+        .cloned()
+        .map(|mut u| {
+            if let Some(eq) = u.as_eq_mut() {
+                let h = eq.auto_headroom_db();
+                eq.preamp_db += h;
+            }
+            u
+        })
+        .collect()
 }
 
 /// A named snapshot of a whole [`DspChain`] — an "audio profile".
@@ -460,5 +530,70 @@ mod tests {
         }
         assert!(!set.remove_active(), "the last profile can't be removed");
         assert_eq!(set.len(), 1);
+    }
+
+    fn boosted_unit(auto_headroom: bool) -> EqUnit {
+        EqUnit {
+            bands: alloc::vec![Band {
+                kind: BandKind::Peaking,
+                freq: 1_000.0,
+                gain_db: 9.0,
+                q: 1.0,
+                enabled: true,
+            }],
+            preamp_db: 0.0,
+            enabled: true,
+            auto_headroom,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn chain_with_headroom_folds_only_when_the_card_opts_in() {
+        let on = boosted_unit(true);
+        let h = on.auto_headroom_db();
+        assert!(h < 0.0, "a +9 dB boost needs a negative pull-down, got {h}");
+        let folded = chain_with_headroom(&[DspUnit::Eq(on.clone())]);
+        assert!(
+            (folded[0].as_eq().unwrap().preamp_db - h).abs() < 1e-6,
+            "the fold adds exactly the unit's headroom to its preamp"
+        );
+
+        let off = EqUnit {
+            auto_headroom: false,
+            ..boosted_unit(false)
+        };
+        assert_eq!(
+            off.auto_headroom_db(),
+            0.0,
+            "a card with auto-headroom off contributes nothing"
+        );
+        let folded_off = chain_with_headroom(&[DspUnit::Eq(off)]);
+        assert_eq!(
+            folded_off[0].as_eq().unwrap().preamp_db,
+            0.0,
+            "auto-headroom off leaves the preamp untouched"
+        );
+    }
+
+    #[test]
+    fn a_disabled_unit_folds_no_headroom() {
+        let disabled = EqUnit {
+            enabled: false,
+            ..boosted_unit(true)
+        };
+        assert_eq!(disabled.auto_headroom_db(), 0.0);
+    }
+
+    #[test]
+    fn limiter_defaults_to_the_safety_net() {
+        let chain = DspChain::new(alloc::vec![DspUnit::Eq(EqUnit::default())]);
+        assert!(chain.limiter.enabled, "the output limiter is on by default");
+        assert_eq!(chain.limiter.ceiling_dbtp, -0.3);
+        assert_eq!(
+            DspChain::default().limiter,
+            LimiterConfig::default(),
+            "a default chain carries the default limiter"
+        );
     }
 }

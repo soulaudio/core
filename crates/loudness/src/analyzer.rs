@@ -47,9 +47,9 @@ const LRA_REL_GATE_LU: f64 = -20.0;
 /// polyphase-decomposed into `factor` phases (the libebur128 / sdroege design).
 const TP_TAPS: usize = 48;
 /// Max oversampling factor (4× below 96 kHz) → up to 4 polyphase sub-filters.
-const TP_MAX_PHASES: usize = 4;
+pub(crate) const TP_MAX_PHASES: usize = 4;
 /// Max taps per phase = `TP_TAPS / min_factor` = 48 / 2 = 24 (the 2× case).
-const TP_MAX_SUBTAPS: usize = 24;
+pub(crate) const TP_MAX_SUBTAPS: usize = 24;
 
 /// Minimum full 3-second blocks for a meaningful DR (Pleasurize/TT): `floor(0.2·M)`
 /// must be ≥ 1, so M ≥ 5 (≥ 15 s). Below this, dynamic range is undefined.
@@ -138,7 +138,9 @@ fn channel_weight(ch: usize) -> f64 {
 /// the taps-per-phase, and the per-phase coefficients. A 48-tap Hann-windowed sinc
 /// (libebur128 / sdroege design), de-interleaved into `factor` sub-filters and
 /// normalized to unity DC gain per phase so a constant passes through unchanged.
-fn build_tp_fir(sample_rate: u32) -> (usize, usize, [[f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES]) {
+pub(crate) fn build_tp_fir(
+    sample_rate: u32,
+) -> (usize, usize, [[f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES]) {
     let factor = if sample_rate < 96_000 {
         4
     } else if sample_rate < 192_000 {

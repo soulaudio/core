@@ -13,12 +13,25 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Band, BandKind, DspChain, DspUnit, EqUnit, MAX_BANDS, Profile, ProfileSet};
+use crate::{
+    Band, BandKind, DspChain, DspUnit, EqUnit, LimiterConfig, MAX_BANDS, Profile, ProfileSet,
+};
 
 /// The stable on-disk tag for an EQ unit's `kind`. A file written before the chain grew
 /// beyond EQ has no `kind` field, so it defaults to this (= still EQ).
 fn default_dsp_kind() -> String {
     "eq".to_string()
+}
+
+/// A missing boolean field defaults on (for fields added after the format shipped:
+/// a file without them predates the feature, where the behaviour was always-on).
+fn default_true() -> bool {
+    true
+}
+
+/// A missing limiter ceiling defaults to the safety-net value.
+fn default_ceiling_dbtp() -> f32 {
+    LimiterConfig::default().ceiling_dbtp
 }
 
 /// One persisted parametric band — a TOML/JSON-friendly mirror of [`Band`] (the `kind`
@@ -92,6 +105,10 @@ pub struct DspUnitCfg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub enabled: bool,
+    /// Whether this unit folds transparent auto-headroom into its preamp. Defaults on
+    /// so files written before the per-card toggle keep the old always-on behaviour.
+    #[serde(default = "default_true")]
+    pub auto_headroom: bool,
     pub preamp: f32,
     pub bands: Vec<BandCfg>,
 }
@@ -103,6 +120,7 @@ impl From<&DspUnit> for DspUnitCfg {
                 kind: "eq".to_string(),
                 name: u.name().map(String::from),
                 enabled: eq.enabled,
+                auto_headroom: eq.auto_headroom,
                 preamp: eq.preamp_db,
                 bands: eq.bands.iter().map(BandCfg::from).collect(),
             },
@@ -132,10 +150,48 @@ impl DspUnitCfg {
                         .collect(),
                     preamp_db: self.preamp,
                     enabled: self.enabled,
+                    auto_headroom: self.auto_headroom,
                     name: self.name.clone(),
                 }))
             }
             _ => None,
+        }
+    }
+}
+
+/// The persisted output-stage limiter (mirror of [`LimiterConfig`]). A file written
+/// before the limiter shipped has no `limiter` field, so it defaults to the safety-net
+/// config (on, -0.3 dBTP) — the same behaviour a fresh profile gets.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LimiterCfg {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ceiling_dbtp")]
+    pub ceiling_dbtp: f32,
+}
+
+impl Default for LimiterCfg {
+    fn default() -> Self {
+        let c = LimiterConfig::default();
+        Self {
+            enabled: c.enabled,
+            ceiling_dbtp: c.ceiling_dbtp,
+        }
+    }
+}
+
+impl LimiterCfg {
+    fn to_config(self) -> LimiterConfig {
+        LimiterConfig {
+            enabled: self.enabled,
+            ceiling_dbtp: self.ceiling_dbtp,
+        }
+    }
+
+    fn from_config(c: &LimiterConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            ceiling_dbtp: c.ceiling_dbtp,
         }
     }
 }
@@ -146,16 +202,18 @@ impl DspUnitCfg {
 pub struct ProfileCfg {
     pub name: String,
     pub chain: Vec<DspUnitCfg>,
+    /// The output-stage limiter; defaults to the safety net for files that predate it.
+    #[serde(default)]
+    pub limiter: LimiterCfg,
 }
 
 impl ProfileCfg {
     /// Decode to a live [`Profile`], skipping unknown-kind units.
     #[must_use]
     pub fn to_profile(&self) -> Profile {
-        Profile::new(
-            self.name.clone(),
-            DspChain::new(self.chain.iter().filter_map(DspUnitCfg::to_unit).collect()),
-        )
+        let mut chain = DspChain::new(self.chain.iter().filter_map(DspUnitCfg::to_unit).collect());
+        chain.limiter = self.limiter.to_config();
+        Profile::new(self.name.clone(), chain)
     }
 
     /// Encode a live [`Profile`] for persistence / export.
@@ -164,6 +222,7 @@ impl ProfileCfg {
         Self {
             name: p.name.clone(),
             chain: p.chain.units.iter().map(DspUnitCfg::from).collect(),
+            limiter: LimiterCfg::from_config(&p.chain.limiter),
         }
     }
 }
@@ -229,6 +288,7 @@ mod tests {
             kind: "compressor".to_string(),
             name: None,
             enabled: true,
+            auto_headroom: true,
             preamp: 0.0,
             bands: Vec::new(),
         });
@@ -258,5 +318,40 @@ mod tests {
         assert_eq!(back.active_index(), 1);
         assert_eq!(back.profiles().len(), 2);
         assert_eq!(back.active().unwrap().name, "B");
+    }
+
+    #[test]
+    fn new_fields_round_trip_and_default_for_old_files() {
+        // A card opting out of auto-headroom plus a non-default limiter round-trips.
+        let mut chain = DspChain::new(vec![DspUnit::Eq(EqUnit {
+            auto_headroom: false,
+            ..EqUnit::default()
+        })]);
+        chain.limiter = LimiterConfig {
+            enabled: false,
+            ceiling_dbtp: -0.3,
+        };
+        let profile = Profile::new("Custom", chain);
+        assert_eq!(
+            ProfileCfg::from_profile(&profile).to_profile(),
+            profile,
+            "the per-card auto-headroom flag and the limiter config round-trip"
+        );
+
+        // An old profile JSON (no `auto_headroom`, no `limiter`) loads with the shipped
+        // defaults: auto-headroom on per card, limiter on at -1 dBTP.
+        let old = r#"{"name":"Old","chain":[{"enabled":true,"preamp":0.0,"bands":[]}]}"#;
+        let p = serde_json::from_str::<ProfileCfg>(old)
+            .unwrap()
+            .to_profile();
+        assert!(
+            p.chain.units[0].as_eq().unwrap().auto_headroom,
+            "an old unit defaults auto-headroom on"
+        );
+        assert!(
+            p.chain.limiter.enabled,
+            "an old profile defaults the limiter on"
+        );
+        assert_eq!(p.chain.limiter.ceiling_dbtp, -0.3);
     }
 }
