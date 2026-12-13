@@ -20,3 +20,6 @@ std = []
 [dev-dependencies]
 soul-audio-core = { path = "../core" }
 soul-audio-desktop = { path = "../desktop" }
+# FFT for the limiter distortion characterization (THD / spectral measurements in
+# `limiter.rs` tests + the ffmpeg `alimiter` cross-check). Host test only.
+rustfft = "6"
