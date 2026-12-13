@@ -490,6 +490,51 @@ where
             stop_after: snap.stop_after,
         })
     }
+
+    /// Reload a snapshot into THIS queue in place, reusing its existing Up-Next/history
+    /// buffers (cleared and refilled) rather than constructing a fresh queue. Same effect as
+    /// [`restore`](Self::restore) but needs no spare buffers, so a live player can swap back to
+    /// a parked context WITHOUT dropping and rebuilding its backings. Crucially it restores the
+    /// `prev` HISTORY log, so stepping back after a restore walks the tracks actually visited
+    /// before the context was parked, exactly as if it had never left (unlike
+    /// [`set_source`](Self::set_source), which clears history). `ctx` must match
+    /// `snap.context_id`'s source (the caller owns that mapping). Validates `pos` and capacity.
+    ///
+    /// # Errors
+    /// [`RestoreError::PosOutOfRange`] if `snap.pos` is past `ctx`, or
+    /// [`RestoreError::CapacityExceeded`] if the Up-Next/history contents do not fit the backing.
+    #[cfg(feature = "alloc")]
+    pub fn restore_in_place(
+        &mut self,
+        ctx: C,
+        snap: &crate::snapshot::Snapshot<C::Handle>,
+    ) -> Result<(), crate::snapshot::RestoreError> {
+        use crate::snapshot::RestoreError;
+        let len = ctx.len();
+        if len != 0 && snap.pos >= len {
+            return Err(RestoreError::PosOutOfRange);
+        }
+        self.upnext.clear();
+        for &h in &snap.upnext {
+            self.upnext
+                .push_back(h)
+                .map_err(|_| RestoreError::CapacityExceeded)?;
+        }
+        self.history.clear();
+        for &(h, p) in &snap.history {
+            self.history
+                .push_back((h, p))
+                .map_err(|_| RestoreError::CapacityExceeded)?;
+        }
+        self.ctx = ctx;
+        self.cur = snap.cur;
+        self.pos = snap.pos.min(len.saturating_sub(1));
+        self.seed = snap.seed;
+        self.anchor = None;
+        self.repeat = snap.repeat;
+        self.stop_after = snap.stop_after;
+        Ok(())
+    }
 }
 
 impl<C, Up, Hist> Sequencer for TwoLevelQueue<C, Up, Hist>
@@ -589,6 +634,43 @@ mod tests {
         assert_eq!(s.advance(Advance::Natural), Some(20));
         assert_eq!(s.advance(Advance::Natural), Some(30));
         assert_eq!(s.advance(Advance::Natural), None);
+    }
+
+    /// Parking a context (snapshot) and resuming it (`restore_in_place`) brings back the
+    /// `prev` HISTORY log, so stepping back after the resume walks the tracks actually VISITED
+    /// before the context was parked, not raw positions. This is what lets a head leave for a
+    /// radio and return to the album with Prev behaving exactly as it did (the walk-back bug).
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn restore_in_place_brings_back_the_visited_history() {
+        // Visit non-sequentially so the history differs from positions: start on 10, jump to
+        // 30. The prev-history now records 10 (the track left behind), not position-1 (20).
+        let album = [10u32, 20, 30, 40];
+        let radio = [90u32, 91];
+        let mut s = q(&album);
+        s.goto(2);
+        assert_eq!(s.current(), Some(30));
+        let parked = s.snapshot(7);
+        // Park the album under a fresh source (a radio); `set_source` clears the prev-history.
+        s.set_source(Slice(&radio), 0);
+        assert_eq!(s.current(), Some(90));
+        assert_eq!(
+            s.prev(),
+            None,
+            "the parked-over source has no prev-history of its own"
+        );
+        // Resume the parked album in place: the current track AND the visited history come back.
+        s.restore_in_place(Slice(&album), &parked).unwrap();
+        assert_eq!(
+            s.current(),
+            Some(30),
+            "restored to the parked current track"
+        );
+        assert_eq!(
+            s.prev(),
+            Some(10),
+            "prev walks the track actually visited before the jump (10), not position-1 (20)"
+        );
     }
 
     #[test]
