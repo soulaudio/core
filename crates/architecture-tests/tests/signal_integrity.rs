@@ -163,6 +163,7 @@ fn an_inactive_chain_is_identity_even_just_inside_the_tolerance() {
         enabled: true,
         preamp_db: 0.0,
         bands: vec![sub_threshold],
+        auto_headroom: true,
         name: None,
     })]);
     assert!(
@@ -476,6 +477,7 @@ fn the_profile_exchange_format_round_trips_bit_exactly() {
         ],
         preamp_db: -3.456_789,
         enabled: true,
+        auto_headroom: true,
         name: Some("Sundara".into()),
     };
     let profile = soul_audio_dsp::Profile {

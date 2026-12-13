@@ -317,6 +317,37 @@ pub fn eq_magnitude_db(bands: &[Band], preamp_db: f32, freq: f32, fs: f32) -> f3
     db
 }
 
+/// The transparent **auto-headroom** pull-down (dB, `<= 0`) for an EQ: the extra
+/// negative preamp that cancels the combined response's peak boost so no frequency can
+/// drive the output past full scale. This is foobar2000 / AutoEQ's "prevent clipping"
+/// preamp — a single linear gain, so it never colours the signal, it only costs level.
+///
+/// The peak is sampled on a dense log-spaced grid (the response is smooth, so the grid
+/// max is within a small pad of the true max) at a representative 48 kHz rate; the
+/// band shapes are rate-dependent but the peak gain barely moves across the supported
+/// rates, so one rate suffices for a headroom estimate. Returns `0.0` when the EQ has
+/// no net boost (nothing to pull down); a true-peak limiter downstream catches any
+/// residual the magnitude estimate under-counts.
+#[must_use]
+pub fn headroom_db(bands: &[Band], preamp_db: f32) -> f32 {
+    /// Representative device rate for the headroom estimate.
+    const FS: f32 = 48_000.0;
+    /// Log-spaced sample count across [`FREQ_MIN`, `FREQ_MAX`].
+    const POINTS: usize = 512;
+    /// A small pad so the discrete grid can't leave a sliver of the peak uncovered.
+    const PAD_DB: f32 = 0.1;
+    let ratio = FREQ_MAX / FREQ_MIN;
+    let mut peak = f32::NEG_INFINITY;
+    for k in 0..POINTS {
+        let f = FREQ_MIN * libm::powf(ratio, k as f32 / (POINTS - 1) as f32);
+        let m = eq_magnitude_db(bands, preamp_db, f, FS);
+        if m > peak {
+            peak = m;
+        }
+    }
+    if peak > 0.0 { -(peak + PAD_DB) } else { 0.0 }
+}
+
 // ---- AutoEQ / Equalizer APO "ParametricEQ.txt" interchange -------------------
 //
 // The de-facto community format (AutoEQ headphone-correction profiles, Equalizer
