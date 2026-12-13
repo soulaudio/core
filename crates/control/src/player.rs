@@ -1,6 +1,10 @@
 use soul_audio_core::{Deck, DeckError, DeckState, Progress, SeekableDecoder, Sink};
 use soul_audio_engine::{Engine, Provided};
 use soul_audio_queue::{Context, QueueBuf, Repeat, StopAfter, TwoLevelQueue};
+// Park/restore (`snapshot`/`restore`) ride on the queue's persistable `Snapshot`, which is
+// `alloc`-gated; so is this crate's `alloc` feature, which forwards it.
+#[cfg(feature = "alloc")]
+use soul_audio_queue::{RestoreError, Snapshot};
 
 /// The full queue type the [`Player`] drives.
 type Queue<C, Up, Hist> = TwoLevelQueue<C, Up, Hist>;
@@ -138,6 +142,34 @@ where
         self.engine.sequencer_mut().set_source(ctx, start);
         self.engine.rearm();
         self.engine.play();
+    }
+
+    /// Capture the current queue as a portable [`Snapshot`] (position, shuffle seed, repeat,
+    /// Up-Next, AND the `prev` history log), tagged with the app's opaque `context_id`. The
+    /// source context itself is app-owned, so the caller pairs this with the context's handles
+    /// to [`restore`](Self::restore) later. The one primitive a head needs to PARK a context
+    /// (e.g. before a radio continuation) so it can be resumed exactly, prev-history and all.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn snapshot(&self, context_id: u64) -> Snapshot<C::Handle> {
+        self.engine.sequencer().snapshot(context_id)
+    }
+
+    /// Restore a parked [`Snapshot`] onto `ctx` (the context whose handles it was taken over),
+    /// reusing the live queue's buffers, then arm + play. Unlike [`set_source`](Self::set_source),
+    /// this brings back the `prev` history log, so stepping back afterwards walks the tracks
+    /// that were actually visited before the context was parked. The resume half of the
+    /// park/restore pair (see [`snapshot`](Self::snapshot)).
+    ///
+    /// # Errors
+    /// Propagates [`RestoreError`] if the snapshot does not fit `ctx` (position out of range or
+    /// Up-Next/history over the backing's capacity).
+    #[cfg(feature = "alloc")]
+    pub fn restore(&mut self, ctx: C, snap: &Snapshot<C::Handle>) -> Result<(), RestoreError> {
+        self.engine.sequencer_mut().restore_in_place(ctx, snap)?;
+        self.engine.rearm();
+        self.engine.play();
+        Ok(())
     }
 
     /// Skip to the next track. No-op at the end of a Normal queue.

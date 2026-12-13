@@ -9,6 +9,12 @@ description = "Portable no_std playback controller: applies high-level Command i
 [lints]
 workspace = true
 
+[features]
+# Forwards the queue's `alloc`-gated persistable `Snapshot`, enabling `Player::snapshot` /
+# `Player::restore` (the park/restore pair a head uses to resume a context, prev-history and
+# all). Off by default so the no_std DAP build stays allocation-free.
+alloc = ["soul-audio-queue/alloc"]
+
 [dependencies]
 soul-audio-core = { path = "../core" }
 soul-audio-engine = { path = "../engine" }
