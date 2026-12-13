@@ -1264,7 +1264,7 @@ fn floor_i32(x: f32) -> i32 {
 /// `2^f = e^{f·ln2}` (coefficients `(ln2)^k / k!`), accurate to under `1e-5`
 /// over the unit interval — the `exp2`/bit-trick house style of [`libm_exp2`]
 /// and `formats::aac::sbr`'s `pow2`. `db` stays within `[-60, 24]` at every call
-/// site (ReplayGain, and [`volume_gain`]'s `[-60, 0]`); the exponent is clamped
+/// site (ReplayGain, and [`volume_gain`]'s `[-40, 0]`); the exponent is clamped
 /// again defensively so the exponent-bit construction can never go out of range.
 fn pow10_db(db: f32) -> f32 {
     use core::f32::consts::{LN_2, LOG2_10};
@@ -1283,11 +1283,14 @@ fn pow10_db(db: f32) -> f32 {
     two_ip * p
 }
 
-/// The decibel range the volume fader spans below unity: the bottom of the
-/// fader sits this far under 0 dB. 60 dB is the pro-audio / software-player
-/// norm, keeping the whole travel useful rather than crowding every audible
-/// level into the top few percent (what a plain linear fraction does).
-pub const VOLUME_TAPER_DB: f32 = 60.0;
+/// The decibel range the volume fader spans below unity: the bottom of the fader
+/// sits this far under 0 dB. 40 dB is a consumer range (Apple/macOS sit near -20 dB
+/// at half) that keeps the WHOLE fader audible and responsive. A wider pro/mixing
+/// 60 dB span pushes the bottom third below audibility (-45..-57 dB), so low fader
+/// positions feel dead and scrolling there changes nothing you can hear; a plain
+/// linear fraction has the opposite fault, crowding every level into the top few
+/// percent. 40 dB puts -20 dB at the midpoint and keeps 10% at -36 dB.
+pub const VOLUME_TAPER_DB: f32 = 40.0;
 
 /// Map a user volume FRACTION (`0.0..=1.0` — what a slider or rotary encoder
 /// reports) to the LINEAR amplitude the deck multiplies by, via a decibel taper
@@ -1297,7 +1300,7 @@ pub const VOLUME_TAPER_DB: f32 = 60.0;
 /// audible range across the whole fader over [`VOLUME_TAPER_DB`] dB.
 ///
 /// Silence at `0.0`, unity (`1.0`, a bit-exact 0 dB passthrough) at `1.0`; the
-/// midpoint `0.5` sits at −30 dB. Shared by the desktop host and the DAP
+/// midpoint `0.5` sits at −20 dB. Shared by the desktop host and the DAP
 /// firmware so both heads feel identical. A NaN or non-positive fraction is
 /// silence (matching [`Deck::set_volume`]'s NaN-is-refused policy) and anything
 /// at or above `1.0` is unity; the returned gain is what `set_volume` expects.
@@ -3222,14 +3225,14 @@ mod tests {
     }
 
     #[test]
-    fn volume_gain_is_a_60db_perceptual_taper() {
+    fn volume_gain_is_a_40db_perceptual_taper() {
         // Endpoints are exact: true silence at 0, bit-exact unity at 1.
         assert_eq!(volume_gain(0.0), 0.0);
         assert_eq!(volume_gain(1.0), 1.0);
-        // The midpoint sits at -30 dB (half of the 60 dB span), not the -6 dB a
+        // The midpoint sits at -20 dB (half of the 40 dB span), not the -6 dB a
         // linear fraction would give.
-        assert!((volume_gain(0.5) - 10f32.powf(-30.0 / 20.0)).abs() < 1e-4);
-        // Every interior fraction matches 10^((f-1)*60/20) (std powf reference).
+        assert!((volume_gain(0.5) - 10f32.powf(-20.0 / 20.0)).abs() < 1e-4);
+        // Every interior fraction matches 10^((f-1)*40/20) (std powf reference).
         for &f in &[0.1f32, 0.25, 0.5, 0.75, 0.9, 0.99] {
             let got = volume_gain(f);
             let want = 10f32.powf((f - 1.0) * VOLUME_TAPER_DB / 20.0);
