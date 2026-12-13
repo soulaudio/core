@@ -2702,6 +2702,7 @@ dependencies = [
 name = "soul-audio-loudness"
 version = "0.1.0"
 dependencies = [
+ "rustfft",
  "soul-audio-core",
  "soul-audio-desktop",
 ]

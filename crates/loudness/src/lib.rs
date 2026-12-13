@@ -20,6 +20,7 @@
 mod analyzer;
 mod limiter;
 mod math;
+mod truepeak;
 
 pub use analyzer::{
     AlbumLoudness, LiveLoudnessMeter, LoudnessMetrics, NO_LOUDNESS, R128Analyzer,
