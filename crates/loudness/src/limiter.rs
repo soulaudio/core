@@ -22,8 +22,8 @@
 //! `no_std`, no-alloc, `libm`-free (shares the crate's [`crate::math`]). Runs on the
 //! DAP as well as the desktop host.
 
-use crate::analyzer::{TP_MAX_PHASES, TP_MAX_SUBTAPS, build_tp_fir};
 use crate::math::exp2;
+use crate::truepeak::TruePeakDetector;
 
 /// Max channels the limiter links (one shared gain across channels preserves the
 /// stereo/multichannel image). Matches the core's `MAX_CHANNELS`.
@@ -55,11 +55,8 @@ pub struct TruePeakLimiter {
     ceiling: f32,
     channels: usize,
 
-    // --- BS.1770-4 true-peak oversampler (per channel) ---
-    tp_factor: usize,
-    tp_subtaps: usize,
-    tp_coefs: [[f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES],
-    tp_delay: [[f64; TP_MAX_SUBTAPS]; LIM_MAX_CHANNELS],
+    // --- BS.1770-4 true-peak oversampler, one per channel (shared primitive) ---
+    tp: [TruePeakDetector; LIM_MAX_CHANNELS],
 
     // --- look-ahead audio delay (per channel ring of `look` samples) ---
     look: usize,
@@ -89,7 +86,6 @@ impl TruePeakLimiter {
     #[must_use]
     pub fn new(sample_rate: u32, channels: u8, ceiling_dbtp: f32) -> Self {
         let channels = (channels as usize).clamp(1, LIM_MAX_CHANNELS);
-        let (tp_factor, tp_subtaps, tp_coefs) = build_tp_fir(sample_rate);
         let fs = sample_rate.max(1) as f32;
         let look = ((LOOKAHEAD_MS / 1000.0 * fs) as usize).clamp(1, LOOKAHEAD_MAX);
         // One-pole release coefficient: fraction of the gap closed per sample so the
@@ -100,10 +96,7 @@ impl TruePeakLimiter {
         Self {
             ceiling,
             channels,
-            tp_factor,
-            tp_subtaps,
-            tp_coefs,
-            tp_delay: [[0.0; TP_MAX_SUBTAPS]; LIM_MAX_CHANNELS],
+            tp: [TruePeakDetector::new(sample_rate); LIM_MAX_CHANNELS],
             look,
             delay: [[0.0; LOOKAHEAD_MAX]; LIM_MAX_CHANNELS],
             dpos: 0,
@@ -143,7 +136,9 @@ impl TruePeakLimiter {
     /// Clear the delay lines, detector history and gain envelope (e.g. on a seek or a
     /// device reopen) so stale look-ahead samples don't leak across a discontinuity.
     pub fn reset(&mut self) {
-        self.tp_delay = [[0.0; TP_MAX_SUBTAPS]; LIM_MAX_CHANNELS];
+        for d in &mut self.tp {
+            d.reset();
+        }
         self.delay = [[0.0; LOOKAHEAD_MAX]; LIM_MAX_CHANNELS];
         self.dpos = 0;
         self.dq_head = 0;
@@ -153,38 +148,17 @@ impl TruePeakLimiter {
         self.min_gain_seen = 1.0;
     }
 
-    /// The oversampled true-peak magnitude of the current frame (max over channels and
-    /// polyphase sub-positions). Falls back to the sample peak at rates where the FIR
-    /// is a no-op (`>= 192 kHz`, where a coded sample already is the true peak).
+    /// The oversampled true-peak magnitude of the current frame (max over channels of
+    /// each channel's [`TruePeakDetector`]). At rates where the FIR is a no-op
+    /// (`>= 192 kHz`) the detector returns the sample magnitude, so a coded sample is
+    /// the true peak there.
     #[inline]
     fn frame_true_peak(&mut self, frame: &[f32]) -> f32 {
-        if self.tp_factor < 2 {
-            let mut mx = 0.0f32;
-            for &s in frame {
-                let a = s.abs();
-                if a > mx {
-                    mx = a;
-                }
-            }
-            return mx;
-        }
         let mut mx = 0.0f64;
         for (c, &s) in frame.iter().enumerate() {
-            let d = &mut self.tp_delay[c];
-            for i in (1..self.tp_subtaps).rev() {
-                d[i] = d[i - 1];
-            }
-            d[0] = f64::from(s);
-            for p in 0..self.tp_factor {
-                let cp = &self.tp_coefs[p];
-                let mut acc = 0.0;
-                for k in 0..self.tp_subtaps {
-                    acc += cp[k] * d[k];
-                }
-                let a = if acc < 0.0 { -acc } else { acc };
-                if a > mx {
-                    mx = a;
-                }
+            let p = self.tp[c].push(f64::from(s));
+            if p > mx {
+                mx = p;
             }
         }
         mx as f32
@@ -276,30 +250,13 @@ mod tests {
 
     const CEIL_DBTP: f32 = -1.0;
 
-    /// Oversampled true-peak (dBTP) of a mono signal, via a fresh reference detector —
+    /// Oversampled true-peak (dBTP) of a mono signal, via a fresh [`TruePeakDetector`] —
     /// an independent read of what reached the output, not the limiter's own state.
     fn measured_true_peak_dbtp(sample_rate: u32, mono: &[f32]) -> f32 {
-        // Reuse the limiter's detector with a unity ceiling so it never attenuates,
-        // then read the max true-peak it saw over the whole buffer.
-        let (factor, subtaps, coefs) = build_tp_fir(sample_rate);
-        if factor < 2 {
-            let mx = mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-            return lin_to_db(mx);
-        }
-        let mut delay = [0.0f64; TP_MAX_SUBTAPS];
+        let mut det = TruePeakDetector::new(sample_rate);
         let mut mx = 0.0f64;
         for &s in mono {
-            for i in (1..subtaps).rev() {
-                delay[i] = delay[i - 1];
-            }
-            delay[0] = f64::from(s);
-            for cp in coefs.iter().take(factor) {
-                let mut acc = 0.0;
-                for k in 0..subtaps {
-                    acc += cp[k] * delay[k];
-                }
-                mx = mx.max(acc.abs());
-            }
+            mx = mx.max(det.push(f64::from(s)));
         }
         lin_to_db(mx as f32)
     }
@@ -425,6 +382,90 @@ mod tests {
         assert!(
             strict.take_gain_reduction_db() < loose.take_gain_reduction_db(),
             "a lower ceiling must apply more gain reduction"
+        );
+    }
+
+    // ---- Distortion / dynamics characterization ----------------------------------
+
+    /// Harmonic distortion (THD, as a fraction) of a bin-aligned sine, read from the
+    /// last `n` samples: energy in the harmonics (2f, 3f, …) over the fundamental. The
+    /// tone sits exactly on FFT bin `k`, so a rectangular window leaks nothing.
+    fn thd_of_tail(tail: &[f32], k: usize) -> f64 {
+        use rustfft::{FftPlanner, num_complex::Complex};
+        let n = tail.len();
+        let mut buf: std::vec::Vec<Complex<f64>> = tail
+            .iter()
+            .map(|&x| Complex {
+                re: f64::from(x),
+                im: 0.0,
+            })
+            .collect();
+        FftPlanner::new().plan_fft_forward(n).process(&mut buf);
+        let mag = |bin: usize| buf[bin].norm();
+        let fundamental = mag(k);
+        let mut harm_sq = 0.0;
+        let mut h = 2;
+        while h * k < n / 2 {
+            harm_sq += mag(h * k).powi(2);
+            h += 1;
+        }
+        harm_sq.sqrt() / fundamental.max(1e-30)
+    }
+
+    /// The static transfer curve is a brickwall: a steady tone below the ceiling passes
+    /// at unity (output true-peak == input), and above it is clamped to the ceiling. This
+    /// is the "compression" shape, a hard limiter, not a gentle ratio.
+    #[test]
+    fn transfer_curve_is_brickwall() {
+        let fs = 48_000;
+        let ceil = -1.0f32;
+        for &amp_db in &[-9.0f32, -6.0, -3.0, -1.5, 0.0, 3.0, 6.0] {
+            let amp = 10f32.powf(amp_db / 20.0);
+            let input = sine(fs, 997.0, amp, 12_000);
+            let in_tp = measured_true_peak_dbtp(fs, &input);
+            let mut lim = TruePeakLimiter::new(fs, 1, ceil);
+            let mut out = input.clone();
+            lim.process(&mut out);
+            let out_tp = measured_true_peak_dbtp(fs, &out);
+            if in_tp <= ceil - 0.5 {
+                assert!(
+                    (out_tp - in_tp).abs() < 0.6,
+                    "below the ceiling the transfer is unity: in {in_tp:.2} -> out {out_tp:.2} dBTP"
+                );
+            } else {
+                assert!(
+                    (out_tp - ceil).abs() < 0.6,
+                    "above the ceiling the output is clamped to it: in {in_tp:.2} -> out {out_tp:.2} (ceil {ceil})"
+                );
+            }
+        }
+    }
+
+    /// Transparency metric: a *steady* tone driven over the ceiling becomes a steady,
+    /// cleanly attenuated tone (the gain settles to a constant), so it adds negligible
+    /// harmonic distortion. A limiter that colored steady content would show up here.
+    #[test]
+    fn a_steady_overdriven_tone_stays_low_thd() {
+        let fs = 48_000;
+        let n = 16_384; // FFT size
+        let k = 341; // bin -> 341 * 48000 / 16384 = 999.02 Hz, exactly on a bin
+        let freq = k as f32 * fs as f32 / n as f32;
+        // 4 N of a 0 dBFS tone (well over a -1 dBTP ceiling); analyze the settled tail.
+        let input = sine(fs, freq, 1.0, n * 4);
+        let mut lim = TruePeakLimiter::new(fs, 1, -1.0);
+        let mut out = input.clone();
+        lim.process(&mut out);
+        let thd = thd_of_tail(&out[out.len() - n..], k);
+        assert!(
+            thd < 0.02,
+            "a steady over-driven tone must stay transparent (THD {:.4} >= 2%)",
+            thd
+        );
+        // Sanity: it really did limit (the tail sits near the ceiling, not at 0 dBFS).
+        let out_tp = measured_true_peak_dbtp(fs, &out[out.len() - n..]);
+        assert!(
+            out_tp <= -0.5,
+            "the tail should be limited to ~-1 dBTP, got {out_tp:.2}"
         );
     }
 }

@@ -11,7 +11,8 @@
 
 use core::f64::consts::PI;
 
-use crate::math::{cos, log10, powf, sin, tan};
+use crate::math::{log10, powf, tan};
+use crate::truepeak::TruePeakDetector;
 
 /// ReplayGain 2.0 reference level (EBU R128 is −23; RG2 uses −18 LUFS).
 pub const REPLAYGAIN2_TARGET_LUFS: f32 = -18.0;
@@ -42,14 +43,6 @@ const ST_HOP: u32 = 1;
 /// LRA relative gate: −20 LU below the absolute-gated short-term mean (EBU Tech
 /// 3342 — distinct from the integrated loudness's −10 LU gate).
 const LRA_REL_GATE_LU: f64 = -20.0;
-
-/// BS.1770-4 Annex 2 true-peak interpolation FIR: a 48-tap windowed-sinc,
-/// polyphase-decomposed into `factor` phases (the libebur128 / sdroege design).
-const TP_TAPS: usize = 48;
-/// Max oversampling factor (4× below 96 kHz) → up to 4 polyphase sub-filters.
-pub(crate) const TP_MAX_PHASES: usize = 4;
-/// Max taps per phase = `TP_TAPS / min_factor` = 48 / 2 = 24 (the 2× case).
-pub(crate) const TP_MAX_SUBTAPS: usize = 24;
 
 /// Minimum full 3-second blocks for a meaningful DR (Pleasurize/TT): `floor(0.2·M)`
 /// must be ≥ 1, so M ≥ 5 (≥ 15 s). Below this, dynamic range is undefined.
@@ -131,46 +124,6 @@ fn channel_weight(ch: usize) -> f64 {
         3 | 4 => 1.412_537_544_622_754_4,
         _ => 1.0,
     }
-}
-
-/// Build the true-peak polyphase FIR for `sample_rate`: returns the oversampling
-/// `factor` (4 below 96 kHz, 2 below 192 kHz, 1 at/above — sample peak suffices),
-/// the taps-per-phase, and the per-phase coefficients. A 48-tap Hann-windowed sinc
-/// (libebur128 / sdroege design), de-interleaved into `factor` sub-filters and
-/// normalized to unity DC gain per phase so a constant passes through unchanged.
-pub(crate) fn build_tp_fir(
-    sample_rate: u32,
-) -> (usize, usize, [[f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES]) {
-    let factor = if sample_rate < 96_000 {
-        4
-    } else if sample_rate < 192_000 {
-        2
-    } else {
-        1
-    };
-    let mut coefs = [[0.0f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES];
-    if factor < 2 {
-        return (factor, 0, coefs);
-    }
-    let subtaps = TP_TAPS / factor;
-    for j in 0..TP_TAPS {
-        let m = j as f64 - (TP_TAPS as f64) / 2.0;
-        let arg = m * PI / factor as f64;
-        let sinc = if m.abs() < 1e-6 { 1.0 } else { sin(arg) / arg };
-        let hann = 0.5 * (1.0 - cos(2.0 * PI * j as f64 / TP_TAPS as f64));
-        coefs[j % factor][j / factor] = sinc * hann;
-    }
-    // Normalize each phase to unity DC gain (so a DC/full-scale signal reconstructs
-    // at the correct amplitude — the reference filters are near-unity; this pins it).
-    for phase in coefs.iter_mut().take(factor) {
-        let sum: f64 = phase[..subtaps].iter().sum();
-        if sum != 0.0 {
-            for c in &mut phase[..subtaps] {
-                *c /= sum;
-            }
-        }
-    }
-    (factor, subtaps, coefs)
 }
 
 /// Over a loudness histogram, sum the block count and reconstructed block energy
@@ -265,13 +218,9 @@ pub struct R128Analyzer {
     st_count: usize,
     st_hop: u32,
     st_hist: [u32; HIST_BINS],
-    // True-peak (dBTP): a polyphase FIR oversampler on the RAW signal. `tp_factor`
-    // is 4/2/1 by sample rate; `tp_coefs[p]` holds phase p's `tp_subtaps` taps;
-    // `tp_delay[c]` is channel c's input delay line (newest at [0]).
-    tp_factor: usize,
-    tp_subtaps: usize,
-    tp_coefs: [[f64; TP_MAX_SUBTAPS]; TP_MAX_PHASES],
-    tp_delay: [[f64; TP_MAX_SUBTAPS]; MAX_CHANNELS],
+    // True-peak (dBTP): one BS.1770 oversampling detector per channel (the shared
+    // [`TruePeakDetector`]); `true_peak` is the running max of their per-sample output.
+    tp: [TruePeakDetector; MAX_CHANNELS],
     true_peak: f64,
     // Dynamic range (Pleasurize DR14): per-channel 3 s blocks of flat (un-weighted)
     // RMS and peak. The block RMS loudness is histogrammed (for the loudest-20%
@@ -308,7 +257,6 @@ impl R128Analyzer {
     pub fn new(sample_rate: u32, channels: u8) -> Self {
         let channels = (channels as usize).clamp(1, MAX_CHANNELS);
         let fs = f64::from(sample_rate);
-        let (tp_factor, tp_subtaps, tp_coefs) = build_tp_fir(sample_rate);
         R128Analyzer {
             channels,
             c1: stage1(fs),
@@ -328,10 +276,7 @@ impl R128Analyzer {
             st_count: 0,
             st_hop: 0,
             st_hist: [0; HIST_BINS],
-            tp_factor,
-            tp_subtaps,
-            tp_coefs,
-            tp_delay: [[0.0; TP_MAX_SUBTAPS]; MAX_CHANNELS],
+            tp: [TruePeakDetector::new(sample_rate); MAX_CHANNELS],
             true_peak: 0.0,
             // DR block length: 3·(fs + 60) only at 44.1 kHz, else 3·fs (dr14_t.meter).
             dr_block_samples: 3 * (sample_rate + if sample_rate == 44_100 { 60 } else { 0 }),
@@ -350,8 +295,7 @@ impl R128Analyzer {
     /// frame is ignored.
     pub fn feed(&mut self, interleaved: &[i32]) {
         let ch = self.channels;
-        let factor = self.tp_factor;
-        let subtaps = self.tp_subtaps;
+        let factor = self.tp[0].factor();
         for frame in interleaved.chunks_exact(ch) {
             for (c, &sample) in frame.iter().enumerate() {
                 let x = f64::from(sample) / FULL_SCALE;
@@ -366,25 +310,10 @@ impl R128Analyzer {
                 }
                 // True-peak: oversample the RAW sample and track the max magnitude.
                 if factor >= 2 {
-                    let d = &mut self.tp_delay[c];
-                    for i in (1..subtaps).rev() {
-                        d[i] = d[i - 1];
+                    let p = self.tp[c].push(x);
+                    if p > self.true_peak {
+                        self.true_peak = p;
                     }
-                    d[0] = x;
-                    let d = &self.tp_delay[c];
-                    let mut mx = self.true_peak;
-                    for p in 0..factor {
-                        let cp = &self.tp_coefs[p];
-                        let mut acc = 0.0;
-                        for k in 0..subtaps {
-                            acc += cp[k] * d[k];
-                        }
-                        let a = if acc < 0.0 { -acc } else { acc };
-                        if a > mx {
-                            mx = a;
-                        }
-                    }
-                    self.true_peak = mx;
                 }
                 let y1 = self.s1[c].process(&self.c1, x);
                 let y = self.s2[c].process(&self.c2, y1);
@@ -600,7 +529,7 @@ impl R128Analyzer {
     /// true peak where available (< 192 kHz), else the sample peak. Private; feeds
     /// [`true_peak_dbtp`](Self::true_peak_dbtp) and [`AlbumLoudness::add_track`].
     fn true_peak_linear(&self) -> f64 {
-        if self.tp_factor >= 2 {
+        if self.tp[0].factor() >= 2 {
             self.true_peak
         } else {
             self.sample_peak
