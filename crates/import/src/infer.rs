@@ -19,6 +19,8 @@
 
 use std::path::Path;
 
+use soul_audio_tags::disc_folder;
+
 /// Which fields of a track [`Inferred`] may fill in. One bit per field; later
 /// tasks set a bit when they infer (rather than read verbatim) that field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -585,6 +587,233 @@ pub(crate) fn parse_stem(stem: &str) -> StemParse {
     }
 }
 
+/// Recognizes a 4-digit year (`1900`..`2099`) as a bare token - the only
+/// shape [`strip_album_decorations`] trusts: a leading `YYYY - ` or a
+/// trailing `(YYYY)` / `[YYYY]`, never a 4-digit run found inside arbitrary
+/// title text.
+#[allow(dead_code)]
+fn parse_year_token(s: &str) -> Option<i32> {
+    let t = s.trim();
+    if t.len() != 4 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !(t.starts_with("19") || t.starts_with("20")) {
+        return None;
+    }
+    t.parse().ok()
+}
+
+/// Strips a leading `YYYY - ` year prefix from an album folder name, e.g.
+/// `1996 - Brave Murder Day` -> `(1996, "Brave Murder Day")`. `None` when
+/// there is no such prefix, or nothing would be left after it.
+#[allow(dead_code)]
+fn strip_leading_year(s: &str) -> Option<(i32, &str)> {
+    let head = s.get(0..4)?;
+    let year = parse_year_token(head)?;
+    let rest = s.get(4..)?.strip_prefix(" - ")?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some((year, rest))
+}
+
+/// Strips the decorations an album folder name commonly carries - a leading
+/// `YYYY - ` or a trailing `(YYYY)` / `[YYYY]` year token (captured, never
+/// taken from inside the remaining title text), then any further trailing
+/// bracketed junk ([`strip_trailing_bracket_group`], e.g. `[FLAC]`) - and
+/// returns the cleaned album name (`None` if nothing is left) plus the year,
+/// if one was found.
+#[allow(dead_code)]
+fn strip_album_decorations(name: &str) -> (Option<String>, Option<i32>) {
+    let trimmed = name.trim();
+    let mut year: Option<i32> = None;
+
+    let mut s: String = match strip_leading_year(trimmed) {
+        Some((y, rest)) => {
+            year = Some(y);
+            rest.trim().to_string()
+        }
+        None => trimmed.to_string(),
+    };
+
+    loop {
+        let cur = s.trim_end().to_string();
+        let last = cur.as_bytes().last().copied();
+        let open = match last {
+            Some(b')') => '(',
+            Some(b']') => '[',
+            _ => {
+                s = cur;
+                break;
+            }
+        };
+        let Some(open_idx) = cur.rfind(open) else {
+            s = cur;
+            break;
+        };
+        if open_idx == 0 {
+            // The whole name is one bracket group - treat it as real content,
+            // not junk to strip away.
+            s = cur;
+            break;
+        }
+        let inner = &cur[open_idx + 1..cur.len() - 1];
+        if let Some(y) = parse_year_token(inner) {
+            if year.is_none() {
+                year = Some(y);
+            }
+            s = cur[..open_idx].trim_end().to_string();
+            continue;
+        }
+        match strip_trailing_bracket_group(&cur) {
+            Some(stripped) => {
+                s = stripped;
+                continue;
+            }
+            None => {
+                s = cur;
+                break;
+            }
+        }
+    }
+
+    let album = collapse_ws(&s);
+    let album = if album.is_empty() { None } else { Some(album) };
+    (album, year)
+}
+
+/// Case-insensitive exact-match markers that mean "this is a various-artists
+/// compilation", not a real artist/album-artist name.
+const VA_MARKERS: &[&str] = &[
+    "various artists",
+    "various",
+    "va",
+    "compilations",
+    "soundtracks",
+];
+
+/// Infers track/disc/title/artist/album/album_artist/year purely from a
+/// path relative to the scan root - no tags are read (that is a later
+/// task's job, applied fill-missing-only over this). Anchors on the file
+/// (via [`parse_stem`] on its stem) and climbs the parent folders
+/// ([`path_components`]): the folder containing the file is the album
+/// folder, unless it is a disc folder ([`disc_folder::parse`], `CD1`,
+/// `Disc 2 - Subtitle`), in which case that folder gives the disc number
+/// and the album folder is its parent instead. The album folder's own
+/// parent is the artist/album-artist folder, unless it is a
+/// various-artists marker ([`VA_MARKERS`]), in which case the per-track
+/// artist comes from the file name instead and `album_artist` becomes the
+/// literal `"Various Artists"`.
+///
+/// Every field that is filled sets its [`FieldMask`] provenance bit and a
+/// provisional [`Confidence`]; a field the path gives nothing trustworthy
+/// for is left `None` with its bit unset.
+#[allow(dead_code)]
+pub(crate) fn infer_from_path(rel: &Path) -> Inferred {
+    let (folders, stem) = path_components(rel);
+    let stem_parse = parse_stem(&stem);
+
+    let mut out = Inferred::default();
+
+    if let Some(track) = stem_parse.track {
+        out.track = Some(track);
+        out.provenance.set(FieldMask::TRACK);
+        out.confidence.set(FieldMask::TRACK, Confidence::High);
+    }
+    if let Some(disc) = stem_parse.disc {
+        out.disc = Some(disc);
+        out.provenance.set(FieldMask::DISC);
+        out.confidence.set(FieldMask::DISC, Confidence::High);
+    }
+
+    // A structured stem (a track number, a vinyl disc marker, or a
+    // split-out artist) makes the remaining text a trustworthy title; a
+    // bare stem used whole, with none of that structure, is the weakest,
+    // last-resort case.
+    let stem_structured =
+        stem_parse.track.is_some() || stem_parse.disc.is_some() || stem_parse.artist.is_some();
+    if !stem_parse.title.is_empty() && !is_placeholder(&stem_parse.title) {
+        out.title = Some(stem_parse.title.clone());
+        out.provenance.set(FieldMask::TITLE);
+        out.confidence.set(
+            FieldMask::TITLE,
+            if stem_structured {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+        );
+    }
+    let mut artist = stem_parse.artist.clone();
+
+    // Climb past a disc folder if the closest one is one, so `Album/CD1` and
+    // `Album/CD2` both resolve to the same album folder.
+    let mut idx = 0usize;
+    if let Some(folder0) = folders.first()
+        && let Some(df) = disc_folder::parse(folder0)
+    {
+        out.disc = Some(u32::from(df.number));
+        out.provenance.set(FieldMask::DISC);
+        out.confidence.set(FieldMask::DISC, Confidence::High);
+        idx = 1;
+    }
+
+    let album_folder = folders.get(idx);
+    let artist_folder = folders.get(idx + 1);
+
+    if let Some(album_name) = album_folder {
+        let (album, year) = strip_album_decorations(album_name);
+        if let Some(y) = year {
+            out.year = Some(y);
+            out.provenance.set(FieldMask::YEAR);
+            out.confidence.set(FieldMask::YEAR, Confidence::High);
+        }
+        if let Some(album) = album
+            && !is_placeholder(&album)
+        {
+            let confidence = if out.year.is_some() {
+                Confidence::High
+            } else if artist_folder.is_some() {
+                Confidence::Med
+            } else {
+                Confidence::Low
+            };
+            out.album = Some(album);
+            out.provenance.set(FieldMask::ALBUM);
+            out.confidence.set(FieldMask::ALBUM, confidence);
+        }
+    }
+
+    if let Some(artist_name) = artist_folder {
+        let is_va = VA_MARKERS.contains(&artist_name.trim().to_lowercase().as_str());
+        if is_va {
+            out.album_artist = Some("Various Artists".to_string());
+            out.provenance.set(FieldMask::ALBUM_ARTIST);
+            out.confidence
+                .set(FieldMask::ALBUM_ARTIST, Confidence::High);
+            // Per-track artist, if any, stays the one `parse_stem` found in
+            // the file name - that is the only reliable source in a
+            // compilation (the folder name tells us nothing about who
+            // performs any one track).
+        } else {
+            out.album_artist = Some(artist_name.clone());
+            out.provenance.set(FieldMask::ALBUM_ARTIST);
+            out.confidence
+                .set(FieldMask::ALBUM_ARTIST, Confidence::High);
+            if artist.is_none() {
+                artist = Some(artist_name.clone());
+            }
+        }
+    }
+    if let Some(artist) = artist {
+        out.artist = Some(artist);
+        out.provenance.set(FieldMask::ARTIST);
+        out.confidence.set(FieldMask::ARTIST, Confidence::High);
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +1055,133 @@ mod tests {
         let p = parse_stem("01   -   My    Song  ");
         assert_eq!(p.track, Some(1));
         assert_eq!(p.title, "My Song");
+    }
+
+    // -- infer_from_path -----------------------------------------------------
+
+    #[test]
+    fn infer_from_path_artist_album_parens_year() {
+        let p = Path::new("Artist/Album (2018)/09 - Momentum.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album, Some("Album".to_string()));
+        assert_eq!(inf.album_artist, Some("Artist".to_string()));
+        assert_eq!(inf.artist, Some("Artist".to_string()));
+        assert_eq!(inf.year, Some(2018));
+        assert_eq!(inf.track, Some(9));
+        assert_eq!(inf.disc, None);
+        assert_eq!(inf.title, Some("Momentum".to_string()));
+        assert!(inf.provenance.contains(FieldMask::ALBUM));
+        assert!(inf.provenance.contains(FieldMask::ALBUM_ARTIST));
+        assert!(inf.provenance.contains(FieldMask::ARTIST));
+        assert!(inf.provenance.contains(FieldMask::YEAR));
+        assert!(inf.provenance.contains(FieldMask::TRACK));
+        assert!(inf.provenance.contains(FieldMask::TITLE));
+        assert!(!inf.provenance.contains(FieldMask::DISC));
+        // A parenthesized year on the album folder is an unambiguous
+        // structural signal: High confidence.
+        assert_eq!(inf.confidence.get(FieldMask::YEAR), Confidence::High);
+        assert_eq!(inf.confidence.get(FieldMask::ALBUM), Confidence::High);
+    }
+
+    #[test]
+    fn infer_from_path_leading_year_folder() {
+        let p = Path::new("Katatonia/1996 - Brave Murder Day/01 - Day.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album, Some("Brave Murder Day".to_string()));
+        assert_eq!(inf.year, Some(1996));
+        assert_eq!(inf.album_artist, Some("Katatonia".to_string()));
+        assert_eq!(inf.artist, Some("Katatonia".to_string()));
+        assert_eq!(inf.track, Some(1));
+        assert_eq!(inf.title, Some("Day".to_string()));
+    }
+
+    #[test]
+    fn infer_from_path_various_artists_compilation() {
+        let p = Path::new(
+            "Various Artists/Awesome Mix (2014)/01 - Blue Swede - Hooked on a Feeling.mp3",
+        );
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album_artist, Some("Various Artists".to_string()));
+        assert_eq!(inf.artist, Some("Blue Swede".to_string()));
+        assert_eq!(inf.title, Some("Hooked on a Feeling".to_string()));
+        assert_eq!(inf.album, Some("Awesome Mix".to_string()));
+        assert_eq!(inf.year, Some(2014));
+        assert_eq!(inf.track, Some(1));
+    }
+
+    #[test]
+    fn infer_from_path_disc_folder_is_climbed_past() {
+        let p = Path::new("Pink Floyd/The Wall/Disc 2/01 - Hey You.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.disc, Some(2));
+        assert_eq!(inf.album, Some("The Wall".to_string()));
+        assert_eq!(inf.album_artist, Some("Pink Floyd".to_string()));
+        assert_eq!(inf.artist, Some("Pink Floyd".to_string()));
+        assert_eq!(inf.track, Some(1));
+        assert_eq!(inf.title, Some("Hey You".to_string()));
+        assert!(inf.provenance.contains(FieldMask::DISC));
+    }
+
+    #[test]
+    fn infer_from_path_bare_file_at_root() {
+        let p = Path::new("Song.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.title, Some("Song".to_string()));
+        assert_eq!(inf.artist, None);
+        assert_eq!(inf.album, None);
+        assert_eq!(inf.album_artist, None);
+        assert_eq!(inf.year, None);
+        assert_eq!(inf.track, None);
+        assert_eq!(inf.disc, None);
+        assert!(inf.provenance.contains(FieldMask::TITLE));
+        assert_eq!(inf.provenance.bits(), FieldMask::TITLE);
+        // A bare stem used whole as a title, with no corroborating
+        // structure at all, is the last-resort fallback: Low confidence.
+        assert_eq!(inf.confidence.get(FieldMask::TITLE), Confidence::Low);
+    }
+
+    #[test]
+    fn infer_from_path_bracketed_year_and_junk_suffix_stripped() {
+        let p = Path::new("Artist/Album [2005] [FLAC]/01 - Track.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album, Some("Album".to_string()));
+        assert_eq!(inf.year, Some(2005));
+    }
+
+    #[test]
+    fn infer_from_path_va_marker_variants() {
+        for marker in ["VA", "various", "Compilations", "Soundtracks"] {
+            let rel = format!("{marker}/Mix (2020)/01 - Someone - Track.flac");
+            let inf = infer_from_path(Path::new(&rel));
+            assert_eq!(
+                inf.album_artist,
+                Some("Various Artists".to_string()),
+                "marker {marker:?} should trigger compilation mode"
+            );
+            assert_eq!(inf.artist, Some("Someone".to_string()));
+        }
+    }
+
+    #[test]
+    fn infer_from_path_album_folder_only_no_artist_folder() {
+        // No grandparent folder to serve as artist/album-artist.
+        let p = Path::new("Album Title/03 - Song.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album, Some("Album Title".to_string()));
+        assert_eq!(inf.album_artist, None);
+        assert_eq!(inf.artist, None);
+        assert_eq!(inf.track, Some(3));
+        assert_eq!(inf.title, Some("Song".to_string()));
+        // A folder name used directly as the album with no year and no
+        // artist-level folder to corroborate it: Low confidence.
+        assert_eq!(inf.confidence.get(FieldMask::ALBUM), Confidence::Low);
+    }
+
+    #[test]
+    fn infer_from_path_placeholder_album_folder_left_none() {
+        let p = Path::new("Artist/Unknown Album/01 - Track.flac");
+        let inf = infer_from_path(p);
+        assert_eq!(inf.album, None);
+        assert!(!inf.provenance.contains(FieldMask::ALBUM));
     }
 }
