@@ -1,4 +1,4 @@
-//! The v10 no-alloc reader.
+//! The v11 no-alloc reader.
 
 use core::cell::RefCell;
 use core::cmp::Ordering;
@@ -63,6 +63,7 @@ struct Sections {
     album_flags: Sec,
     artist_entity_keys: Sec,
     track_provenance: Sec,
+    track_confidence: Sec,
 }
 
 impl Sections {
@@ -103,6 +104,7 @@ impl Sections {
             tag::ALBUM_FLAGS => self.album_flags = s,
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys = s,
             tag::TRACK_PROVENANCE => self.track_provenance = s,
+            tag::TRACK_CONFIDENCE => self.track_confidence = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -140,6 +142,7 @@ impl Sections {
             tag::ALBUM_FLAGS => self.album_flags,
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys,
             tag::TRACK_PROVENANCE => self.track_provenance,
+            tag::TRACK_CONFIDENCE => self.track_confidence,
             _ => return None,
         };
         s.present().then_some(s)
@@ -296,6 +299,11 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
         sec.track_provenance,
         exact(sec.track_provenance, h.track_count, 2),
     );
+    // Dense per-track confidence: exactly one u16 per track.
+    sec.track_confidence = keep(
+        sec.track_confidence,
+        exact(sec.track_confidence, h.track_count, 2),
+    );
 }
 
 fn read_exact_at<S: SeekSource>(
@@ -341,7 +349,7 @@ impl<S: SeekSource> IndexReader<S> {
         r.h = h;
         r.sec = sec;
         r.w = usize::from(h.id_width);
-        r.version = Some(FORMAT_V10);
+        r.version = Some(FORMAT_V11);
         r
     }
 
@@ -357,7 +365,7 @@ impl<S: SeekSource> IndexReader<S> {
     /// the (empty) catalog is a stale, missing or corrupt index, not an empty
     /// library.
     pub fn is_current(&self) -> bool {
-        self.version == Some(FORMAT_V10)
+        self.version == Some(FORMAT_V11)
     }
 
     /// Consume the reader, returning the source.
@@ -606,6 +614,19 @@ impl<S: SeekSource> IndexReader<S> {
     fn track_provenance(&self, id: TrackId) -> u16 {
         let mut b = [0u8; 2];
         if self.row(self.sec.track_provenance, id, 2, &mut b).is_ok() {
+            u16::from_le_bytes(b)
+        } else {
+            0
+        }
+    }
+
+    /// The per-track inference confidence mask of track `id`, read from the
+    /// optional dense `TRACK_CONFIDENCE` section. An absent section (an index
+    /// with no inferred fields, or one baked before v11) or an out-of-range id
+    /// reads back `0` ("confidence unknown"), the pre-section default.
+    fn track_confidence(&self, id: TrackId) -> u16 {
+        let mut b = [0u8; 2];
+        if self.row(self.sec.track_confidence, id, 2, &mut b).is_ok() {
             u16::from_le_bytes(b)
         } else {
             0
@@ -874,6 +895,7 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             codec: r[c.codec],
             flags: r[c.flags],
             provenance: self.track_provenance(id),
+            confidence: self.track_confidence(id),
         })
     }
 

@@ -876,6 +876,10 @@ fn path_inference_fills_tag_gaps_but_never_overrides_a_tag() {
         untagged.provenance, 0,
         "the per-field provenance is recorded"
     );
+    assert_ne!(
+        untagged.confidence, 0,
+        "the per-field inference confidence is recorded for an inferred track"
+    );
 
     // 2. Fully tagged file → tags win, nothing inferred.
     let tagged = find("Tagged Title");
@@ -888,6 +892,10 @@ fn path_inference_fills_tag_gaps_but_never_overrides_a_tag() {
         "a fully tagged track is not flagged as inferred"
     );
     assert_eq!(tagged.provenance, 0);
+    assert_eq!(
+        tagged.confidence, 0,
+        "a fully tagged track has no confidence"
+    );
 
     // 3. Placeholder ARTIST tag → folder-inferred artist replaces it.
     let fixed = find("Kept Title");

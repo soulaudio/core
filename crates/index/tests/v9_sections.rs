@@ -134,6 +134,42 @@ fn track_provenance_round_trips_and_is_optional() {
 }
 
 #[test]
+fn track_confidence_round_trips_and_is_optional() {
+    // Record (ArtistAlbumTrack) order: album One (A, C) then Two (B), so the
+    // baked TrackIds are 0 = "A" (tracks[1]), 1 = "C" (tracks[2]), 2 = "B"
+    // (tracks[0]), the same mapping the provenance test relies on.
+    let mut i = base();
+    // "A": TITLE High (0b11 at bits 0-1) and ALBUM Med (0b10 at bits 4-5)
+    // confidence, packed 2 bits per field over the same field bits as the
+    // provenance mask.
+    i.tracks[1].confidence = 0b0000_0000_0010_0011;
+    i.tracks[1].provenance = 0b0000_0101;
+    // "B": DISC High (0b11 at bits 12-13).
+    i.tracks[0].confidence = 0b0011_0000_0000_0000;
+    i.tracks[0].provenance = 0b0100_0000;
+    // "C" (tracks[2]) keeps confidence 0.
+    let r = bake(&i);
+    assert!(
+        r.section_len(tag::TRACK_CONFIDENCE).is_some(),
+        "the section is present when any track has a non-zero mask"
+    );
+    assert_eq!(r.track(0).unwrap().confidence, 0b0000_0000_0010_0011);
+    assert_eq!(r.track(1).unwrap().confidence, 0);
+    assert_eq!(r.track(2).unwrap().confidence, 0b0011_0000_0000_0000);
+    // Confidence is independent of provenance in the bytes, but the two sections
+    // pair up: both are present here and read back per track.
+    assert!(r.section_len(tag::TRACK_PROVENANCE).is_some());
+
+    // Absent: an all-zero-confidence catalog omits the section entirely, yet
+    // every track still reads back a confidence of 0.
+    let r2 = bake(&base());
+    assert_eq!(r2.section_len(tag::TRACK_CONFIDENCE), None);
+    for id in 0..r2.track_count() {
+        assert_eq!(r2.track(id).unwrap().confidence, 0, "track {id}");
+    }
+}
+
+#[test]
 fn absent_features_cost_no_sections() {
     let mut i = base();
     for t in &mut i.tracks {
@@ -152,6 +188,7 @@ fn absent_features_cost_no_sections() {
         tag::GHOSTS,
         tag::JOURNAL,
         tag::TRACK_PROVENANCE,
+        tag::TRACK_CONFIDENCE,
     ] {
         assert_eq!(r.section_len(t), None, "tag {t:#06x}");
     }

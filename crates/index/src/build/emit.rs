@@ -495,6 +495,9 @@ pub(crate) struct Plan<'a> {
     /// One `u16` of inference provenance per track, in baked TrackId order; empty
     /// when no track has a non-zero mask (the section is then omitted).
     track_provenance: Vec<u16>,
+    /// One `u16` of inference confidence per track, in baked TrackId order; empty
+    /// when no track has a non-zero mask (the section is then omitted).
+    track_confidence: Vec<u16>,
     dir: Vec<DirEntry>,
     heap_off: u32,
     file_len: u64,
@@ -792,6 +795,18 @@ impl<'a> Plan<'a> {
             Vec::new()
         };
 
+        // Per-track inference confidence (a ConfidenceMask), the sibling of
+        // TRACK_PROVENANCE: same dense TrackId order, same present-only-when-any
+        // -non-zero rule, so a fully-tagged library costs zero bytes.
+        let track_confidence: Vec<u16> = if input.tracks.iter().any(|t| t.confidence != 0) {
+            o.aat
+                .iter()
+                .map(|&i| input.tracks[i as usize].confidence)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let heap_len = heap.len_checked()?;
 
         let n64 = n as u64;
@@ -881,6 +896,11 @@ impl<'a> Plan<'a> {
         if !track_provenance.is_empty() {
             secs.push((tag::TRACK_PROVENANCE, track_provenance.len() as u64 * 2));
         }
+        // Per-track confidence: two bytes per track, present only when any mask
+        // is non-zero (the sibling of TRACK_PROVENANCE).
+        if !track_confidence.is_empty() {
+            secs.push((tag::TRACK_CONFIDENCE, track_confidence.len() as u64 * 2));
+        }
         // Per-artist entity keys: dense StrRef per artist, present only when the
         // bake computed them (an entity-key-less bake omits the whole section).
         if !artist_entity_keys.is_empty() {
@@ -946,6 +966,7 @@ impl<'a> Plan<'a> {
             track_genre_recs,
             album_flags,
             track_provenance,
+            track_confidence,
             dir,
             heap_off,
             file_len,
@@ -1093,6 +1114,11 @@ impl<'a> Plan<'a> {
                 tag::TRACK_PROVENANCE => {
                     for &p in &self.track_provenance {
                         out.write_all(&p.to_le_bytes())?;
+                    }
+                }
+                tag::TRACK_CONFIDENCE => {
+                    for &c in &self.track_confidence {
+                        out.write_all(&c.to_le_bytes())?;
                     }
                 }
                 _ => unreachable!("only planned sections are in the directory"),

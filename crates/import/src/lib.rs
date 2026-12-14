@@ -117,7 +117,9 @@ use soul_audio_index::build::{
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
 
-use crate::infer::{FieldMask, Inferred, infer_from_path, is_placeholder, refine_folder};
+use crate::infer::{
+    ConfidenceMask, FieldMask, Inferred, infer_from_path, is_placeholder, refine_folder,
+};
 
 pub mod artist_credit;
 mod cover;
@@ -896,7 +898,9 @@ pub(crate) struct AlbumDirs {
 /// from [`extract_raw`], with the folder-refined inference ([`refine_folder`])
 /// applied to any field that did NOT come from a tag. `provenance` is the final
 /// mask of fields that ended up inferred (per-file bits plus any the folder
-/// pass added, e.g. a Various-Artists `album_artist` or a uniform `track`).
+/// pass added, e.g. a Various-Artists `album_artist` or a uniform `track`), and
+/// `confidence` packs each inferred field's final (post-refine) confidence,
+/// keyed by the same field bits.
 struct Resolved {
     title: String,
     artist_name: String,
@@ -905,6 +909,7 @@ struct Resolved {
     track_no: u16,
     disc_no: Option<u16>,
     provenance: FieldMask,
+    confidence: ConfidenceMask,
 }
 
 /// Re-run the per-folder inference heuristics across every file sharing a
@@ -926,6 +931,8 @@ fn refine_inferred(raw: &[RawTrack], root: &Path) -> Vec<Resolved> {
             track_no: r.track_no,
             disc_no: r.disc_no,
             provenance: r.provenance,
+            // Filled per folder group below, once the final provenance is known.
+            confidence: ConfidenceMask::default(),
         })
         .collect();
 
@@ -951,9 +958,37 @@ fn refine_inferred(raw: &[RawTrack], root: &Path) -> Vec<Resolved> {
         refine_folder(&stems, &mut inf);
         for (slot, &i) in idxs.iter().enumerate() {
             apply_refined(&mut out[i], raw[i].provenance, &inf[slot]);
+            // The final (post-refine) confidence: for every field that ended up
+            // inferred, copy its confidence from the same folder-refined
+            // `Inferred` that supplied the value. A field that came from a tag
+            // keeps `Confidence::None`, so an all-tagged library stays all-zero
+            // and its index section is omitted, exactly like `provenance`.
+            out[i].confidence = resolved_confidence(out[i].provenance, &inf[slot]);
         }
     }
     out
+}
+
+/// The per-field confidence of the fields named in `provenance`, pulled from the
+/// (folder-refined) inference `inf`. Only inferred fields carry a confidence;
+/// every tag-sourced field stays `Confidence::None`, so the packed mask is zero
+/// whenever `provenance` is empty.
+fn resolved_confidence(provenance: FieldMask, inf: &Inferred) -> ConfidenceMask {
+    let mut confidence = ConfidenceMask::default();
+    for bit in [
+        FieldMask::TITLE,
+        FieldMask::ARTIST,
+        FieldMask::ALBUM,
+        FieldMask::ALBUM_ARTIST,
+        FieldMask::YEAR,
+        FieldMask::TRACK,
+        FieldMask::DISC,
+    ] {
+        if provenance.contains(bit) {
+            confidence.set(bit, inf.confidence.get(bit));
+        }
+    }
+    confidence
 }
 
 /// Fill `res`'s still-fillable Tier-1 fields from the folder-refined inference
@@ -1224,6 +1259,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             disc_subtitle,
             flags,
             provenance: res.provenance.bits(),
+            confidence: res.confidence.bits(),
             // Loudness is a deferred Tier-2 analysis pass (full decode), not the metadata scan.
             ..Default::default()
         });

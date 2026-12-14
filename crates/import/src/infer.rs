@@ -133,6 +133,12 @@ impl ConfidenceMask {
         Confidence::from_bits((self.0 >> shift) & 0b11)
     }
 
+    /// The raw packed bits, for storage (mirrors [`FieldMask::bits`]).
+    #[allow(dead_code)]
+    pub(crate) fn bits(self) -> u16 {
+        self.0
+    }
+
     #[allow(dead_code)]
     fn shift_of(field_bit: u16) -> u32 {
         field_bit.trailing_zeros() * 2
