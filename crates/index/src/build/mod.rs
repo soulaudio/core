@@ -36,8 +36,14 @@ pub struct TrackInput {
     pub bits_per_sample: u8,
     pub channels: u8,
     pub file_name: String,
-    /// `soul_audio_catalog::FLAG_HAS_EMBEDDED_ART | FLAG_HAS_EMBEDDED_LYRICS | FLAG_EMBEDDED_LYRICS_SYNCED`.
+    /// `soul_audio_catalog::FLAG_HAS_EMBEDDED_ART | FLAG_HAS_EMBEDDED_LYRICS | FLAG_EMBEDDED_LYRICS_SYNCED | FLAG_HAS_INFERRED`.
     pub flags: u8,
+    /// Which Tier-1 fields were inferred from the path rather than read from a
+    /// tag, as a `soul-audio-import` `FieldMask` bitmask (title=1, artist=2,
+    /// album=4, album-artist=8, year=16, track=32, disc=64); `0` = every field
+    /// came from a tag. Set alongside `FLAG_HAS_INFERRED`; a later task emits it
+    /// into its own index section.
+    pub provenance: u16,
     /// MusicBrainz recording id (text), empty when untagged.
     pub mbid: String,
     /// Disc subtitle; the first non-empty one per (album, disc) is baked.

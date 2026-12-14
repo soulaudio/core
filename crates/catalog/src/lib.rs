@@ -118,6 +118,12 @@ pub const FLAG_HAS_LOUDNESS: u8 = 0x08;
 /// `None` has a damaged segment row: it must not be played at all, and
 /// certainly not as the whole file.
 pub const FLAG_SEGMENTED: u8 = 0x10;
+/// `TrackRec.flags`: at least one Tier-1 field (title / artist / album /
+/// album-artist / year / track / disc) was **inferred from the file path**
+/// rather than read from a tag (the importer fills tag gaps from folder and
+/// file names). The per-field provenance bitmask itself is a separate index
+/// section; this flag is the cheap "has any inferred field" marker.
+pub const FLAG_HAS_INFERRED: u8 = 0x20;
 
 /// Per-track R128 loudness, baked into the index as Tier-2 analysis data (the on-disk form of
 /// the loudness/DR library column; the DAP reads the same bytes). Returned by

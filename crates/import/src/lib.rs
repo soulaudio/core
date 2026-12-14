@@ -108,7 +108,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use soul_audio_catalog::{
     ArtistRole, FLAG_EMBEDDED_LYRICS_SYNCED, FLAG_HAS_EMBEDDED_ART, FLAG_HAS_EMBEDDED_LYRICS,
-    GhostReason, InfoKind, NO_FOLDER, SideKind,
+    FLAG_HAS_INFERRED, GhostReason, InfoKind, NO_FOLDER, SideKind,
 };
 use soul_audio_index::build::{
     AlbumMeta, CatalogInput, CreditInput, FolderInput, GhostInput, SegmentInput, SideFileInput,
@@ -116,6 +116,8 @@ use soul_audio_index::build::{
 };
 use soul_audio_tags::disc_folder::{self, DiscFolder};
 use soul_audio_tags::{EmbeddedCueTrack, StreamFacts, Tags, read_owned};
+
+use crate::infer::{FieldMask, Inferred, infer_from_path, is_placeholder, refine_folder};
 
 pub mod artist_credit;
 mod cover;
@@ -591,6 +593,20 @@ pub struct RawTrack {
     /// "Various Artists").
     #[cfg_attr(feature = "serde", serde(default))]
     compilation: bool,
+    /// What the file's path alone says about its metadata ([`infer_from_path`]),
+    /// independent of its tags. Carried so `build_catalog`'s folder-refinement
+    /// pass can run the cross-file heuristics ([`refine_folder`]) on a warm
+    /// rescan without re-reading the file. `#[serde(default)]`: additive, a
+    /// cache written before inference existed loads as the empty default.
+    #[cfg_attr(feature = "serde", serde(default))]
+    inferred: Inferred,
+    /// Which resolved Tier-1 fields (`title`, `artist_name`, `album_artist_name`,
+    /// `album_name`, the year, `track_no`, `disc_no`) ended up taking an inferred
+    /// value rather than a tag. Set in `extract_raw` (per-file) and refined in
+    /// `build_catalog` (per-folder); a tag value always clears the bit.
+    /// `#[serde(default)]` for the same cache-compatibility reason.
+    #[cfg_attr(feature = "serde", serde(default))]
+    provenance: FieldMask,
 }
 
 impl RawTrack {
@@ -622,30 +638,87 @@ impl RawTrack {
     }
 }
 
+/// A tag value counts as present only when it is non-blank AND not itself a
+/// placeholder ([`is_placeholder`]: `Unknown Artist`, `Track 03`, ...). A blank
+/// or placeholder tag is treated as missing, so path inference may replace it.
+/// Returns the original (untrimmed) string when it is real, so a genuine tag's
+/// bytes are preserved verbatim.
+fn real_tag(v: &Option<String>) -> Option<&str> {
+    v.as_deref().filter(|s| {
+        let t = s.trim();
+        !t.is_empty() && !is_placeholder(t)
+    })
+}
+
 /// Read + derive one file's [`RawTrack`] — the single file-opening step. Pure
 /// w.r.t. shared state (safe to call from many threads at once). An unreadable /
 /// untagged file degrades to the defaults (never panics), exactly as `scan` did.
-fn extract_raw(path: &Path) -> RawTrack {
+///
+/// Tag gaps are filled from the path ([`infer_from_path`] on `path` relative to
+/// the scan `root`, so inference never climbs above the library): per field, a
+/// real tag always wins, else the inferred value (recording its provenance bit),
+/// else the historical `Unknown …`/stem sentinel. `build_catalog` later refines
+/// the inferred values across each folder.
+fn extract_raw(path: &Path, root: &Path) -> RawTrack {
     let (tags, facts, audio_key) = read_meta(path).unwrap_or_default();
-    let title = tags.title.clone().unwrap_or_else(|| file_stem(path));
-    let artist_name = tags
-        .artist
-        .clone()
-        .unwrap_or_else(|| "Unknown Artist".to_owned());
-    let album_artist_name = tags
-        .album_artist
-        .clone()
-        .or_else(|| tags.artist.clone())
-        .unwrap_or_else(|| "Unknown Artist".to_owned());
-    let album_name = tags
-        .album
-        .clone()
-        .unwrap_or_else(|| "Unknown Album".to_owned());
+    // The path relative to the scan root (never climbing above it, mirroring
+    // `normalize_rel`); its folders/stem drive inference.
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let inferred = infer_from_path(rel);
+    // Which resolved fields took an inferred value (vs. a tag). A tag clears the
+    // bit; `build_catalog`'s folder pass only ever touches a set-or-sentinel
+    // field, never a real tag.
+    let mut provenance = FieldMask::default();
+
+    let title = if let Some(t) = real_tag(&tags.title) {
+        t.to_owned()
+    } else if let Some(t) = &inferred.title {
+        provenance.set(FieldMask::TITLE);
+        t.clone()
+    } else {
+        file_stem(path)
+    };
+    let artist_name = if let Some(a) = real_tag(&tags.artist) {
+        a.to_owned()
+    } else if let Some(a) = &inferred.artist {
+        provenance.set(FieldMask::ARTIST);
+        a.clone()
+    } else {
+        "Unknown Artist".to_owned()
+    };
+    let album_artist_name = if let Some(a) = real_tag(&tags.album_artist) {
+        a.to_owned()
+    } else if let Some(a) = real_tag(&tags.artist) {
+        a.to_owned()
+    } else if let Some(a) = &inferred.album_artist {
+        provenance.set(FieldMask::ALBUM_ARTIST);
+        a.clone()
+    } else {
+        "Unknown Artist".to_owned()
+    };
+    let album_name = if let Some(a) = real_tag(&tags.album) {
+        a.to_owned()
+    } else if let Some(a) = &inferred.album {
+        provenance.set(FieldMask::ALBUM);
+        a.clone()
+    } else {
+        "Unknown Album".to_owned()
+    };
     // Release vs. original-release date (reissue vs. the first pressing). Both
     // `PackedDate`s carry optional month/day precision; the original date is the
     // chronological sort key within an artist (see the index baker's `year_at`).
-    let release_date = parse_date(tags.date.as_deref());
+    let mut release_date = parse_date(tags.date.as_deref());
     let original_date = parse_date(tags.original_date.as_deref());
+    // Only when NO real date tag is present at all does the folder year (if any)
+    // stand in as the release date - a real tag of either kind suppresses it.
+    if !release_date.is_known()
+        && !original_date.is_known()
+        && let Some(year) = inferred.year
+        && let Ok(y) = u16::try_from(year)
+    {
+        release_date = soul_audio_catalog::PackedDate::from_year(y);
+        provenance.set(FieldMask::YEAR);
+    }
     // Genre from the tag, trimmed; blank/absent → the "Unknown Genre" bucket.
     let genre_name = tags
         .genre
@@ -656,7 +729,9 @@ fn extract_raw(path: &Path) -> RawTrack {
         .to_owned();
     // Ordered artist credits: prefer the explicit multi-value list (plural
     // ARTISTS tag, else repeated ARTIST); otherwise split the single string on
-    // feat markers / `;`. The first credit is the primary artist.
+    // feat markers / `;`. The first credit is the primary artist. A placeholder
+    // single artist tag ("Unknown Artist", ...) yields no credit, so the
+    // interned artist falls back to the (possibly inferred) `artist_name`.
     let artist_entities: Vec<String> = if !tags.artists_multi.is_empty() {
         tags.artists_multi.clone()
     } else if tags.artist_values.len() > 1 {
@@ -664,7 +739,7 @@ fn extract_raw(path: &Path) -> RawTrack {
     } else {
         Vec::new()
     };
-    let mut track_credits = artist_credit::credits_from(tags.artist.as_deref(), &artist_entities);
+    let mut track_credits = artist_credit::credits_from(real_tag(&tags.artist), &artist_entities);
     // Pair the artist MBIDs positionally with the performer credits (before the
     // role credits below, which have no `MUSICBRAINZ_ARTISTID`). Picard writes one
     // id per `ARTISTS` entry, so the counts match exactly in the clean case; any
@@ -727,6 +802,36 @@ fn extract_raw(path: &Path) -> RawTrack {
         .into_iter()
         .map(|g| g.display)
         .collect();
+    // Track: tag → inferred leading number → 0.
+    let track_no = if let Some(t) = tags.track {
+        t as u16
+    } else if let Some(t) = inferred.track {
+        provenance.set(FieldMask::TRACK);
+        t as u16
+    } else {
+        0
+    };
+    // Disc: tag → inferred (disc folder / vinyl side) → None, which keeps the
+    // existing intern-time folder/`1` resolution in `build_catalog`. `try_from`,
+    // not `as`: a bogus 65536 must not wrap to 0 / a small disc; `> 0` drops a
+    // `CD0`-style absent disc so it falls back as before.
+    let disc_no = match tags
+        .disc
+        .and_then(|d| u16::try_from(d).ok())
+        .filter(|&d| d > 0)
+    {
+        Some(d) => Some(d),
+        None => {
+            let inf = inferred
+                .disc
+                .and_then(|d| u16::try_from(d).ok())
+                .filter(|&d| d > 0);
+            if inf.is_some() {
+                provenance.set(FieldMask::DISC);
+            }
+            inf
+        }
+    };
     RawTrack {
         path: path.to_path_buf(),
         title,
@@ -738,12 +843,8 @@ fn extract_raw(path: &Path) -> RawTrack {
         original_date,
         release_date,
         genre_name,
-        track_no: tags.track.unwrap_or(0) as u16,
-        // `try_from`, not `as`: a bogus 65536 must not wrap to 0 / a small disc.
-        disc_no: tags
-            .disc
-            .and_then(|d| u16::try_from(d).ok())
-            .filter(|&d| d > 0),
+        track_no,
+        disc_no,
         disc_total: tags
             .disc_total
             .and_then(|d| u16::try_from(d).ok())
@@ -776,6 +877,8 @@ fn extract_raw(path: &Path) -> RawTrack {
         album_credits,
         genre_list,
         compilation: tags.compilation,
+        inferred,
+        provenance,
     }
 }
 
@@ -789,6 +892,121 @@ pub(crate) struct AlbumDirs {
     pub(crate) albums: Vec<(PathBuf, usize)>,
 }
 
+/// One track's Tier-1 fields after folder refinement: the per-file resolution
+/// from [`extract_raw`], with the folder-refined inference ([`refine_folder`])
+/// applied to any field that did NOT come from a tag. `provenance` is the final
+/// mask of fields that ended up inferred (per-file bits plus any the folder
+/// pass added, e.g. a Various-Artists `album_artist` or a uniform `track`).
+struct Resolved {
+    title: String,
+    artist_name: String,
+    album_artist_name: String,
+    album_name: String,
+    track_no: u16,
+    disc_no: Option<u16>,
+    provenance: FieldMask,
+}
+
+/// Re-run the per-folder inference heuristics across every file sharing a
+/// parent directory, then fill each track's still-missing Tier-1 fields from
+/// the refined inference. Pure: it reads the per-file [`Inferred`] each
+/// [`RawTrack`] already carries (no file is re-read) and, critically, never
+/// overwrites a field that came from a real tag - [`apply_refined`] only ever
+/// touches a field whose per-file provenance bit is set (it was inferred) or
+/// whose value is still the fill sentinel. Walk order is preserved in the
+/// grouping so scan and scan_incremental refine identically.
+fn refine_inferred(raw: &[RawTrack], root: &Path) -> Vec<Resolved> {
+    let mut out: Vec<Resolved> = raw
+        .iter()
+        .map(|r| Resolved {
+            title: r.title.clone(),
+            artist_name: r.artist_name.clone(),
+            album_artist_name: r.album_artist_name.clone(),
+            album_name: r.album_name.clone(),
+            track_no: r.track_no,
+            disc_no: r.disc_no,
+            provenance: r.provenance,
+        })
+        .collect();
+
+    // Group file indices by their real parent folder, in first-seen (walk)
+    // order so the output is deterministic.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_parent: HashMap<&Path, usize> = HashMap::new();
+    for (i, r) in raw.iter().enumerate() {
+        let parent = r.path.parent().unwrap_or(root);
+        let g = *by_parent.entry(parent).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+
+    for idxs in &groups {
+        // Parallel (stems, inferred) slices for this folder, exactly as
+        // refine_folder expects; the inference is a scratch copy (the cache
+        // keeps the per-file originals so a warm rescan refines from scratch).
+        let stems: Vec<String> = idxs.iter().map(|&i| file_stem(&raw[i].path)).collect();
+        let mut inf: Vec<Inferred> = idxs.iter().map(|&i| raw[i].inferred.clone()).collect();
+        refine_folder(&stems, &mut inf);
+        for (slot, &i) in idxs.iter().enumerate() {
+            apply_refined(&mut out[i], raw[i].provenance, &inf[slot]);
+        }
+    }
+    out
+}
+
+/// Fill `res`'s still-fillable Tier-1 fields from the folder-refined inference
+/// `inf`. `per_file` is the track's per-file provenance from [`extract_raw`]. A
+/// field is fillable only when it did not come from a real tag: either its
+/// per-file bit is set (it was inferred) or its value is still the fill
+/// sentinel (`Unknown Artist`/`Unknown Album`, track `0`, disc `None`). A real
+/// tag value is therefore never overwritten (fill-missing-only). TITLE gates on
+/// the per-file bit alone - the folder pass only ever rewrites a title the
+/// per-file pass already owned - so a real title that merely equals its file
+/// stem is never clobbered.
+fn apply_refined(res: &mut Resolved, per_file: FieldMask, inf: &Inferred) {
+    if per_file.contains(FieldMask::TITLE)
+        && let Some(t) = &inf.title
+    {
+        res.title = t.clone();
+        res.provenance.set(FieldMask::TITLE);
+    }
+    if (per_file.contains(FieldMask::ARTIST) || res.artist_name == "Unknown Artist")
+        && let Some(a) = &inf.artist
+    {
+        res.artist_name = a.clone();
+        res.provenance.set(FieldMask::ARTIST);
+    }
+    if (per_file.contains(FieldMask::ALBUM_ARTIST) || res.album_artist_name == "Unknown Artist")
+        && let Some(a) = &inf.album_artist
+    {
+        res.album_artist_name = a.clone();
+        res.provenance.set(FieldMask::ALBUM_ARTIST);
+    }
+    if (per_file.contains(FieldMask::ALBUM) || res.album_name == "Unknown Album")
+        && let Some(a) = &inf.album
+    {
+        res.album_name = a.clone();
+        res.provenance.set(FieldMask::ALBUM);
+    }
+    if (per_file.contains(FieldMask::TRACK) || res.track_no == 0)
+        && let Some(t) = inf.track
+        && let Ok(t) = u16::try_from(t)
+    {
+        res.track_no = t;
+        res.provenance.set(FieldMask::TRACK);
+    }
+    if (per_file.contains(FieldMask::DISC) || res.disc_no.is_none())
+        && let Some(d) = inf.disc
+        && let Ok(d) = u16::try_from(d)
+        && d > 0
+    {
+        res.disc_no = Some(d);
+        res.provenance.set(FieldMask::DISC);
+    }
+}
+
 /// Intern a walk-ordered slice of [`RawTrack`]s into a [`CatalogInput`] with
 /// folder-isolation; also returns where the albums live (side-file
 /// attribution's and the cover choice's input). Deterministic: ids follow the
@@ -798,14 +1016,22 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     let mut interner = Interner::default();
     let mut tracks = Vec::with_capacity(raw.len());
     let mut dirs = AlbumDirs::default();
+    // Folder-level refinement of the path inference, applied fill-missing-only
+    // (a real tag is never touched). `resolved[i]` holds track i's final Tier-1
+    // fields; the intern loop below keys on these, not the raw per-file ones.
+    let resolved = refine_inferred(raw, root);
     // Pre-pass (walk order): the first non-empty MB release id per (album root,
     // title). An untagged track adopts it, so a partially tagged release stays
     // one album while two distinct releases in one folder still split.
     let mut first_mb: HashMap<(&Path, &str), &str> = HashMap::new();
-    for r in raw.iter().filter(|r| !r.mb_album_id.is_empty()) {
+    for (i, r) in raw
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.mb_album_id.is_empty())
+    {
         let (album_dir, _) = album_root(&r.path, root);
         first_mb
-            .entry((album_dir, r.album_name.as_str()))
+            .entry((album_dir, resolved[i].album_name.as_str()))
             .or_insert(r.mb_album_id.as_str());
     }
     // Credit/genre lists, carried into the optional .soulidx sections. Track
@@ -822,6 +1048,8 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
     // track, or album-artist "Various Artists", marks the album).
     let mut album_compilation_out: Vec<bool> = Vec::new();
     for (i, r) in raw.iter().enumerate() {
+        // The track's Tier-1 fields after folder refinement (tags still win).
+        let res = &resolved[i];
         // The track's real folder (its playback locator) …
         let folder = interner.folder(r.path.parent().unwrap_or(root), root);
         // … vs. its album root (a disc folder folds into its parent).
@@ -836,7 +1064,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         let album_folder = interner.folder(album_dir, root);
         let mb_album_id = if r.mb_album_id.is_empty() {
             first_mb
-                .get(&(album_dir, r.album_name.as_str()))
+                .get(&(album_dir, res.album_name.as_str()))
                 .copied()
                 .unwrap_or("")
         } else {
@@ -866,7 +1094,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
         let artist = track_credit
             .first()
             .map(|c| c.artist)
-            .unwrap_or_else(|| interner.artist(&r.artist_name, r.artist_sort.as_deref()));
+            .unwrap_or_else(|| interner.artist(&res.artist_name, r.artist_sort.as_deref()));
         // Album-level (product) credit: the first is the primary album-artist.
         let album_credit: Vec<CreditInput> = r
             .album_credits
@@ -888,7 +1116,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             .collect();
         let album_artist = album_credit.first().map(|c| c.artist).unwrap_or_else(|| {
             interner.artist(
-                &r.album_artist_name,
+                &res.album_artist_name,
                 r.album_artist_sort.as_deref().or(r.artist_sort.as_deref()),
             )
         });
@@ -909,7 +1137,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             }
         }
         let album = interner.album(
-            &r.album_name,
+            &res.album_name,
             album_folder,
             mb_album_id,
             album_artist,
@@ -929,12 +1157,20 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             album_compilation_out.push(false);
         }
         // OR the compilation signal across every track of the album: an explicit
-        // flag on any track, or an album-artist of "Various Artists".
-        album_compilation_out[album as usize] |=
-            r.compilation || r.album_artist_name.eq_ignore_ascii_case("Various Artists");
-        // Disc: tag → disc-folder number (0, e.g. `CD0`, counts as absent) → 1.
-        // Subtitle: tag → folder text → "".
-        let disc_no = r
+        // flag on any track, or an album-artist of "Various Artists" - whether
+        // that came from the album-artist tag (kept in `album_credits`, since a
+        // placeholder `album_artist_name` is filtered) or was inferred for a
+        // tag-free compilation (then it lives in `album_artist_name`).
+        let album_artist_is_va = res
+            .album_artist_name
+            .eq_ignore_ascii_case("Various Artists")
+            || r.album_credits
+                .first()
+                .is_some_and(|c| c.name.eq_ignore_ascii_case("Various Artists"));
+        album_compilation_out[album as usize] |= r.compilation || album_artist_is_va;
+        // Disc: tag/inferred → disc-folder number (0, e.g. `CD0`, counts as
+        // absent) → 1. Subtitle: tag → folder text → "".
+        let disc_no = res
             .disc_no
             .or(disc_dir.map(|d| d.number).filter(|&n| n > 0))
             .unwrap_or(1)
@@ -963,14 +1199,21 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
                 FLAG_EMBEDDED_LYRICS_SYNCED
             } else {
                 0
+            })
+            // Any Tier-1 field filled from the path (not a tag) sets the marker;
+            // the exact per-field mask rides along in `provenance`.
+            | (if res.provenance.is_empty() {
+                0
+            } else {
+                FLAG_HAS_INFERRED
             });
         tracks.push(TrackInput {
-            title: r.title.clone(),
+            title: res.title.clone(),
             artist,
             album,
             genre,
             folder,
-            track_no: r.track_no,
+            track_no: res.track_no,
             disc_no,
             duration_ms: r.duration_ms,
             sample_rate: r.sample_rate,
@@ -980,6 +1223,7 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             mbid: r.mbid.clone(),
             disc_subtitle,
             flags,
+            provenance: res.provenance.bits(),
             // Loudness is a deferred Tier-2 analysis pass (full decode), not the metadata scan.
             ..Default::default()
         });
@@ -1241,7 +1485,10 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// v10 (artist MBIDs): forces re-extraction so already-cached files pick up the
 /// `MUSICBRAINZ_ARTISTID` / `MUSICBRAINZ_ALBUMARTISTID` tags that feed each
 /// artist's entity key (a field a pre-v10 cache never captured).
-pub const SCAN_CACHE_VERSION: u32 = 10;
+/// v11 (path inference): `RawTrack` now carries its path-derived `Inferred`
+/// plus a provenance mask, and `extract_raw` fills tag gaps from folder/file
+/// names - a pre-v11 cache has neither, so re-extract to populate them.
+pub const SCAN_CACHE_VERSION: u32 = 11;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
@@ -1815,6 +2062,7 @@ where
 /// order. `progress(done, total)` is polled from the calling thread.
 fn parallel_extract(
     paths: &[PathBuf],
+    root: &Path,
     max_threads: usize,
     target: &AtomicUsize,
     cancel: &AtomicBool,
@@ -1825,7 +2073,7 @@ fn parallel_extract(
         max_threads,
         target,
         cancel,
-        |i| extract_raw(&paths[i]),
+        |i| extract_raw(&paths[i], root),
         progress,
     )
 }
@@ -2107,13 +2355,14 @@ fn scan_incremental_inner(
                     break;
                 }
                 let base = all.len();
-                let part = parallel_extract(chunk, max_threads, target, cancel, &mut |d, _| {
-                    progress(ScanProgress {
-                        phase: ScanPhase::Extracting,
-                        done: base + d,
-                        total,
+                let part =
+                    parallel_extract(chunk, root, max_threads, target, cancel, &mut |d, _| {
+                        progress(ScanProgress {
+                            phase: ScanPhase::Extracting,
+                            done: base + d,
+                            total,
+                        });
                     });
-                });
                 all.extend(part);
                 // Preview the tracks so far (skip the last batch: the final build covers it).
                 if all.len() < total {
@@ -2127,6 +2376,7 @@ fn scan_incremental_inner(
         }
         None => parallel_extract(
             &to_extract,
+            root,
             max_threads,
             target,
             cancel,
@@ -2168,7 +2418,7 @@ fn scan_incremental_inner(
                 }
                 None => {
                     stats.files_opened += 1;
-                    extract_raw(p)
+                    extract_raw(p, root)
                 }
             },
         };
@@ -3287,7 +3537,7 @@ mod serde_tests {
     #[test]
     fn a_raw_track_json_missing_the_cue_fields_still_deserializes() {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
-        let raw = extract_raw(&data.join("tagged.flac"));
+        let raw = extract_raw(&data.join("tagged.flac"), &data);
         let mut obj = serde_json::to_value(&raw).unwrap();
         let map = obj.as_object_mut().unwrap();
         assert!(
@@ -3590,7 +3840,7 @@ mod date_tests {
         )
         .unwrap();
 
-        let raw = extract_raw(&path);
+        let raw = extract_raw(&path, &dir);
         assert_eq!(raw.release_date, PackedDate::from_year(2015));
         assert_eq!(raw.original_date, PackedDate::new(1973, 8, 7));
 
@@ -3610,13 +3860,16 @@ mod date_tests {
             std::fs::write(&p, b).unwrap();
             p
         };
-        let a = extract_raw(&write("a.flac", &["TITLE=One"], &[0xAB; 4096]));
-        let b = extract_raw(&write(
-            "b.flac",
-            &["TITLE=One, retagged", "ARTIST=Someone"],
-            &[0xAB; 4096],
-        ));
-        let c = extract_raw(&write("c.flac", &["TITLE=One"], &[0xCD; 4096]));
+        let a = extract_raw(&write("a.flac", &["TITLE=One"], &[0xAB; 4096]), &dir);
+        let b = extract_raw(
+            &write(
+                "b.flac",
+                &["TITLE=One, retagged", "ARTIST=Someone"],
+                &[0xAB; 4096],
+            ),
+            &dir,
+        );
+        let c = extract_raw(&write("c.flac", &["TITLE=One"], &[0xCD; 4096]), &dir);
         assert_ne!(a.audio_key, 0);
         assert_eq!(a.audio_key & KIND_FLAC_MD5, 0, "zero MD5 → payload hash");
         assert_eq!(a.audio_key, b.audio_key, "a retag keeps the key");
@@ -3628,12 +3881,12 @@ mod date_tests {
         md5.extend_from_slice(&[0xAB; 4096]);
         let p = dir.join("m.flac");
         std::fs::write(&p, md5).unwrap();
-        let m = extract_raw(&p);
+        let m = extract_raw(&p, &dir);
         assert_eq!(m.audio_key, KIND_FLAC_MD5 | 0x0909_0909_0909_0909);
         assert_ne!(crate::content_key(&p).unwrap(), 0);
 
         // No audio bytes at all: no key (an empty payload must not collide).
-        let e = extract_raw(&write("e.flac", &["TITLE=One"], &[]));
+        let e = extract_raw(&write("e.flac", &["TITLE=One"], &[]), &dir);
         assert_eq!(e.audio_key, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3655,8 +3908,8 @@ mod date_tests {
         tagged.extend_from_slice(&[b'x'; 125]);
         let v1 = dir.join("v1.mp3");
         std::fs::write(&v1, &tagged).unwrap();
-        let a = extract_raw(&bare);
-        let b = extract_raw(&v1);
+        let a = extract_raw(&bare, &dir);
+        let b = extract_raw(&v1, &dir);
         assert_ne!(a.audio_key, 0);
         assert_eq!(a.audio_key, b.audio_key);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4144,7 +4397,7 @@ mod cover_parity_tests {
         put(&r, "A/01.flac", &unreadable_picture_flac());
         put(&r, "A/cover.jpg", &img("sidecar", 20));
         assert!(
-            extract_raw(&r.join("A/01.flac")).has_art,
+            extract_raw(&r.join("A/01.flac"), &r).has_art,
             "the tags list the picture"
         );
         assert_parity(&r, 1);

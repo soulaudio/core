@@ -1,20 +1,18 @@
-//! Metadata inference scaffold: a placeholder dictionary and the bitmask
-//! types later tasks use to record which fields of a track were inferred
+//! Metadata inference: a placeholder dictionary and the bitmask types the
+//! scanner uses to record which fields of a track were inferred from the path
 //! (vs. read verbatim from tags) and how confident the inference is.
 //!
-//! This module is scaffold only - nothing here is wired into the scanner
-//! yet. [`is_placeholder`] recognizes junk/placeholder values (ripper
-//! defaults, MusicBrainz bracketed stand-ins, bare track numbers) so a later
-//! task can decide a tagged value is not worth keeping. [`path_components`]
-//! mirrors the crate's `file_stem` helper, splitting a relative path into its
-//! parent folder names (leaf-first) and file stem for a later task's
-//! folder/filename-based inference.
+//! [`is_placeholder`] recognizes junk/placeholder values (ripper defaults,
+//! MusicBrainz bracketed stand-ins, bare track numbers) so the scanner can
+//! decide a tagged value is not worth keeping. [`infer_from_path`] turns one
+//! file's root-relative path into an [`Inferred`], and [`refine_folder`]
+//! settles per-folder ambiguities across files. `extract_raw` and
+//! `build_catalog` (in `lib.rs`) consume all three, filling tag gaps only.
 //!
-//! Scaffolded ahead of its consumer: nothing in this crate calls into this
-//! module yet (a later task wires it into the scanner). Until then each
-//! `pub(crate)` item is reachable only from `#[cfg(test)]`, so each carries
-//! its own `#[allow(dead_code)]` rather than a module-wide allow, consistent
-//! with `media/src/pool.rs` (and `mem.rs`/`disk.rs`/`generated.rs`/`thumbhash.rs`
+//! Several lower-level helpers are still only reached through the two public
+//! entry points or `#[cfg(test)]`, so each `pub(crate)` item keeps its own
+//! `#[allow(dead_code)]` rather than a module-wide allow, consistent with
+//! `media/src/pool.rs` (and `mem.rs`/`disk.rs`/`generated.rs`/`thumbhash.rs`
 //! in the same crate).
 
 use std::collections::HashSet;
@@ -49,6 +47,13 @@ impl FieldMask {
     #[allow(dead_code)]
     pub(crate) fn set(&mut self, bit: u16) {
         self.0 |= bit;
+    }
+
+    /// Clears `bit` - the field now comes from an authoritative source (a tag,
+    /// or a cue sheet for a virtual track), not inference.
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self, bit: u16) {
+        self.0 &= !bit;
     }
 
     /// Whether `bit` is set.
@@ -140,9 +145,11 @@ impl ConfidenceMask {
 /// distinct from an inferred-but-empty value, which a later task would not
 /// produce in the first place ([`is_placeholder`] exists to keep junk out).
 ///
-/// This is scaffold only: later tasks populate the fields; A1 just defines
-/// the shape.
+/// The scanner carries one of these per [`RawTrack`](crate::RawTrack) (serde-
+/// cached with it), so the folder-refinement pass can re-run the cross-file
+/// heuristics on a warm rescan without re-reading any file.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(dead_code)]
 pub(crate) struct Inferred {
     pub(crate) title: Option<String>,
