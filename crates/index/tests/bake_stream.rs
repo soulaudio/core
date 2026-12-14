@@ -248,34 +248,36 @@ fn title_order_equals_a_full_key_reference_sort() {
 fn baked_bytes_match_the_pre_optimization_baker() {
     // Digests of `write_index` output taken at 704d86a (before the prefix-key
     // title sort, parallel axes and scratch-buffer name matching). Re-pinned at
-    // the v10 format bump: every fixture's provenance is 0, so the TRACK_PROVENANCE
-    // section is absent and the ONLY change from the 704d86a bytes is the header's
-    // version byte (9 -> 10) at offset 4; the lengths are unchanged.
+    // the v11 format bump: every fixture's provenance AND confidence are 0, so
+    // both the TRACK_PROVENANCE and TRACK_CONFIDENCE sections are absent and the
+    // ONLY change from the v10 bytes is the header's version byte (10 -> 11) at
+    // offset 4; the lengths are unchanged (verified by resetting byte 4 and
+    // matching the prior digests before this bump).
     let cases: [(&str, CatalogInput, (usize, u64)); 5] = [
         (
             "shared prefixes",
             shared_prefixes(),
-            (385_988, 18_245_257_112_659_417_067),
+            (385_988, 14_456_242_219_826_357_598),
         ),
         (
             "varied 7",
             varied(7, 3_000),
-            (241_900, 16_363_461_092_412_289_463),
+            (241_900, 15_793_320_149_118_292_062),
         ),
         (
             "varied 99",
             varied(99, 500),
-            (42_720, 8_532_000_932_226_868_966),
+            (42_720, 15_495_265_005_678_307_927),
         ),
         (
             "varied 3 (1 track)",
             varied(3, 1),
-            (3_121, 4_159_560_383_606_976_966),
+            (3_121, 4_375_534_214_186_721_177),
         ),
         (
             "bench shaped",
             bench_shaped(20_000),
-            (2_162_702, 15_186_429_136_570_692_011),
+            (2_162_702, 6_566_945_406_801_975_986),
         ),
     ];
     for (name, input, want) in cases {

@@ -2,11 +2,12 @@
 //! desktop browse) and, behind `build`, a std **baker** (desktop).
 //!
 //! # Versioning
-//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (10) reads
+//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (11) reads
 //! as an empty catalog; [`IndexReader::is_current`] tells a stale index from an
-//! empty library. Within v10, new **optional sections** may be added (unknown
-//! section tags are skipped); any other layout change bumps the version. v10
-//! added the optional per-track `TRACK_PROVENANCE` section over v9.
+//! empty library. Within v11, new **optional sections** may be added (unknown
+//! section tags are skipped); any other layout change bumps the version. v11
+//! added the optional per-track `TRACK_CONFIDENCE` section over v10 (which had
+//! added `TRACK_PROVENANCE` over v9).
 //!
 //! # Identity
 //! A `TrackId` is the record's position in ArtistAlbumTrack order — dense,
@@ -15,7 +16,7 @@
 //!
 //! # Byte layout (all little-endian)
 //! ```text
-//! HEADER 64 B: 0 "SIDX" · 4 version u16 (10) · 6 flags u16 · 8 id width w u8 (2|3) ·
+//! HEADER 64 B: 0 "SIDX" · 4 version u16 (11) · 6 flags u16 · 8 id width w u8 (2|3) ·
 //!   9 offset width u8 (4) · 10 reserved u16 · 12 tracks · 16 albums · 20 artists ·
 //!   24 genres · 28 folders · 32 playlists (u32 each) · 36 source_uid u64 ·
 //!   44 heap_off · 48 heap_len · 52 dir_off · 56 dir_count · 60 disc rows (u32 each)
@@ -70,6 +71,10 @@
 //! TRACK_PROVENANCE (opt, v10) track_count × u16 (TrackId order): per-field inference mask
 //!            (soul-audio-import FieldMask: title 1<<0 .. disc 1<<6); present iff any track's
 //!            mask ≠ 0, paired with the track row's 0x20 FLAG_HAS_INFERRED
+//! TRACK_CONFIDENCE (opt, v11) track_count × u16 (TrackId order): per-field inference confidence
+//!            (soul-audio-import ConfidenceMask: 2 bits/field, None/Low/Med/High, same field bits
+//!            as TRACK_PROVENANCE); present iff any track's mask ≠ 0, meaningful only where the
+//!            matching provenance bit is set
 //! STRING HEAP last; track titles first, in record order
 //! ```
 //! A track's file is `root / folder_path(folder) / file_name(id)`; the name is
@@ -103,7 +108,7 @@ pub use layout::MAGIC;
 pub use reader::{IndexReader, MAX_FOLDER_DEPTH, MAX_LOCATOR_NAME};
 
 /// The format version this crate reads and writes.
-pub const FORMAT_VERSION: u16 = layout::FORMAT_V10;
+pub const FORMAT_VERSION: u16 = layout::FORMAT_V11;
 
 /// Normalize one path byte for locator-key matching: `\` folds to `/` and ASCII
 /// `A..=Z` lower-cases (non-ASCII bytes pass through). Matches

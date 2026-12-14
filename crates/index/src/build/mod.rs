@@ -41,9 +41,15 @@ pub struct TrackInput {
     /// Which Tier-1 fields were inferred from the path rather than read from a
     /// tag, as a `soul-audio-import` `FieldMask` bitmask (title=1, artist=2,
     /// album=4, album-artist=8, year=16, track=32, disc=64); `0` = every field
-    /// came from a tag. Set alongside `FLAG_HAS_INFERRED`; a later task emits it
-    /// into its own index section.
+    /// came from a tag. Set alongside `FLAG_HAS_INFERRED`; emitted into the
+    /// optional `TRACK_PROVENANCE` section.
     pub provenance: u16,
+    /// How confident each inferred field is, packed 2 bits per field (the same
+    /// field bits as `provenance`: None=0, Low=1, Med=2, High=3), as a
+    /// `soul-audio-import` `ConfidenceMask`. `0` for a field that came from a
+    /// tag (or the whole mask when nothing was inferred). Emitted into the
+    /// optional `TRACK_CONFIDENCE` section, which pairs with `provenance`.
+    pub confidence: u16,
     /// MusicBrainz recording id (text), empty when untagged.
     pub mbid: String,
     /// Disc subtitle; the first non-empty one per (album, disc) is baked.

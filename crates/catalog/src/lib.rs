@@ -376,6 +376,15 @@ pub struct TrackRec {
     /// stores no provenance (an untagged library, or an index baked before the
     /// optional `TRACK_PROVENANCE` section existed).
     pub provenance: u16,
+    /// How confident each inferred field is, packed 2 bits per field (None=0,
+    /// Low=1, Med=2, High=3), keyed by the same field bits as [`provenance`]
+    /// (the `soul-audio-import` `ConfidenceMask` layout). A field's confidence
+    /// is meaningful only where its [`provenance`] bit is set. `0` when the
+    /// source stores no confidence (an untagged library, or an index baked
+    /// before the optional `TRACK_CONFIDENCE` section existed).
+    ///
+    /// [`provenance`]: Self::provenance
+    pub confidence: u16,
 }
 
 /// Tier-1 folder record. `name` is the folder's **leaf** name; the full

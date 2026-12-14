@@ -551,9 +551,9 @@ fn bad_input_fails_the_bake_loudly() {
 #[test]
 fn a_prior_version_index_reads_as_empty_and_an_empty_current_is_current() {
     // Any prior version is read as a stale (empty) catalog, not an empty
-    // library: v9 is now rejected exactly like v8, which forces a re-bake of an
-    // index that predates the per-track provenance section.
-    for prior in [8u8, 9] {
+    // library: v10 is now rejected exactly like v8/v9, which forces a re-bake of
+    // an index that predates the per-track confidence section.
+    for prior in [8u8, 9, 10] {
         let mut b = vec![0u8; 128];
         b[..4].copy_from_slice(b"SIDX");
         b[4] = prior;
@@ -568,7 +568,7 @@ fn a_prior_version_index_reads_as_empty_and_an_empty_current_is_current() {
     let e = IndexReader::new(SliceSource::new(&empty));
     assert_eq!(
         (e.format_version(), e.is_current(), e.track_count()),
-        (Some(10), true, 0)
+        (Some(11), true, 0)
     );
     let none = IndexReader::new(SliceSource::new(b"nope"));
     assert_eq!(none.format_version(), None);
