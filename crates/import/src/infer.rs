@@ -17,6 +17,7 @@
 //! with `media/src/pool.rs` (and `mem.rs`/`disk.rs`/`generated.rs`/`thumbhash.rs`
 //! in the same crate).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use soul_audio_tags::disc_folder;
@@ -814,6 +815,284 @@ pub(crate) fn infer_from_path(rel: &Path) -> Inferred {
     out
 }
 
+/// Post-processes the per-file [`Inferred`] results of every file in ONE
+/// folder, using cross-file agreement to settle what a single file name
+/// cannot. Pure: no I/O and no tags are read. `stems` and `inferred` are
+/// parallel slices (same length, same order) for one folder's files, where
+/// each `stems[i]` is the raw file-name stem (no extension, no parents) that
+/// produced `inferred[i]` - re-parsed here where a raw leading number is
+/// needed. A later task calls this per folder during the scan's grouping
+/// pass.
+///
+/// Four heuristics run in order, each raising confidence where the folder
+/// corroborates a field and lowering it where files conflict:
+///
+/// 1. **Track-number folder override.** [`parse_stem`] refuses a bare-space
+///    leading number above 49 as a track (so `50 Cent` is not track 50). That
+///    caution is unwarranted when the whole folder is uniformly
+///    `<number><sep><rest>`: there, every file's leading number is its track.
+///    When a strong majority of stems lead with a 1-3 digit run and a
+///    separator (all of them, or all but one in a folder of at least four),
+///    each file's track is set from its leading number at High confidence,
+///    and where that number had been stuck in the title it is lifted back out.
+/// 2. **Various-Artists detection (tag-free).** A folder with no album-artist
+///    from a parent folder, at least two distinct per-file artists, and no
+///    duplicate track numbers (one compilation disc) is treated as a
+///    compilation: every file's `album_artist` becomes `"Various Artists"`
+///    while each keeps its own `artist`.
+/// 3. **Album-name agreement.** If every file that names an album names the
+///    same one, album confidence rises to High; if they disagree the
+///    folder/album assumption is shaky, so it drops to Low.
+/// 4. **Classical de-rating.** When a majority of titles carry a classical
+///    signal (a leading movement roman numeral, a tempo/movement word, or a
+///    catalogue/opus marker), path position cannot tell composer from
+///    performer from conductor, so `artist`, `album_artist`, and `album`
+///    confidence drop to Low while `title` and `track` are kept. This runs
+///    last so it overrides the album raise in step 3.
+#[allow(dead_code)]
+pub(crate) fn refine_folder(stems: &[String], inferred: &mut [Inferred]) {
+    if inferred.is_empty() {
+        return;
+    }
+
+    refine_track_uniformity(stems, inferred);
+    refine_various_artists(inferred);
+    refine_album_agreement(inferred);
+    refine_classical(inferred);
+}
+
+/// Heuristic 1: when the folder uniformly numbers its tracks, trust every
+/// file's leading number as its track regardless of [`parse_stem`]'s
+/// conservative bare-space cutoff.
+#[allow(dead_code)]
+fn refine_track_uniformity(stems: &[String], inferred: &mut [Inferred]) {
+    let numbers: Vec<Option<(u32, String)>> =
+        stems.iter().map(|s| leading_track_and_rest(s)).collect();
+    let total = stems.len().min(inferred.len());
+    let matched = numbers.iter().take(total).filter(|n| n.is_some()).count();
+
+    // Uniform = the folder clearly numbers its tracks: either every file leads
+    // with a 1-3 digit run and a separator, or all but one do and there are
+    // enough files (at least four) that one oddball - an intro or hidden track
+    // without a number - does not weaken the signal.
+    let uniform = total >= 2 && (matched == total || (matched == total - 1 && total >= 4));
+    if !uniform {
+        return;
+    }
+
+    for (entry, inf) in numbers.iter().zip(inferred.iter_mut()) {
+        let Some((track, rest)) = entry.clone() else {
+            continue;
+        };
+        let had_track = inf.track.is_some();
+        inf.track = Some(track);
+        inf.provenance.set(FieldMask::TRACK);
+        inf.confidence.set(FieldMask::TRACK, Confidence::High);
+
+        // If the number had been left in the title (parse_stem did not trust
+        // it, e.g. the above-49 bare-space case), the text after the separator
+        // is the real title - promote it.
+        if !had_track && !rest.is_empty() && !is_placeholder(&rest) {
+            inf.title = Some(rest);
+            inf.provenance.set(FieldMask::TITLE);
+            inf.confidence.set(FieldMask::TITLE, Confidence::High);
+        }
+    }
+}
+
+/// Re-parses `stem` just far enough to recover its leading 1-3 digit track
+/// number (ignoring [`parse_stem`]'s bare-space cutoff) and the normalized
+/// title text after the separator. `None` when the stem does not lead with a
+/// digit run and a recognized separator.
+#[allow(dead_code)]
+fn leading_track_and_rest(stem: &str) -> Option<(u32, String)> {
+    let decoded = decode_escapes(stem);
+    let s = collapse_ws(&decoded);
+    split_leading_track(&s).map(|(track, _sep, rest)| (track, normalize_field(rest)))
+}
+
+/// Heuristic 2: detect a tag-free compilation (Kodi-style) and stamp every
+/// file's `album_artist` as `"Various Artists"` while keeping each file's own
+/// `artist`.
+#[allow(dead_code)]
+fn refine_various_artists(inferred: &mut [Inferred]) {
+    // Skip if the folder is already a compilation (a VA-marker parent set it)
+    // or a real parent folder already supplied an album-artist.
+    let mut real_album_artist = false;
+    for inf in inferred.iter() {
+        match inf.album_artist.as_deref() {
+            Some(a) if a.eq_ignore_ascii_case("various artists") => return,
+            Some(_) => real_album_artist = true,
+            None => {}
+        }
+    }
+    if real_album_artist {
+        return;
+    }
+
+    let mut artists: HashSet<String> = HashSet::new();
+    for inf in inferred.iter() {
+        if let Some(a) = inf.artist.as_deref() {
+            let key = a.trim().to_lowercase();
+            if !key.is_empty() {
+                artists.insert(key);
+            }
+        }
+    }
+    if artists.len() < 2 {
+        return;
+    }
+
+    // A duplicate track number means this is not one clean compilation disc,
+    // so stay out of it.
+    let mut seen: HashSet<u32> = HashSet::new();
+    for inf in inferred.iter() {
+        if let Some(t) = inf.track
+            && !seen.insert(t)
+        {
+            return;
+        }
+    }
+
+    for inf in inferred.iter_mut() {
+        inf.album_artist = Some("Various Artists".to_string());
+        inf.provenance.set(FieldMask::ALBUM_ARTIST);
+        inf.confidence.set(FieldMask::ALBUM_ARTIST, Confidence::Med);
+    }
+}
+
+/// Heuristic 3: raise album confidence when every file that names an album
+/// names the same one, lower it when they disagree.
+#[allow(dead_code)]
+fn refine_album_agreement(inferred: &mut [Inferred]) {
+    let mut albums: HashSet<String> = HashSet::new();
+    for inf in inferred.iter() {
+        if let Some(a) = inf.album.as_deref() {
+            albums.insert(a.to_lowercase());
+        }
+    }
+    let with_album = inferred.iter().filter(|i| i.album.is_some()).count();
+
+    let confidence = if albums.len() >= 2 {
+        Confidence::Low
+    } else if albums.len() == 1 && with_album >= 2 {
+        // A single file agreeing with itself is no corroboration; require at
+        // least two files carrying the same album name before raising.
+        Confidence::High
+    } else {
+        return;
+    };
+
+    for inf in inferred.iter_mut() {
+        if inf.album.is_some() {
+            inf.confidence.set(FieldMask::ALBUM, confidence);
+        }
+    }
+}
+
+/// Heuristic 4: when a majority of the folder's titles look classical, de-rate
+/// the fields the path cannot resolve (artist, album-artist, album) to Low,
+/// keeping title and track.
+#[allow(dead_code)]
+fn refine_classical(inferred: &mut [Inferred]) {
+    let total = inferred.len();
+    let classical = inferred
+        .iter()
+        .filter(|i| i.title.as_deref().is_some_and(title_has_classical_signal))
+        .count();
+
+    // Require a strong majority, so a single "III. ..." movement or one stray
+    // "Allegro" in an otherwise pop folder cannot trip the de-rating.
+    if classical * 2 <= total {
+        return;
+    }
+
+    for inf in inferred.iter_mut() {
+        for field in [FieldMask::ARTIST, FieldMask::ALBUM_ARTIST, FieldMask::ALBUM] {
+            if inf.provenance.contains(field) {
+                inf.confidence.set(field, Confidence::Low);
+            }
+        }
+    }
+}
+
+/// Catalogue/opus markers that, as a title token, signal classical music:
+/// `Op.`, `BWV`, `K.`/`KV` (Köchel), `No.`.
+#[allow(dead_code)]
+fn is_catalogue_marker(token: &str) -> bool {
+    token == "op"
+        || token.starts_with("op.")
+        || token.starts_with("bwv")
+        || token == "kv"
+        || token.starts_with("kv")
+        || token.starts_with("k.")
+        || token.starts_with("no.")
+}
+
+/// Tempo/movement words that signal classical music.
+const TEMPO_WORDS: &[&str] = &[
+    "allegro",
+    "allegretto",
+    "andante",
+    "andantino",
+    "adagio",
+    "adagietto",
+    "largo",
+    "larghetto",
+    "presto",
+    "prestissimo",
+    "moderato",
+    "vivace",
+    "vivacissimo",
+    "lento",
+    "grave",
+    "scherzo",
+    "menuetto",
+    "minuetto",
+    "minuet",
+    "rondo",
+    "finale",
+];
+
+/// Whether one title carries a classical signal: a leading movement roman
+/// numeral (`I.`, `II.`, ...), a tempo/movement word ([`TEMPO_WORDS`]), or a
+/// catalogue/opus marker ([`is_catalogue_marker`]).
+#[allow(dead_code)]
+fn title_has_classical_signal(title: &str) -> bool {
+    if leading_movement_numeral(title) {
+        return true;
+    }
+    let lower = title.to_lowercase();
+    for raw in lower.split_whitespace() {
+        // A tempo word may carry trailing punctuation (`Allegro,`); compare on
+        // its alphabetic core. Catalogue markers rely on their dot, so match
+        // those against the raw token.
+        let word: String = raw.chars().filter(char::is_ascii_alphabetic).collect();
+        if TEMPO_WORDS.contains(&word.as_str()) || is_catalogue_marker(raw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `title` begins with a movement roman numeral followed by a dot
+/// (`I.`, `II.`, ... up to `XX.`) - the classic "movement N" prefix. Limited
+/// to a fixed set so an ordinary leading `I` or an `A.D.` is not mistaken for
+/// one.
+#[allow(dead_code)]
+fn leading_movement_numeral(title: &str) -> bool {
+    let trimmed = title.trim_start();
+    let Some(dot) = trimmed.find('.') else {
+        return false;
+    };
+    let head = trimmed[..dot].to_lowercase();
+    const ROMAN: &[&str] = &[
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv",
+        "xv", "xvi", "xvii", "xviii", "xix", "xx",
+    ];
+    ROMAN.contains(&head.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,5 +1462,127 @@ mod tests {
         let inf = infer_from_path(p);
         assert_eq!(inf.album, None);
         assert!(!inf.provenance.contains(FieldMask::ALBUM));
+    }
+
+    // -- refine_folder -------------------------------------------------------
+
+    /// Builds one folder's parallel `(stems, inferred)` slices the way the
+    /// scanner's grouping pass (a later task) will: each path is run through
+    /// [`infer_from_path`], and the file stem is captured alongside.
+    fn build_folder(paths: &[&str]) -> (Vec<String>, Vec<Inferred>) {
+        let mut stems = Vec::new();
+        let mut inferred = Vec::new();
+        for p in paths {
+            let path = Path::new(p);
+            let (_, stem) = path_components(path);
+            stems.push(stem);
+            inferred.push(infer_from_path(path));
+        }
+        (stems, inferred)
+    }
+
+    #[test]
+    fn refine_folder_track_uniformity_overrides_the_49_cutoff() {
+        let (stems, mut inf) = build_folder(&["50 Reasons.flac", "51 Ways.flac", "52 Things.flac"]);
+        // Individually, each is title-only: a bare-space leading number above
+        // 49 is not trusted as a track (it could be "50 Cent").
+        assert_eq!(inf[0].track, None);
+        assert_eq!(inf[1].track, None);
+        assert_eq!(inf[2].track, None);
+
+        refine_folder(&stems, &mut inf);
+
+        assert_eq!(inf[0].track, Some(50));
+        assert_eq!(inf[1].track, Some(51));
+        assert_eq!(inf[2].track, Some(52));
+        for i in &inf {
+            assert!(i.provenance.contains(FieldMask::TRACK));
+            assert_eq!(i.confidence.get(FieldMask::TRACK), Confidence::High);
+        }
+        // The leading number was pulled back out of the title.
+        assert_eq!(inf[0].title, Some("Reasons".to_string()));
+        assert_eq!(inf[2].title, Some("Things".to_string()));
+    }
+
+    #[test]
+    fn refine_folder_detects_tag_free_various_artists_compilation() {
+        let (stems, mut inf) = build_folder(&[
+            "01 - Artist A - Song One.mp3",
+            "02 - Artist B - Song Two.mp3",
+        ]);
+        assert_eq!(inf[0].album_artist, None);
+        assert_eq!(inf[1].album_artist, None);
+
+        refine_folder(&stems, &mut inf);
+
+        assert_eq!(inf[0].album_artist, Some("Various Artists".to_string()));
+        assert_eq!(inf[1].album_artist, Some("Various Artists".to_string()));
+        assert!(inf[0].provenance.contains(FieldMask::ALBUM_ARTIST));
+        assert!(inf[1].provenance.contains(FieldMask::ALBUM_ARTIST));
+        // Each file keeps its own performer.
+        assert_eq!(inf[0].artist, Some("Artist A".to_string()));
+        assert_eq!(inf[1].artist, Some("Artist B".to_string()));
+    }
+
+    #[test]
+    fn refine_folder_album_agreement_raises_confidence() {
+        let (stems, mut inf) = build_folder(&[
+            "Queen/Greatest Hits/01 - Bohemian Rhapsody.flac",
+            "Queen/Greatest Hits/02 - We Will Rock You.flac",
+        ]);
+        refine_folder(&stems, &mut inf);
+        for i in &inf {
+            assert_eq!(i.album, Some("Greatest Hits".to_string()));
+            assert_eq!(i.confidence.get(FieldMask::ALBUM), Confidence::High);
+        }
+    }
+
+    #[test]
+    fn refine_folder_album_disagreement_lowers_confidence() {
+        let (stems, mut inf) = build_folder(&[
+            "Artist/Album One/01 - Song A.flac",
+            "Artist/Album Two/02 - Song B.flac",
+        ]);
+        refine_folder(&stems, &mut inf);
+        for i in &inf {
+            assert!(i.album.is_some());
+            assert_eq!(i.confidence.get(FieldMask::ALBUM), Confidence::Low);
+        }
+    }
+
+    #[test]
+    fn refine_folder_classical_de_rates_artist_and_album_keeps_title_and_track() {
+        let (stems, mut inf) = build_folder(&[
+            "Beethoven/Symphony No. 5/I. Allegro con brio.flac",
+            "Beethoven/Symphony No. 5/II. Andante con moto.flac",
+            "Beethoven/Symphony No. 5/III. Scherzo.flac",
+        ]);
+        refine_folder(&stems, &mut inf);
+        for i in &inf {
+            assert_eq!(i.confidence.get(FieldMask::ARTIST), Confidence::Low);
+            assert_eq!(i.confidence.get(FieldMask::ALBUM_ARTIST), Confidence::Low);
+            assert_eq!(i.confidence.get(FieldMask::ALBUM), Confidence::Low);
+        }
+        // Title kept verbatim and no track fabricated from the roman numeral.
+        assert_eq!(inf[0].title, Some("I. Allegro con brio".to_string()));
+        assert_eq!(inf[0].track, None);
+        assert!(inf[0].provenance.contains(FieldMask::TITLE));
+    }
+
+    #[test]
+    fn refine_folder_leaves_a_normal_single_artist_album_alone() {
+        let (stems, mut inf) = build_folder(&[
+            "The Band/Some Album/01 - Song A.flac",
+            "The Band/Some Album/02 - Song B.flac",
+            "The Band/Some Album/03 - Song C.flac",
+        ]);
+        refine_folder(&stems, &mut inf);
+        for i in &inf {
+            assert_eq!(i.album_artist, Some("The Band".to_string()));
+            assert_eq!(i.artist, Some("The Band".to_string()));
+        }
+        // Single-artist album with agreeing album name: album confidence still
+        // rises to High, it is just not a compilation.
+        assert_eq!(inf[0].confidence.get(FieldMask::ALBUM), Confidence::High);
     }
 }
