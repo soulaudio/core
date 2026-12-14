@@ -125,6 +125,7 @@ pub mod entity;
 pub mod genre_norm;
 mod identity;
 mod identity_codec;
+mod infer;
 pub mod journal;
 mod keys;
 mod segments;
