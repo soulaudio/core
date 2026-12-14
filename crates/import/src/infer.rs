@@ -235,6 +235,356 @@ pub(crate) fn path_components(rel: &Path) -> (Vec<String>, String) {
     (parents, stem)
 }
 
+/// The fields [`parse_stem`] extracts from one file-name stem (no extension,
+/// no parent folders). Any field it cannot determine is left at its default
+/// (`None` for the optional ones, an empty string for `title` - callers that
+/// get an empty title should fall back to something else, e.g. the stem
+/// itself or a folder name).
+#[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct StemParse {
+    pub(crate) track: Option<u32>,
+    pub(crate) disc: Option<u32>,
+    pub(crate) title: String,
+    pub(crate) artist: Option<String>,
+}
+
+/// Which separator followed a leading 1-3 digit run at the start of a stem.
+/// `Dash`/`Underscore`/`Dot` are deliberate, unambiguous rip-tool
+/// conventions; a bare `Space` is the weakest signal - it is indistinguishable
+/// from an ordinary word boundary inside an artist name (`2 Unlimited`, `50
+/// Cent`), so [`parse_stem`] holds it to a stricter bar before trusting it.
+#[allow(dead_code)]
+enum LeadingSep {
+    Dash,
+    Underscore,
+    Dot,
+    Space,
+}
+
+/// Extracts a leading 1-3 digit track number from the start of `s`, along
+/// with which separator followed it and the text after that separator.
+/// Returns `None` when there is no leading digit run, the run is longer than
+/// 3 digits (not a plausible track number), no recognized separator follows
+/// it immediately, or the text after the separator is empty/whitespace.
+#[allow(dead_code)]
+fn split_leading_track(s: &str) -> Option<(u32, LeadingSep, &str)> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 || n > 3 {
+        return None;
+    }
+    let digits = &s[..n];
+    let remaining = &s[n..];
+
+    let (sep, rest) = if let Some(r) = remaining.strip_prefix(" - ") {
+        (LeadingSep::Dash, r)
+    } else if let Some(r) = remaining.strip_prefix('_') {
+        (LeadingSep::Underscore, r)
+    } else if let Some(r) = remaining.strip_prefix(". ") {
+        (LeadingSep::Dot, r)
+    } else if let Some(r) = remaining.strip_prefix(' ') {
+        (LeadingSep::Space, r)
+    } else {
+        return None;
+    };
+    if rest.trim().is_empty() {
+        return None;
+    }
+
+    let track: u32 = digits.parse().ok()?;
+    Some((track, sep, rest))
+}
+
+/// Tries the vinyl side forms (shape 5): a side letter `A`..`H` (mapped
+/// `A` = 1, `B` = 2, ...) adjacent to a 1-2 digit track number, as the first
+/// whitespace-delimited token of `s` - `A1 Title`, `A1 - Title`, `1A Title`.
+/// Returns `None` when the first token is not one of those two forms, or
+/// when there is no title text left after it.
+#[allow(dead_code)]
+fn try_vinyl(s: &str) -> Option<StemParse> {
+    let space_idx = s.find(' ')?;
+    let token = &s[..space_idx];
+    let after = &s[space_idx + 1..];
+
+    let (track, disc) = vinyl_token(token)?;
+
+    let title_raw = after.strip_prefix("- ").unwrap_or(after);
+    let title_trim = title_raw.trim();
+    if title_trim.is_empty() {
+        return None;
+    }
+
+    Some(StemParse {
+        track: Some(track),
+        disc: Some(disc),
+        artist: None,
+        title: normalize_field(title_trim),
+    })
+}
+
+/// Recognizes a vinyl side+track token (`A1`, `1A`, ...): either a single
+/// uppercase `A`..`H` followed by 1-2 digits, or 1-2 digits followed by a
+/// single uppercase `A`..`H`. Returns `(track, disc)` with the side letter
+/// mapped to a 1-based disc number.
+#[allow(dead_code)]
+fn vinyl_token(token: &str) -> Option<(u32, u32)> {
+    if !token.is_ascii() || token.len() < 2 || token.len() > 3 {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+
+    if (b'A'..=b'H').contains(&first) {
+        let digits = &token[1..];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let track: u32 = digits.parse().ok()?;
+            return Some((track, (first - b'A' + 1) as u32));
+        }
+    }
+    if (b'A'..=b'H').contains(&last) {
+        let digits = &token[..token.len() - 1];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let track: u32 = digits.parse().ok()?;
+            return Some((track, (last - b'A' + 1) as u32));
+        }
+    }
+    None
+}
+
+/// Decodes URL escapes and HTML entities that show up in file names pulled
+/// from downloaded/ripped archives: `%20`/`%26`/... percent-escapes, `+` as a
+/// space (only when the name already looks URL-ish, i.e. it has a
+/// percent-escape elsewhere - otherwise a literal `+` is left alone), and the
+/// handful of HTML entities that turn up in scraped track listings
+/// (`&amp;`, `&apos;`, `&#39;`).
+#[allow(dead_code)]
+fn decode_escapes(raw: &str) -> String {
+    let url_ish = is_url_ish(raw);
+
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])));
+        match escape {
+            Some((Some(hi), Some(lo))) => {
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            _ => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    let mut decoded = String::from_utf8_lossy(&out).into_owned();
+
+    if url_ish {
+        decoded = decoded.replace('+', " ");
+    }
+
+    decoded = decoded.replace("&amp;", "&");
+    decoded = decoded.replace("&apos;", "'");
+    decoded.replace("&#39;", "'")
+}
+
+/// Whether `s` contains a percent-escape (`%` followed by two hex digits)
+/// anywhere - the signal [`decode_escapes`] uses to decide a bare `+` is
+/// meant as a space rather than a literal character.
+#[allow(dead_code)]
+fn is_url_ish(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' && hex_val(bytes[i + 1]).is_some() && hex_val(bytes[i + 2]).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Collapses runs of whitespace to a single space and trims both ends.
+#[allow(dead_code)]
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Final normalization applied to an extracted title or artist: underscores
+/// become spaces, a trailing dedupe suffix (` (1)`, ` (2)`) or bracketed site
+/// tag (`[320kbps]`, `(www.example.com)`) is stripped, then whitespace is
+/// collapsed and the result trimmed.
+#[allow(dead_code)]
+fn normalize_field(raw: &str) -> String {
+    let mut s = raw.replace('_', " ");
+    loop {
+        let trimmed = s.trim_end().to_string();
+        match strip_trailing_bracket_group(&trimmed) {
+            Some(stripped) => s = stripped,
+            None => {
+                s = trimmed;
+                break;
+            }
+        }
+    }
+    collapse_ws(&s)
+}
+
+/// Strips one trailing bracket group from `s` if it looks like junk rather
+/// than real title/artist text: any trailing `[...]` (site/quality tags like
+/// `[320kbps]` are always square-bracketed), or a trailing `(...)` whose
+/// contents are either a bare number (a dedupe suffix like `(1)`) or an
+/// obvious site tag (contains `www.`). A real parenthetical like `(Live)` or
+/// `(Remix)` does not match either case and is left alone. Returns `None`
+/// when there is nothing to strip (the caller loops to peel off multiple
+/// trailing groups, e.g. `(1) [320kbps]`).
+#[allow(dead_code)]
+fn strip_trailing_bracket_group(s: &str) -> Option<String> {
+    let last = s.as_bytes().last().copied()?;
+    let open = match last {
+        b')' => '(',
+        b']' => '[',
+        _ => return None,
+    };
+    let open_idx = s.rfind(open)?;
+    if open_idx == 0 {
+        // The whole string is just the bracket group - stripping it would
+        // leave nothing, so treat it as real content instead of junk.
+        return None;
+    }
+    let inner = &s[open_idx + 1..s.len() - 1];
+    let should_strip = if last == b']' {
+        true
+    } else {
+        (!inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()))
+            || inner.to_lowercase().contains("www.")
+    };
+    if !should_strip {
+        return None;
+    }
+    Some(s[..open_idx].trim_end().to_string())
+}
+
+/// Extracts track/disc/title/artist from one file-name stem (no extension,
+/// no parent folders) - see the module-level shapes this recognizes, tried
+/// most-specific first:
+///
+/// 1. `NN - Artist - Title`
+/// 2. `NN - Title` / `NN_Title` / `NN Title` / `NN. Title`
+/// 3. `Artist - Title`
+/// 4. `Title by Artist`
+/// 5. Vinyl side forms: `A1 Title` / `A1 - Title` / `1A Title`
+/// 6. Bare `Title` (last-resort fallback)
+///
+/// Splitting only ever happens on the exact substrings ` - ` (space-hyphen-
+/// space) or ` by ` - never on a bare `.` or `-` - so `Dr. Dre - Still
+/// D.R.E.` keeps its dots and splits only at the one real separator.
+///
+/// A leading digit run is only trusted as a track number when the separator
+/// right after it is unambiguous (dash/underscore/dot) or, for a bare space,
+/// when the number is small (see `WEAK_LEADING_TRACK_MAX` below) and the
+/// remaining text does not itself still contain a ` - ` (which would mean
+/// the number is actually the start of an artist name, e.g. `2 Unlimited -
+/// Get Ready`, not a track number). This is a heuristic, not a precise rule:
+/// `50 Cent` and `12 Outro` are structurally identical (digits, space, one
+/// capitalized word) and can only be told apart by guessing that 50 is an
+/// implausible bare-space track number while 12 is not.
+#[allow(dead_code)]
+pub(crate) fn parse_stem(stem: &str) -> StemParse {
+    let decoded = decode_escapes(stem);
+    let s = collapse_ws(&decoded);
+
+    if let Some((track, sep, rest)) = split_leading_track(&s) {
+        match sep {
+            LeadingSep::Dash => {
+                return if let Some(idx) = rest.find(" - ") {
+                    StemParse {
+                        track: Some(track),
+                        disc: None,
+                        artist: Some(normalize_field(&rest[..idx])),
+                        title: normalize_field(&rest[idx + 3..]),
+                    }
+                } else {
+                    StemParse {
+                        track: Some(track),
+                        disc: None,
+                        artist: None,
+                        title: normalize_field(rest),
+                    }
+                };
+            }
+            LeadingSep::Underscore | LeadingSep::Dot => {
+                return StemParse {
+                    track: Some(track),
+                    disc: None,
+                    artist: None,
+                    title: normalize_field(rest),
+                };
+            }
+            LeadingSep::Space => {
+                // See the doc comment above: a bare space is the weakest
+                // separator, so a plausible-but-not-certain track number is
+                // only accepted when it is small and the rest of the text
+                // does not look like it still has an artist/title split in
+                // it.
+                const WEAK_LEADING_TRACK_MAX: u32 = 49;
+                let rest_trim = rest.trim();
+                if track <= WEAK_LEADING_TRACK_MAX && !rest_trim.contains(" - ") {
+                    return StemParse {
+                        track: Some(track),
+                        disc: None,
+                        artist: None,
+                        title: normalize_field(rest_trim),
+                    };
+                }
+                // Falls through: leave the leading number in place for the
+                // shapes below (vinyl, then artist/title on the whole `s`).
+            }
+        }
+    }
+
+    if let Some(parsed) = try_vinyl(&s) {
+        return parsed;
+    }
+
+    if let Some(idx) = s.find(" - ") {
+        return StemParse {
+            track: None,
+            disc: None,
+            artist: Some(normalize_field(&s[..idx])),
+            title: normalize_field(&s[idx + 3..]),
+        };
+    }
+
+    if let Some(idx) = s.find(" by ") {
+        return StemParse {
+            track: None,
+            disc: None,
+            artist: Some(normalize_field(&s[idx + 4..])),
+            title: normalize_field(&s[..idx]),
+        };
+    }
+
+    StemParse {
+        track: None,
+        disc: None,
+        artist: None,
+        title: normalize_field(&s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +661,170 @@ mod tests {
         assert_eq!(c.get(FieldMask::TITLE), Confidence::High);
         assert_eq!(c.get(FieldMask::ARTIST), Confidence::Low);
         assert_eq!(c.get(FieldMask::ALBUM), Confidence::None);
+    }
+
+    // -- parse_stem --------------------------------------------------------
+
+    #[test]
+    fn parse_stem_track_dash_title() {
+        let p = parse_stem("09 - Momentum");
+        assert_eq!(p.track, Some(9));
+        assert_eq!(p.disc, None);
+        assert_eq!(p.title, "Momentum");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_track_underscore_title() {
+        let p = parse_stem("01_My_Song");
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "My Song");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_track_dot_title() {
+        let p = parse_stem("03. Interlude");
+        assert_eq!(p.track, Some(3));
+        assert_eq!(p.title, "Interlude");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_track_space_title() {
+        let p = parse_stem("12 Outro");
+        assert_eq!(p.track, Some(12));
+        assert_eq!(p.title, "Outro");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_track_dash_artist_dash_title() {
+        let p = parse_stem("03 - Daft Punk - Harder Better");
+        assert_eq!(p.track, Some(3));
+        assert_eq!(p.artist, Some("Daft Punk".to_string()));
+        assert_eq!(p.title, "Harder Better".to_string());
+    }
+
+    #[test]
+    fn parse_stem_artist_dash_title() {
+        let p = parse_stem("Daft Punk - Harder Better");
+        assert_eq!(p.track, None);
+        assert_eq!(p.artist, Some("Daft Punk".to_string()));
+        assert_eq!(p.title, "Harder Better".to_string());
+    }
+
+    #[test]
+    fn parse_stem_title_by_artist() {
+        let p = parse_stem("Song by Artist");
+        assert_eq!(p.title, "Song");
+        assert_eq!(p.artist, Some("Artist".to_string()));
+        assert_eq!(p.track, None);
+    }
+
+    #[test]
+    fn parse_stem_vinyl_side_letter_then_digit() {
+        let p = parse_stem("A1 Foo");
+        assert_eq!(p.disc, Some(1));
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "Foo");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_vinyl_side_letter_then_digit_with_dash() {
+        let p = parse_stem("B2 - Bar");
+        assert_eq!(p.disc, Some(2));
+        assert_eq!(p.track, Some(2));
+        assert_eq!(p.title, "Bar");
+    }
+
+    #[test]
+    fn parse_stem_vinyl_side_digit_then_letter() {
+        let p = parse_stem("1A Baz");
+        assert_eq!(p.disc, Some(1));
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "Baz");
+    }
+
+    #[test]
+    fn parse_stem_bare_title_fallback() {
+        let p = parse_stem("Just A Title");
+        assert_eq!(p.title, "Just A Title");
+        assert_eq!(p.artist, None);
+        assert_eq!(p.track, None);
+        assert_eq!(p.disc, None);
+    }
+
+    #[test]
+    fn parse_stem_does_not_split_on_bare_dot_or_dash() {
+        // "Dr. Dre - Still D.R.E." must split only on " - ", never at the
+        // first bare '.' - the artist and title both contain dots.
+        let p = parse_stem("Dr. Dre - Still D.R.E.");
+        assert_eq!(p.artist, Some("Dr. Dre".to_string()));
+        assert_eq!(p.title, "Still D.R.E.".to_string());
+        assert_eq!(p.track, None);
+    }
+
+    #[test]
+    fn parse_stem_leading_number_is_not_a_track_when_part_of_an_artist_name() {
+        // "2 Unlimited" is an artist name, not a track number 2.
+        let p = parse_stem("2 Unlimited - Get Ready");
+        assert_eq!(p.track, None);
+        assert_eq!(p.artist, Some("2 Unlimited".to_string()));
+        assert_eq!(p.title, "Get Ready".to_string());
+    }
+
+    #[test]
+    fn parse_stem_leading_number_alone_is_not_a_track() {
+        // "50 Cent" alone (no separator before more text) stays a bare title,
+        // not track 50 with an empty title.
+        let p = parse_stem("50 Cent");
+        assert_eq!(p.track, None);
+        assert_eq!(p.title, "50 Cent");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_leaves_feat_in_the_title() {
+        // Featured-artist extraction is a later task; `feat.` stays in the title.
+        let p = parse_stem("07 - Song feat. Someone");
+        assert_eq!(p.track, Some(7));
+        assert_eq!(p.title, "Song feat. Someone");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_decodes_url_escapes_and_entities() {
+        let p = parse_stem("01 - Rock%20%26%20Roll");
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "Rock & Roll");
+    }
+
+    #[test]
+    fn parse_stem_decodes_html_entities() {
+        let p = parse_stem("Rock &amp; Roll by AC&apos;s Band");
+        assert_eq!(p.title, "Rock & Roll");
+        assert_eq!(p.artist, Some("AC's Band".to_string()));
+    }
+
+    #[test]
+    fn parse_stem_strips_dedupe_suffix_and_site_tags() {
+        let p = parse_stem("01 - My Song (1) [320kbps]");
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "My Song");
+    }
+
+    #[test]
+    fn parse_stem_strips_www_site_tag() {
+        let p = parse_stem("My Song (www.example.com)");
+        assert_eq!(p.title, "My Song");
+    }
+
+    #[test]
+    fn parse_stem_collapses_whitespace_and_trims() {
+        let p = parse_stem("01   -   My    Song  ");
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "My Song");
     }
 }
