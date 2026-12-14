@@ -367,6 +367,15 @@ pub struct TrackRec {
     pub codec: u8,
     /// `FLAG_*` bits.
     pub flags: u8,
+    /// Per-field inference provenance: a bitmask of which Tier-1 fields were
+    /// inferred from the file path rather than read from a tag (TITLE=1<<0,
+    /// ARTIST=1<<1, ALBUM=1<<2, ALBUM_ARTIST=1<<3, YEAR=1<<4, TRACK=1<<5,
+    /// DISC=1<<6; the `soul-audio-import` `FieldMask` layout). `0` = every field
+    /// came from a tag. Set alongside [`FLAG_HAS_INFERRED`], which is the cheap
+    /// "any field inferred" marker; this is the detail. `0` when the source
+    /// stores no provenance (an untagged library, or an index baked before the
+    /// optional `TRACK_PROVENANCE` section existed).
+    pub provenance: u16,
 }
 
 /// Tier-1 folder record. `name` is the folder's **leaf** name; the full

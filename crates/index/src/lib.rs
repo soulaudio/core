@@ -2,10 +2,11 @@
 //! desktop browse) and, behind `build`, a std **baker** (desktop).
 //!
 //! # Versioning
-//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (9) reads
+//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (10) reads
 //! as an empty catalog; [`IndexReader::is_current`] tells a stale index from an
-//! empty library. Within v9, new **optional sections** may be added (unknown
-//! section tags are skipped); any other layout change bumps the version.
+//! empty library. Within v10, new **optional sections** may be added (unknown
+//! section tags are skipped); any other layout change bumps the version. v10
+//! added the optional per-track `TRACK_PROVENANCE` section over v9.
 //!
 //! # Identity
 //! A `TrackId` is the record's position in ArtistAlbumTrack order — dense,
@@ -14,7 +15,7 @@
 //!
 //! # Byte layout (all little-endian)
 //! ```text
-//! HEADER 64 B: 0 "SIDX" · 4 version u16 (9) · 6 flags u16 · 8 id width w u8 (2|3) ·
+//! HEADER 64 B: 0 "SIDX" · 4 version u16 (10) · 6 flags u16 · 8 id width w u8 (2|3) ·
 //!   9 offset width u8 (4) · 10 reserved u16 · 12 tracks · 16 albums · 20 artists ·
 //!   24 genres · 28 folders · 32 playlists (u32 each) · 36 source_uid u64 ·
 //!   44 heap_off · 48 heap_len · 52 dir_off · 56 dir_count · 60 disc rows (u32 each)
@@ -25,7 +26,9 @@
 //!            album w · artist w · folder w · genre u16 · disc u8 · track_no u16 · duration_ms u32 ·
 //!            rate code u8 (255 → RATES) · depth code<<4 | channels u8 · extension code u8 ·
 //!            flags u8 (soul_audio_catalog FLAG_*: 0x01 embedded art, 0x02 embedded lyrics,
-//!            0x04 lyrics synced, 0x08 loudness present, 0x10 SEGMENTED virtual track)
+//!            0x04 lyrics synced, 0x08 loudness present, 0x10 SEGMENTED virtual track,
+//!            0x20 HAS_INFERRED: any Tier-1 field inferred from the path; the per-field
+//!            mask is the TRACK_PROVENANCE section)
 //! ALBUMS     (34+3w B): title · album_artist w · original date u32 · release date u32 · root folder w ·
 //!            art_id u32 · first_track w · track_count u32 · disc_count u8 · first_disc u32 ·
 //!            first_side u32 · side_count u32
@@ -64,6 +67,9 @@
 //! GHOSTS     (opt, 37+w B): uid u32 · audio key u64 · folder w (all-ones = none) · name StrRef ·
 //!            last_seen u32 · reason u8 · title · artist · album StrRef
 //! JOURNAL    (opt, 10 B): old StrRef · new StrRef — the newest JOURNAL_CAP (1024) moves, oldest first
+//! TRACK_PROVENANCE (opt, v10) track_count × u16 (TrackId order): per-field inference mask
+//!            (soul-audio-import FieldMask: title 1<<0 .. disc 1<<6); present iff any track's
+//!            mask ≠ 0, paired with the track row's 0x20 FLAG_HAS_INFERRED
 //! STRING HEAP last; track titles first, in record order
 //! ```
 //! A track's file is `root / folder_path(folder) / file_name(id)`; the name is
@@ -97,7 +103,7 @@ pub use layout::MAGIC;
 pub use reader::{IndexReader, MAX_FOLDER_DEPTH, MAX_LOCATOR_NAME};
 
 /// The format version this crate reads and writes.
-pub const FORMAT_VERSION: u16 = layout::FORMAT_V9;
+pub const FORMAT_VERSION: u16 = layout::FORMAT_V10;
 
 /// Normalize one path byte for locator-key matching: `\` folds to `/` and ASCII
 /// `A..=Z` lower-cases (non-ASCII bytes pass through). Matches
