@@ -1,11 +1,16 @@
-//! Byte-level primitives of `.soulidx` v9, shared by the no-alloc reader and
+//! Byte-level primitives of `.soulidx` v10, shared by the no-alloc reader and
 //! the std baker: the 64-byte header, the section directory, 5-byte string
 //! refs, w-byte ids, row sizes and the small value codes. no_std, no-alloc.
 
 /// File magic.
 pub const MAGIC: [u8; 4] = *b"SIDX";
-/// The format version this layout describes.
+/// The predecessor format version (rejected by the exact-match reader; an index
+/// written as v9 is treated as stale and re-baked).
 pub const FORMAT_V9: u16 = 9;
+/// The format version this layout describes: v10 adds the optional per-track
+/// `TRACK_PROVENANCE` section. The only layout change from v9 is that new
+/// section, so a v9 index is append-compatible but still rejected on version.
+pub const FORMAT_V10: u16 = 10;
 /// Fixed header size.
 pub const HEADER_SIZE: usize = 64;
 /// Size of one section-directory entry.
@@ -54,6 +59,12 @@ pub mod tag {
     /// Optional: present only when the bake computed entity keys; an older index
     /// omits it and a reader falls back to grouping by the artist name.
     pub const ARTIST_ENTITY_KEYS: u16 = 0x002E;
+    /// One `u16` of per-track inference provenance: a `FieldMask` bitmask of the
+    /// Tier-1 fields inferred from the path (`soul_audio_catalog::TrackRec`'s
+    /// `provenance`). Dense (one entry per track, in TrackId order); optional,
+    /// present only when at least one track has a non-zero mask. Pairs with the
+    /// per-track `FLAG_HAS_INFERRED` flag byte, which marks "any field inferred".
+    pub const TRACK_PROVENANCE: u16 = 0x002F;
     pub const SIDE_FILES: u16 = 0x0030;
     pub const GHOSTS: u16 = 0x0031;
     pub const JOURNAL: u16 = 0x0032;
@@ -182,7 +193,7 @@ impl Header {
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut b = [0u8; HEADER_SIZE];
         b[0..4].copy_from_slice(&MAGIC);
-        b[4..6].copy_from_slice(&FORMAT_V9.to_le_bytes());
+        b[4..6].copy_from_slice(&FORMAT_V10.to_le_bytes());
         b[6..8].copy_from_slice(&self.flags.to_le_bytes());
         b[8] = self.id_width;
         b[9] = self.off_width;
@@ -206,13 +217,13 @@ impl Header {
     }
 
     /// `Err(Some(v))`: a `.soulidx` of another version; `Err(None)`: not a
-    /// readable v9 header (wrong magic, or a width this reader does not support).
+    /// readable v10 header (wrong magic, or a width this reader does not support).
     pub fn decode(b: &[u8; HEADER_SIZE]) -> Result<Header, Option<u16>> {
         if b[0..4] != MAGIC {
             return Err(None);
         }
         let version = le_u16(b, 4);
-        if version != FORMAT_V9 {
+        if version != FORMAT_V10 {
             return Err(Some(version));
         }
         let h = Header {
@@ -633,13 +644,16 @@ mod tests {
         };
         let b = h.encode();
         assert_eq!(&b[..4], b"SIDX");
-        assert_eq!(u16::from_le_bytes([b[4], b[5]]), 9);
+        assert_eq!(u16::from_le_bytes([b[4], b[5]]), 10);
         assert_eq!(Header::decode(&b), Ok(h));
-        let mut v8 = b;
-        v8[4] = 8;
-        assert_eq!(Header::decode(&v8), Err(Some(8)));
+        // Any other version (the just-superseded v9 included) is rejected.
+        for prior in [8u8, 9] {
+            let mut old = b;
+            old[4] = prior;
+            assert_eq!(Header::decode(&old), Err(Some(u16::from(prior))));
+        }
         let mut bad = b;
-        bad[8] = 4; // reserved 4-byte id width: not readable in v9
+        bad[8] = 4; // reserved 4-byte id width: not readable in v10
         assert_eq!(Header::decode(&bad), Err(None));
         let mut magic = b;
         magic[0] = b'X';

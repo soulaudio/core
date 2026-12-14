@@ -216,22 +216,30 @@ pub(crate) fn segment_duration_ms(spec: &SegmentSpec, image: &RawTrack) -> u32 {
 /// the whole file, so a virtual track has none.
 pub(crate) fn virtual_track(image: &RawTrack, spec: &SegmentSpec) -> RawTrack {
     let mut v = image.clone();
+    // The cue sheet is authoritative for the fields it supplies, so clear their
+    // path-inference provenance: the folder-refinement pass in `build_catalog`
+    // must not overwrite a cue title/track with the image's own path inference.
     v.title = spec.title.clone();
+    v.provenance.clear(crate::infer::FieldMask::TITLE);
     if let Some(p) = &spec.performer {
         v.artist_name = p.clone();
         v.artist_sort = None;
+        v.provenance.clear(crate::infer::FieldMask::ARTIST);
         // Re-derive the track credit from the segment performer: the cloned
         // image credit is the whole file's, not this cue track's.
         v.track_credits = crate::artist_credit::credits_from(Some(p), &[]);
     }
     if let Some(a) = &spec.album {
         v.album_name = a.clone();
+        v.provenance.clear(crate::infer::FieldMask::ALBUM);
     }
     if let Some(aa) = &spec.album_artist {
         v.album_artist_name = aa.clone();
         v.album_artist_sort = None;
+        v.provenance.clear(crate::infer::FieldMask::ALBUM_ARTIST);
     }
     v.track_no = u16::from(spec.cue_track);
+    v.provenance.clear(crate::infer::FieldMask::TRACK);
     v.duration_ms = segment_duration_ms(spec, image);
     v.audio_key = keys::segment_key(image.audio_key, spec.start_sample);
     v.mbid = String::new();

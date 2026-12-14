@@ -2,8 +2,8 @@
 #![cfg(feature = "build")]
 
 use soul_audio_catalog::{
-    AudioKey, Catalog, CatalogError, GhostReason, ImageFormat, InfoKind, LYRICS_SYNCED,
-    LoudnessRec, Mbid, NO_FOLDER, SideDetail, SideKind, SideRole, StrRef,
+    AudioKey, Catalog, CatalogError, FLAG_HAS_INFERRED, GhostReason, ImageFormat, InfoKind,
+    LYRICS_SYNCED, LoudnessRec, Mbid, NO_FOLDER, SideDetail, SideKind, SideRole, StrRef,
 };
 use soul_audio_core::SliceSource;
 use soul_audio_index::IndexReader;
@@ -98,6 +98,42 @@ fn artist_entity_keys_round_trip_and_are_optional() {
 }
 
 #[test]
+fn track_provenance_round_trips_and_is_optional() {
+    // Record (ArtistAlbumTrack) order: album One (A, C) then Two (B), so the
+    // baked TrackIds are 0 = "A" (tracks[1]), 1 = "C" (tracks[2]), 2 = "B"
+    // (tracks[0]), the same mapping the uid test relies on.
+    let mut i = base();
+    // "A": TITLE | ALBUM inferred from the path; FLAG_HAS_INFERRED set alongside.
+    i.tracks[1].provenance = 0b0000_0101;
+    i.tracks[1].flags |= FLAG_HAS_INFERRED;
+    // "B": DISC inferred.
+    i.tracks[0].provenance = 0b0100_0000;
+    i.tracks[0].flags |= FLAG_HAS_INFERRED;
+    // "C" (tracks[2]) keeps provenance 0 and no inferred flag.
+    let r = bake(&i);
+    assert!(
+        r.section_len(tag::TRACK_PROVENANCE).is_some(),
+        "the section is present when any track has a non-zero mask"
+    );
+    assert_eq!(r.track(0).unwrap().provenance, 0b0000_0101);
+    assert_eq!(r.track(1).unwrap().provenance, 0);
+    assert_eq!(r.track(2).unwrap().provenance, 0b0100_0000);
+    // FLAG_HAS_INFERRED rides the flags byte and is independent of the mask: set
+    // on the two inferred tracks, clear on the third.
+    assert_ne!(r.track(0).unwrap().flags & FLAG_HAS_INFERRED, 0);
+    assert_ne!(r.track(2).unwrap().flags & FLAG_HAS_INFERRED, 0);
+    assert_eq!(r.track(1).unwrap().flags & FLAG_HAS_INFERRED, 0);
+
+    // Absent: an all-zero-provenance catalog omits the section entirely, yet
+    // every track still reads back a provenance of 0.
+    let r2 = bake(&base());
+    assert_eq!(r2.section_len(tag::TRACK_PROVENANCE), None);
+    for id in 0..r2.track_count() {
+        assert_eq!(r2.track(id).unwrap().provenance, 0, "track {id}");
+    }
+}
+
+#[test]
 fn absent_features_cost_no_sections() {
     let mut i = base();
     for t in &mut i.tracks {
@@ -115,6 +151,7 @@ fn absent_features_cost_no_sections() {
         tag::SIDE_FILES,
         tag::GHOSTS,
         tag::JOURNAL,
+        tag::TRACK_PROVENANCE,
     ] {
         assert_eq!(r.section_len(t), None, "tag {t:#06x}");
     }

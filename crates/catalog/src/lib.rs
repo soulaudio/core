@@ -118,6 +118,12 @@ pub const FLAG_HAS_LOUDNESS: u8 = 0x08;
 /// `None` has a damaged segment row: it must not be played at all, and
 /// certainly not as the whole file.
 pub const FLAG_SEGMENTED: u8 = 0x10;
+/// `TrackRec.flags`: at least one Tier-1 field (title / artist / album /
+/// album-artist / year / track / disc) was **inferred from the file path**
+/// rather than read from a tag (the importer fills tag gaps from folder and
+/// file names). The per-field provenance bitmask itself is a separate index
+/// section; this flag is the cheap "has any inferred field" marker.
+pub const FLAG_HAS_INFERRED: u8 = 0x20;
 
 /// Per-track R128 loudness, baked into the index as Tier-2 analysis data (the on-disk form of
 /// the loudness/DR library column; the DAP reads the same bytes). Returned by
@@ -361,6 +367,15 @@ pub struct TrackRec {
     pub codec: u8,
     /// `FLAG_*` bits.
     pub flags: u8,
+    /// Per-field inference provenance: a bitmask of which Tier-1 fields were
+    /// inferred from the file path rather than read from a tag (TITLE=1<<0,
+    /// ARTIST=1<<1, ALBUM=1<<2, ALBUM_ARTIST=1<<3, YEAR=1<<4, TRACK=1<<5,
+    /// DISC=1<<6; the `soul-audio-import` `FieldMask` layout). `0` = every field
+    /// came from a tag. Set alongside [`FLAG_HAS_INFERRED`], which is the cheap
+    /// "any field inferred" marker; this is the detail. `0` when the source
+    /// stores no provenance (an untagged library, or an index baked before the
+    /// optional `TRACK_PROVENANCE` section existed).
+    pub provenance: u16,
 }
 
 /// Tier-1 folder record. `name` is the folder's **leaf** name; the full

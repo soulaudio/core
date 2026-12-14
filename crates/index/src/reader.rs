@@ -1,4 +1,4 @@
-//! The v9 no-alloc reader.
+//! The v10 no-alloc reader.
 
 use core::cell::RefCell;
 use core::cmp::Ordering;
@@ -62,6 +62,7 @@ struct Sections {
     track_genre_recs: Sec,
     album_flags: Sec,
     artist_entity_keys: Sec,
+    track_provenance: Sec,
 }
 
 impl Sections {
@@ -101,6 +102,7 @@ impl Sections {
             tag::TRACK_GENRE_RECS => self.track_genre_recs = s,
             tag::ALBUM_FLAGS => self.album_flags = s,
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys = s,
+            tag::TRACK_PROVENANCE => self.track_provenance = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -137,6 +139,7 @@ impl Sections {
             tag::TRACK_GENRE_RECS => self.track_genre_recs,
             tag::ALBUM_FLAGS => self.album_flags,
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys,
+            tag::TRACK_PROVENANCE => self.track_provenance,
             _ => return None,
         };
         s.present().then_some(s)
@@ -288,6 +291,11 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
     );
     // Dense per-album flags: exactly one byte per album.
     sec.album_flags = keep(sec.album_flags, exact(sec.album_flags, h.album_count, 1));
+    // Dense per-track provenance: exactly one u16 per track.
+    sec.track_provenance = keep(
+        sec.track_provenance,
+        exact(sec.track_provenance, h.track_count, 2),
+    );
 }
 
 fn read_exact_at<S: SeekSource>(
@@ -333,7 +341,7 @@ impl<S: SeekSource> IndexReader<S> {
         r.h = h;
         r.sec = sec;
         r.w = usize::from(h.id_width);
-        r.version = Some(FORMAT_V9);
+        r.version = Some(FORMAT_V10);
         r
     }
 
@@ -349,7 +357,7 @@ impl<S: SeekSource> IndexReader<S> {
     /// the (empty) catalog is a stale, missing or corrupt index, not an empty
     /// library.
     pub fn is_current(&self) -> bool {
-        self.version == Some(FORMAT_V9)
+        self.version == Some(FORMAT_V10)
     }
 
     /// Consume the reader, returning the source.
@@ -589,6 +597,19 @@ impl<S: SeekSource> IndexReader<S> {
             content_key: le_u64(&r, c.key),
             detail,
         })
+    }
+
+    /// The per-track inference provenance mask of track `id`, read from the
+    /// optional dense `TRACK_PROVENANCE` section. An absent section (an index
+    /// with no inferred fields, or one baked before v10) or an out-of-range id
+    /// reads back `0` ("every field came from a tag"), the pre-section default.
+    fn track_provenance(&self, id: TrackId) -> u16 {
+        let mut b = [0u8; 2];
+        if self.row(self.sec.track_provenance, id, 2, &mut b).is_ok() {
+            u16::from_le_bytes(b)
+        } else {
+            0
+        }
     }
 
     /// `(album, flags)` of track `id` (one track-row read, no rate lookup).
@@ -852,6 +873,7 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             channels,
             codec: r[c.codec],
             flags: r[c.flags],
+            provenance: self.track_provenance(id),
         })
     }
 

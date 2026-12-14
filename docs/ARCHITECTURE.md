@@ -35,7 +35,7 @@ These are settled. Each is enforced by docs + (where mechanizable) tests.
    server. Fixed-width records → O(1) seek; desktop-baked pre-sorted order
    tables → zero on-device sort; string heap; in-index playlists; `extended.blob`
    (Tier-2/3) and `art.blob` (1-bit e-ink).
-   The current format is **v9**; the canonical byte layout is the
+   The current format is **v10**; the canonical byte layout is the
    `soul-audio-index` module doc (`crates/index/src/lib.rs`), and the
    reader is exact-match on the version (any other version reads as an empty
    catalog; the desktop re-bakes, a remote server and its clients must match).

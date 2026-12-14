@@ -60,10 +60,12 @@ fn scan_tags_intern_bake_read_is_1to1() {
 
     let t1 = rdr.track(1).unwrap();
     assert_eq!(resolve(&rdr, t1.title, &mut buf), "Arted Track");
-    // No artist/album tags → importer defaults.
+    // No artist tag and no grandparent folder → artist stays the default. The
+    // album, though, is inferred from the "Album B" folder name (the file sits
+    // directly inside it) rather than falling back to "Unknown Album".
     assert_eq!(artist(&rdr, t1.artist, &mut buf), "Unknown Artist");
     let a1 = rdr.album(t1.album).unwrap();
-    assert_eq!(resolve(&rdr, a1.title, &mut buf), "Unknown Album");
+    assert_eq!(resolve(&rdr, a1.title, &mut buf), "Album B");
 
     // Folder isolation: the two tracks live in different folders → different albums.
     assert_ne!(t0.album, t1.album, "distinct folders → distinct albums");
@@ -800,5 +802,127 @@ fn embedded_lyrics_and_stream_facts_bake_into_the_track_row() {
     let depth = input.tracks[0].bits_per_sample;
     assert_ne!(depth, 0, "fixture declares a bit depth");
     assert_eq!(rdr.track(0).unwrap().bits_per_sample, depth);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ── Path inference (fill-missing-only) ──────────────────────────────────────
+
+/// Three files that together exercise the fill-missing-only rule: one fully
+/// untagged (everything inferred from the path), one fully tagged (nothing
+/// inferred, tags win), and one whose embedded `ARTIST` is a placeholder (the
+/// folder-inferred artist replaces it).
+fn inference_fixture(tag: &str) -> PathBuf {
+    let root = fresh(tag);
+    // Untagged: artist / album / year / track / title all come from the path.
+    put(
+        &root,
+        "Artist One/Album Two (2019)/03 - Song Three.flac",
+        &[],
+    );
+    // Fully tagged: the filename says track 2, the tag says 9 - the tag wins,
+    // and the folder names never surface. Nothing is inferred.
+    put(
+        &root,
+        "Folder Artist/Folder Album/02 - Folder Title.flac",
+        &[
+            "ARTIST=Tagged Artist",
+            "ALBUMARTIST=Tagged Artist",
+            "ALBUM=Tagged Album",
+            "TITLE=Tagged Title",
+            "TRACKNUMBER=9",
+        ],
+    );
+    // A placeholder `ARTIST` tag is treated as missing, so the grandparent
+    // folder name stands in for the artist.
+    put(
+        &root,
+        "Real Folder Artist/Real Folder Album/01 - Keep.flac",
+        &["ARTIST=Unknown Artist", "TITLE=Kept Title"],
+    );
+    root
+}
+
+#[test]
+fn path_inference_fills_tag_gaps_but_never_overrides_a_tag() {
+    use soul_audio_catalog::FLAG_HAS_INFERRED;
+
+    let root = inference_fixture("infer_semantics");
+    let input = soul_audio_import::scan(&root).expect("scan");
+
+    // Locate a track by its (unique) resolved title.
+    let find = |title: &str| {
+        input
+            .tracks
+            .iter()
+            .find(|t| t.title == title)
+            .unwrap_or_else(|| panic!("no track titled {title:?}"))
+    };
+    let artist_of =
+        |t: &soul_audio_index::build::TrackInput| input.artists[t.artist as usize].clone();
+    let album_of = |t: &soul_audio_index::build::TrackInput| &input.albums[t.album as usize];
+
+    // 1. Untagged file → everything inferred from the path.
+    let untagged = find("Song Three");
+    assert_eq!(artist_of(untagged), "Artist One");
+    assert_eq!(album_of(untagged).title, "Album Two");
+    assert_eq!(album_of(untagged).release_date.year(), 2019);
+    assert_eq!(untagged.track_no, 3);
+    assert_ne!(
+        untagged.flags & FLAG_HAS_INFERRED,
+        0,
+        "an inferred track is flagged"
+    );
+    assert_ne!(
+        untagged.provenance, 0,
+        "the per-field provenance is recorded"
+    );
+
+    // 2. Fully tagged file → tags win, nothing inferred.
+    let tagged = find("Tagged Title");
+    assert_eq!(artist_of(tagged), "Tagged Artist");
+    assert_eq!(album_of(tagged).title, "Tagged Album");
+    assert_eq!(tagged.track_no, 9, "the TRACKNUMBER tag beats the filename");
+    assert_eq!(
+        tagged.flags & FLAG_HAS_INFERRED,
+        0,
+        "a fully tagged track is not flagged as inferred"
+    );
+    assert_eq!(tagged.provenance, 0);
+
+    // 3. Placeholder ARTIST tag → folder-inferred artist replaces it.
+    let fixed = find("Kept Title");
+    assert_eq!(
+        artist_of(fixed),
+        "Real Folder Artist",
+        "a placeholder artist tag is treated as missing and inferred"
+    );
+    assert_ne!(fixed.flags & FLAG_HAS_INFERRED, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inference_is_deterministic_across_scan_and_incremental() {
+    use soul_audio_import::ScanCache;
+
+    let root = inference_fixture("infer_determinism");
+
+    // The one-shot `scan` (ephemeral cache, source_uid 0).
+    let from_scan =
+        soul_audio_index::build::write_index(&soul_audio_import::scan(&root).expect("scan"))
+            .unwrap();
+
+    // The incremental path from a cold cache mints a random source_uid; zero it
+    // so only the metadata is compared.
+    let mut incr =
+        soul_audio_import::scan_incremental(&root, &ScanCache::default(), 8, &mut |_| {})
+            .expect("scan_incremental");
+    incr.input.source_uid = 0;
+    let from_incremental = soul_audio_index::build::write_index(&incr.input).unwrap();
+
+    assert_eq!(
+        from_scan, from_incremental,
+        "inference must bake byte-identically on the one-shot and incremental paths"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
