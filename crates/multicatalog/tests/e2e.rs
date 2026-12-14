@@ -209,19 +209,40 @@ fn scan_bake_aggregate_locate_decode_across_sources() {
     );
 
     // --- cross-source same-album grouping (the bug-fix invariant, on real data) ---
-    // On the Album axis "Test Album" (< "Unknown Album") leads, and its two
-    // cross-source tracks stay grouped: source A's copy, then source B's — not
-    // interleaved with the other album.
+    // On the Album axis the two cross-source "Test Album" tracks stay grouped:
+    // source A's copy, then source B's, adjacent and never split by another album.
+    // The two album-untagged files (chirp.wav, arted.flac) no longer fall back to
+    // "Unknown Album": path inference now fills their album from the folder name
+    // ("Signals" for A, "Misc" for B), and both sort ahead of "Test Album" rather
+    // than after it. That shifts where the "Test Album" pair lands but not its own
+    // grouping, so assert the grouping directly (as the title pair above does)
+    // instead of pinning it to the lead.
     let album_order: Vec<(String, u32)> = (0..multi.order_len(BrowseAxis::Album))
         .map(|i| {
             let id = multi.order(BrowseAxis::Album, i).unwrap();
             (album_title_of(&multi, id), unpack(id).0)
         })
         .collect();
+    let test_album: Vec<(usize, u32)> = album_order
+        .iter()
+        .enumerate()
+        .filter(|(_, (t, _))| t == "Test Album")
+        .map(|(i, (_, s))| (i, *s))
+        .collect();
     assert_eq!(
-        &album_order[0..2],
-        &[("Test Album".to_owned(), 0), ("Test Album".to_owned(), 1),],
-        "both 'Test Album' tracks lead and stay grouped A-then-B"
+        test_album.len(),
+        2,
+        "both sources' 'Test Album' copies present"
+    );
+    assert_eq!(
+        test_album[0].0 + 1,
+        test_album[1].0,
+        "the two 'Test Album' copies stay grouped (adjacent)"
+    );
+    assert_eq!(
+        (test_album[0].1, test_album[1].1),
+        (0, 1),
+        "same-album tiebreak orders source A before source B"
     );
 
     let _ = std::fs::remove_dir_all(&root_a);
