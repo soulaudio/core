@@ -207,8 +207,11 @@ pub(crate) fn is_placeholder(s: &str) -> bool {
         return true;
     }
 
-    // A bare track number used as a title/album, e.g. "07".
-    if lower.chars().all(|c| c.is_ascii_digit()) {
+    // A ZERO-PADDED bare number is a ripper/tagger track-index default ("07",
+    // "01", "003"), not a real name. A bare number WITHOUT a leading zero is kept:
+    // albums and titles are commonly just a number ("23", "33", "1989", "4", "21"),
+    // and rejecting those blanks a legitimately-named album (e.g. Hyukoh's "23").
+    if lower.len() >= 2 && lower.starts_with('0') && lower.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
 
@@ -1121,7 +1124,10 @@ mod tests {
         assert!(is_placeholder("Audio Track 1"));
         assert!(is_placeholder("[untitled]"));
         assert!(is_placeholder("[data track]"));
+        // Zero-padded bare numbers are ripper track-index defaults.
         assert!(is_placeholder("07"));
+        assert!(is_placeholder("01"));
+        assert!(is_placeholder("003"));
     }
 
     #[test]
@@ -1129,6 +1135,13 @@ mod tests {
         assert!(!is_placeholder("Unknown Mortal Orchestra"));
         assert!(!is_placeholder("Untitled 8"));
         assert!(!is_placeholder("My Real Title"));
+        // Bare numbers without a leading zero are real names (Hyukoh's albums
+        // "20"/"22"/"23"/"33", Adele's "21"/"25", Taylor Swift's "1989").
+        assert!(!is_placeholder("23"));
+        assert!(!is_placeholder("33"));
+        assert!(!is_placeholder("21"));
+        assert!(!is_placeholder("1989"));
+        assert!(!is_placeholder("4"));
     }
 
     #[test]

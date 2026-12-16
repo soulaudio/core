@@ -4512,4 +4512,94 @@ mod cover_parity_tests {
         assert_eq!(warm.stats.files_opened, 0);
         assert_eq!(same, rows.len(), "every album picks the legacy cover");
     }
+
+    /// Read-only report over the real library: how much inference fires, how many
+    /// tracks still resolve to Unknown after inference, and which artist spellings
+    /// fold into one entity (the hyukoh/Hyukoh/HYUKOH case). `SOUL_REPORT_OUT`
+    /// receives the text. Not an assertion harness; a see-for-yourself dump.
+    #[test]
+    #[ignore = "reads the real library at E:/audio-library; run with --ignored --nocapture"]
+    fn real_library_inference_and_folding_report() {
+        use std::collections::BTreeMap;
+        let root = PathBuf::from(
+            std::env::var("SOUL_REAL_LIBRARY").unwrap_or_else(|_| "E:/audio-library".into()),
+        );
+        let input = scan(&root).expect("scan the real library");
+        let total = input.tracks.len();
+        let inferred = input
+            .tracks
+            .iter()
+            .filter(|t| t.flags & FLAG_HAS_INFERRED != 0)
+            .count();
+        let name_of = |i: u32| input.artists.get(i as usize).map_or("", String::as_str);
+        let album_of = |i: u32| {
+            input
+                .albums
+                .get(i as usize)
+                .map_or("", |a| a.title.as_str())
+        };
+        let is_unknown_artist = |a: &str| a == "Unknown Artist" || a.is_empty();
+        let is_unknown_album = |a: &str| a == "Unknown Album" || a.is_empty();
+        let unknown_artist_n = input
+            .tracks
+            .iter()
+            .filter(|t| is_unknown_artist(name_of(t.artist)))
+            .count();
+        let unknown_album_n = input
+            .tracks
+            .iter()
+            .filter(|t| is_unknown_album(album_of(t.album)))
+            .count();
+        let mut samples_artist: Vec<String> = Vec::new();
+        let mut samples_album: Vec<String> = Vec::new();
+        for t in &input.tracks {
+            let art = name_of(t.artist);
+            let alb = album_of(t.album);
+            if is_unknown_artist(art) && samples_artist.len() < 40 {
+                samples_artist.push(format!("{} [album={alb}]", t.file_name));
+            }
+            if is_unknown_album(alb) && samples_album.len() < 40 {
+                samples_album.push(format!("{} [artist={art}]", t.file_name));
+            }
+        }
+        let mut by_key: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, key) in input.artists.iter().zip(&input.artist_entity_keys) {
+            by_key.entry(key.as_str()).or_default().push(name.as_str());
+        }
+        let mut report = String::new();
+        report.push_str(&format!(
+            "LIBRARY: tracks={total} inferred={inferred} ({:.2}%)\n",
+            100.0 * inferred as f64 / total.max(1) as f64
+        ));
+        report.push_str(&format!(
+            "UNKNOWN after inference: artist={unknown_artist_n} album={unknown_album_n}\n"
+        ));
+        report.push_str(&format!(
+            "ARTISTS: {} distinct names -> {} entities (folding merged {} variants)\n",
+            input.artists.len(),
+            by_key.len(),
+            input.artists.len().saturating_sub(by_key.len()),
+        ));
+        report.push_str("\n== artist spellings that FOLD into one entity ==\n");
+        for (key, names) in &by_key {
+            let mut u = names.clone();
+            u.sort_unstable();
+            u.dedup();
+            if u.len() > 1 {
+                report.push_str(&format!("  {key}  <-  {u:?}\n"));
+            }
+        }
+        report.push_str("\n== sample tracks still UNKNOWN ARTIST ==\n");
+        for f in &samples_artist {
+            report.push_str(&format!("  {f}\n"));
+        }
+        report.push_str("\n== sample tracks still UNKNOWN ALBUM ==\n");
+        for f in &samples_album {
+            report.push_str(&format!("  {f}\n"));
+        }
+        print!("{report}");
+        if let Ok(out) = std::env::var("SOUL_REPORT_OUT") {
+            std::fs::write(out, &report).unwrap();
+        }
+    }
 }
