@@ -314,6 +314,66 @@ fn split_leading_track(s: &str) -> Option<(u32, LeadingSep, &str)> {
     Some((track, sep, rest))
 }
 
+/// Recognizes the hyphen-joined numeric forms that a BARE `-` (no surrounding
+/// spaces) carries, which [`split_leading_track`] deliberately leaves alone:
+///
+/// - **Disc-track** `D-NN<sep>Title` (the Plex convention, e.g. `1-01 Song` or
+///   `1-01 - Song`): two hyphen-joined numbers before a real title separator
+///   become disc + track.
+/// - **Zero-padded no-space track** `0N-Title` (e.g. `01-Song`): a leading
+///   ZERO-padded number tight against a `-` is a track index. The leading zero
+///   is what tells it apart from a real title like `2-step` / `4-ever`, which a
+///   non-padded `N-Title` is left as.
+///
+/// Returns `None` for anything else (a non-padded bare `N-Title`, no digits, or
+/// no title left), so the caller falls through to the artist/title shapes.
+#[allow(dead_code)]
+fn try_disc_track(s: &str) -> Option<StemParse> {
+    let n1 = s.bytes().take_while(u8::is_ascii_digit).count();
+    if n1 == 0 || n1 > 3 {
+        return None;
+    }
+    let first: u32 = s[..n1].parse().ok()?;
+    let rest = s[n1..].strip_prefix('-')?; // a BARE hyphen, no spaces
+
+    // Disc-track `D-NN<sep>Title`: a second number then a real title separator.
+    let n2 = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=3).contains(&n2) {
+        let after = &rest[n2..];
+        let title_raw = after
+            .strip_prefix(" - ")
+            .or_else(|| after.strip_prefix(' '))
+            .or_else(|| after.strip_prefix('_'));
+        if let Some(title_raw) = title_raw {
+            let title = normalize_field(title_raw.trim());
+            if !title.is_empty() {
+                let track: u32 = rest[..n2].parse().ok()?;
+                return Some(StemParse {
+                    track: Some(track),
+                    disc: Some(first),
+                    artist: None,
+                    title,
+                });
+            }
+        }
+    }
+
+    // Zero-padded no-space track `0N-Title`.
+    if s.as_bytes().first() == Some(&b'0') && first >= 1 {
+        let title = normalize_field(rest.trim());
+        if !title.is_empty() && !is_placeholder(&title) {
+            return Some(StemParse {
+                track: Some(first),
+                disc: None,
+                artist: None,
+                title,
+            });
+        }
+    }
+
+    None
+}
+
 /// Tries the vinyl side forms (shape 5): a side letter `A`..`H` (mapped
 /// `A` = 1, `B` = 2, ...) adjacent to a 1-2 digit track number, as the first
 /// whitespace-delimited token of `s` - `A1 Title`, `A1 - Title`, `1A Title`.
@@ -572,6 +632,13 @@ pub(crate) fn parse_stem(stem: &str) -> StemParse {
                 // shapes below (vinyl, then artist/title on the whole `s`).
             }
         }
+    }
+
+    // Bare-hyphen numeric forms (`1-01 Title`, `01-Title`) that the spaced
+    // separators above do not cover; tried before the artist/title split so a
+    // `D-NN` prefix is not mistaken for an artist name.
+    if let Some(parsed) = try_disc_track(&s) {
+        return parsed;
     }
 
     if let Some(parsed) = try_vinyl(&s) {
@@ -1233,6 +1300,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_stem_disc_track_numeric() {
+        // Plex "D-NN Title": two hyphen-joined numbers = disc + track.
+        let p = parse_stem("1-01 Song");
+        assert_eq!(p.disc, Some(1));
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.title, "Song");
+        assert_eq!(p.artist, None);
+
+        let p2 = parse_stem("2-05 - Another Song");
+        assert_eq!(p2.disc, Some(2));
+        assert_eq!(p2.track, Some(5));
+        assert_eq!(p2.title, "Another Song");
+    }
+
+    #[test]
+    fn parse_stem_zero_padded_no_space_track() {
+        // "0N-Title" (no space around the dash): the zero pad marks a track index.
+        let p = parse_stem("01-Ima");
+        assert_eq!(p.track, Some(1));
+        assert_eq!(p.disc, None);
+        assert_eq!(p.title, "Ima");
+        assert_eq!(p.artist, None);
+    }
+
+    #[test]
+    fn parse_stem_non_padded_no_space_stays_a_title() {
+        // A non-padded bare "N-word" is ambiguous (real titles "2-step",
+        // "10-Song"), so it is left whole rather than guessed as a track.
+        let p = parse_stem("2-step");
+        assert_eq!(p.track, None);
+        assert_eq!(p.title, "2-step");
+
+        let p2 = parse_stem("10-Song");
+        assert_eq!(p2.track, None);
+        assert_eq!(p2.title, "10-Song");
+    }
+
+    #[test]
     fn parse_stem_track_dash_artist_dash_title() {
         let p = parse_stem("03 - Daft Punk - Harder Better");
         assert_eq!(p.track, Some(3));
@@ -1610,5 +1715,103 @@ mod tests {
         // Single-artist album with agreeing album name: album confidence still
         // rises to High, it is just not a compilation.
         assert_eq!(inf[0].confidence.get(FieldMask::ALBUM), Confidence::High);
+    }
+
+    /// A see-for-yourself simulation: run the pure path-inference over a battery
+    /// of real-world layouts and print the resolved fields, so a human can spot a
+    /// case that resolves wrong. Not an assertion harness; run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "simulation dump; run with --ignored --nocapture"]
+    fn simulate_path_inference_across_layouts() {
+        let cases: &[(&str, &str)] = &[
+            ("Artist One/Album One/01 - Track One.flac", "standard"),
+            ("Artist One/Album One/1 - Track One.flac", "no-pad track"),
+            (
+                "Artist One/Album One/01-Track One.flac",
+                "no-space (Edda filename)",
+            ),
+            ("Artist One/Album One/Track One.flac", "no track number"),
+            (
+                "Artist One/Album One/03.flac",
+                "bare number title (placeholder)",
+            ),
+            ("Artist One/23/01 - Track One.flac", "numeric album (kept)"),
+            (
+                "Artist One/07/01 - Track One.flac",
+                "zero-padded album (placeholder)",
+            ),
+            (
+                "Artist One/2019 - Album Two/01 - Track.flac",
+                "leading-year album",
+            ),
+            (
+                "Artist One/Album Three (2020)/01 - Track.flac",
+                "(year) suffix",
+            ),
+            (
+                "Artist One/Album Four [2021]/01 - Track.flac",
+                "[year] suffix",
+            ),
+            (
+                "Various Artists/Comp One (2019)/01 - Artist Two - Track.flac",
+                "VA compilation",
+            ),
+            ("VA/Comp Two/01 - Artist Three - Track.flac", "VA marker"),
+            (
+                "Artist One/Album Five/CD1/01 - Track.flac",
+                "multi-disc CD1",
+            ),
+            (
+                "Artist One/Album Five/Disc 2/01 - Track.flac",
+                "multi-disc Disc 2",
+            ),
+            (
+                "Artist One/Album Six - Disc 1/01 - Track.flac",
+                "disc in folder name (Edda sibling)",
+            ),
+            ("Artist One/Album Seven/1-01 Track.flac", "disc-track 1-01"),
+            ("Artist One/Album Eight/A1 Track.flac", "vinyl side A1"),
+            ("Artist One/Album Eight/B2 - Track.flac", "vinyl side B2"),
+            ("Album Nine/01 - Track.flac", "album-only, no artist folder"),
+            ("Artist Four - Track Ten.flac", "flat single (no folders)"),
+            ("Track Eleven.flac", "bare file at root"),
+            (
+                "Genre/Artist Five/Album Ten/01 - Track.flac",
+                "extra top folder (genre)",
+            ),
+            (
+                "Artist One/Album One/01 - Track [320kbps].flac",
+                "bitrate junk suffix",
+            ),
+            (
+                "Artist One/Album One/01 - Track (www.site.com).flac",
+                "site junk suffix",
+            ),
+            (
+                "Artist Six/Dr. Dre Album/01 - Track.flac",
+                "dot-guard (Dr.)",
+            ),
+        ];
+        let mut report = String::from("== path-inference simulation ==\n");
+        for (path, note) in cases {
+            let inf = infer_from_path(Path::new(path));
+            let f = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".into());
+            let n = |o: Option<i64>| o.map_or("-".to_string(), |v| v.to_string());
+            report.push_str(&format!(
+                "[{note}]\n  {path}\n  -> artist={} | album={} | albumartist={} | title={} | trk={} disc={} yr={}\n",
+                f(&inf.artist),
+                f(&inf.album),
+                f(&inf.album_artist),
+                f(&inf.title),
+                n(inf.track.map(i64::from)),
+                n(inf.disc.map(i64::from)),
+                n(inf.year.map(i64::from)),
+            ));
+        }
+        print!("{report}");
+        if let Ok(out) = std::env::var("SOUL_SIM_OUT") {
+            std::fs::write(out, &report).unwrap();
+        }
     }
 }
