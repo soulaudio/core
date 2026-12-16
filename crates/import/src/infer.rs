@@ -207,8 +207,11 @@ pub(crate) fn is_placeholder(s: &str) -> bool {
         return true;
     }
 
-    // A bare track number used as a title/album, e.g. "07".
-    if lower.chars().all(|c| c.is_ascii_digit()) {
+    // A ZERO-PADDED bare number is a ripper/tagger track-index default ("07",
+    // "01", "003"), not a real name. A bare number WITHOUT a leading zero is kept:
+    // albums and titles are commonly just a number ("23", "33", "1989", "4", "21"),
+    // and rejecting those blanks a legitimately-named album (e.g. Hyukoh's "23").
+    if lower.len() >= 2 && lower.starts_with('0') && lower.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
 
@@ -1121,7 +1124,10 @@ mod tests {
         assert!(is_placeholder("Audio Track 1"));
         assert!(is_placeholder("[untitled]"));
         assert!(is_placeholder("[data track]"));
+        // Zero-padded bare numbers are ripper track-index defaults.
         assert!(is_placeholder("07"));
+        assert!(is_placeholder("01"));
+        assert!(is_placeholder("003"));
     }
 
     #[test]
@@ -1129,6 +1135,13 @@ mod tests {
         assert!(!is_placeholder("Unknown Mortal Orchestra"));
         assert!(!is_placeholder("Untitled 8"));
         assert!(!is_placeholder("My Real Title"));
+        // Bare numbers without a leading zero are real names (Hyukoh's albums
+        // "20"/"22"/"23"/"33", Adele's "21"/"25", Taylor Swift's "1989").
+        assert!(!is_placeholder("23"));
+        assert!(!is_placeholder("33"));
+        assert!(!is_placeholder("21"));
+        assert!(!is_placeholder("1989"));
+        assert!(!is_placeholder("4"));
     }
 
     #[test]
@@ -1597,5 +1610,103 @@ mod tests {
         // Single-artist album with agreeing album name: album confidence still
         // rises to High, it is just not a compilation.
         assert_eq!(inf[0].confidence.get(FieldMask::ALBUM), Confidence::High);
+    }
+
+    /// A see-for-yourself simulation: run the pure path-inference over a battery
+    /// of real-world layouts and print the resolved fields, so a human can spot a
+    /// case that resolves wrong. Not an assertion harness; run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "simulation dump; run with --ignored --nocapture"]
+    fn simulate_path_inference_across_layouts() {
+        let cases: &[(&str, &str)] = &[
+            ("Artist One/Album One/01 - Track One.flac", "standard"),
+            ("Artist One/Album One/1 - Track One.flac", "no-pad track"),
+            (
+                "Artist One/Album One/01-Track One.flac",
+                "no-space (Edda filename)",
+            ),
+            ("Artist One/Album One/Track One.flac", "no track number"),
+            (
+                "Artist One/Album One/03.flac",
+                "bare number title (placeholder)",
+            ),
+            ("Artist One/23/01 - Track One.flac", "numeric album (kept)"),
+            (
+                "Artist One/07/01 - Track One.flac",
+                "zero-padded album (placeholder)",
+            ),
+            (
+                "Artist One/2019 - Album Two/01 - Track.flac",
+                "leading-year album",
+            ),
+            (
+                "Artist One/Album Three (2020)/01 - Track.flac",
+                "(year) suffix",
+            ),
+            (
+                "Artist One/Album Four [2021]/01 - Track.flac",
+                "[year] suffix",
+            ),
+            (
+                "Various Artists/Comp One (2019)/01 - Artist Two - Track.flac",
+                "VA compilation",
+            ),
+            ("VA/Comp Two/01 - Artist Three - Track.flac", "VA marker"),
+            (
+                "Artist One/Album Five/CD1/01 - Track.flac",
+                "multi-disc CD1",
+            ),
+            (
+                "Artist One/Album Five/Disc 2/01 - Track.flac",
+                "multi-disc Disc 2",
+            ),
+            (
+                "Artist One/Album Six - Disc 1/01 - Track.flac",
+                "disc in folder name (Edda sibling)",
+            ),
+            ("Artist One/Album Seven/1-01 Track.flac", "disc-track 1-01"),
+            ("Artist One/Album Eight/A1 Track.flac", "vinyl side A1"),
+            ("Artist One/Album Eight/B2 - Track.flac", "vinyl side B2"),
+            ("Album Nine/01 - Track.flac", "album-only, no artist folder"),
+            ("Artist Four - Track Ten.flac", "flat single (no folders)"),
+            ("Track Eleven.flac", "bare file at root"),
+            (
+                "Genre/Artist Five/Album Ten/01 - Track.flac",
+                "extra top folder (genre)",
+            ),
+            (
+                "Artist One/Album One/01 - Track [320kbps].flac",
+                "bitrate junk suffix",
+            ),
+            (
+                "Artist One/Album One/01 - Track (www.site.com).flac",
+                "site junk suffix",
+            ),
+            (
+                "Artist Six/Dr. Dre Album/01 - Track.flac",
+                "dot-guard (Dr.)",
+            ),
+        ];
+        let mut report = String::from("== path-inference simulation ==\n");
+        for (path, note) in cases {
+            let inf = infer_from_path(Path::new(path));
+            let f = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".into());
+            let n = |o: Option<i64>| o.map_or("-".to_string(), |v| v.to_string());
+            report.push_str(&format!(
+                "[{note}]\n  {path}\n  -> artist={} | album={} | albumartist={} | title={} | trk={} disc={} yr={}\n",
+                f(&inf.artist),
+                f(&inf.album),
+                f(&inf.album_artist),
+                f(&inf.title),
+                n(inf.track.map(i64::from)),
+                n(inf.disc.map(i64::from)),
+                n(inf.year.map(i64::from)),
+            ));
+        }
+        print!("{report}");
+        if let Ok(out) = std::env::var("SOUL_SIM_OUT") {
+            std::fs::write(out, &report).unwrap();
+        }
     }
 }
