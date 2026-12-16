@@ -4597,6 +4597,22 @@ mod cover_parity_tests {
         for f in &samples_album {
             report.push_str(&format!("  {f}\n"));
         }
+        report.push_str("\n== resolved tracks (first 60) ==\n");
+        for t in input.tracks.iter().take(60) {
+            let aa = input
+                .albums
+                .get(t.album as usize)
+                .map_or("", |a| name_of(a.album_artist));
+            report.push_str(&format!(
+                "  artist={} | albumartist={} | album={} | title={} | trk={} disc={}\n",
+                name_of(t.artist),
+                aa,
+                album_of(t.album),
+                t.title,
+                t.track_no,
+                t.disc_no,
+            ));
+        }
         print!("{report}");
         if let Ok(out) = std::env::var("SOUL_REPORT_OUT") {
             std::fs::write(out, &report).unwrap();
