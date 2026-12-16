@@ -1524,7 +1524,11 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// v11 (path inference): `RawTrack` now carries its path-derived `Inferred`
 /// plus a provenance mask, and `extract_raw` fills tag gaps from folder/file
 /// names - a pre-v11 cache has neither, so re-extract to populate them.
-pub const SCAN_CACHE_VERSION: u32 = 11;
+/// v12 (numeric names): `is_placeholder` no longer drops a bare non-zero-padded
+/// number, so an all-digit album/artist name ("23", "1989") now resolves to
+/// itself instead of "Unknown"; a pre-v12 cache holds the old "Unknown"
+/// extraction for those files, so re-extract to pick up the real name.
+pub const SCAN_CACHE_VERSION: u32 = 12;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity
