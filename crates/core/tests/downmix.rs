@@ -4,6 +4,13 @@
 //! counts (4/5/7) fold only when the decoder reports a channel mask, and stay rejected
 //! without one. Constant per-channel values make the exact coefficient arithmetic
 //! checkable.
+//!
+//! Not under `embedded-profile`: that profile is stereo-only
+//! (`channels::MAX_CHANNELS = 2`) and declines multichannel sources rather than
+//! downmixing them (soulaudio/listener#114), so there is no fold to check there —
+//! `Deck::channel_map` returns `ChannelMismatch`. Matches the already-gated
+//! `alac_multichannel`/`wavpack_multichannel` suites.
+#![cfg(not(feature = "embedded-profile"))]
 
 use soul_audio_core::{
     AnyDecoder, Deck, DecodeError, Decoder, Progress, Quality, SampleFormat, SeekableDecoder, Sink,

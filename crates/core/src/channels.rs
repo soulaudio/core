@@ -340,7 +340,13 @@ pub fn downmix_to_stereo_coeffs(layout: &ChannelLayout) -> Option<[(f32, f32); M
     Some(coeffs)
 }
 
-#[cfg(test)]
+// These tests exercise 3–8 channel layouts + stereo downmix. Under
+// `embedded-profile` the pipeline is stereo-only (`MAX_CHANNELS = 2`, multichannel
+// files are declined — soulaudio/listener#114), so the downmix tables shrink to
+// `[_; 2]` and the multichannel assertions below index out of bounds at compile
+// time. Gate the whole module off that profile: the behaviour it covers only
+// exists on desktop/default features.
+#[cfg(all(test, not(feature = "embedded-profile")))]
 mod tests {
     use super::*;
     const C: f32 = core::f32::consts::FRAC_1_SQRT_2;

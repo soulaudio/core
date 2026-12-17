@@ -2888,11 +2888,17 @@ mod tests {
         deck.set_volume(1.0);
         assert!(deck.decode_info().unwrap().bit_perfect(), "back to unity");
 
-        // Channel mapping: a 5.1 source folded to the stereo device, and a mono
-        // source upmixed to it.
-        let mut deck = bp_deck(44_100, 2, INT24, true, false);
-        deck.load(bp_track(24, 44_100, 6)).unwrap();
-        assert!(!deck.decode_info().unwrap().bit_perfect(), "downmixed");
+        // Channel mapping: a 5.1 source folded to the stereo device (desktop only —
+        // the `embedded-profile` build declines multichannel rather than downmixing
+        // it, soulaudio/listener#114, so `load` of a 6-ch source returns
+        // `ChannelMismatch` there), plus a mono source upmixed to it (works
+        // everywhere).
+        #[cfg(not(feature = "embedded-profile"))]
+        {
+            let mut deck = bp_deck(44_100, 2, INT24, true, false);
+            deck.load(bp_track(24, 44_100, 6)).unwrap();
+            assert!(!deck.decode_info().unwrap().bit_perfect(), "downmixed");
+        }
         let mut deck = bp_deck(44_100, 2, INT24, true, false);
         deck.load(bp_track(24, 44_100, 1)).unwrap();
         assert!(!deck.decode_info().unwrap().bit_perfect(), "mono upmix");
