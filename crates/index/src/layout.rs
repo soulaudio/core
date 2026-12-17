@@ -15,6 +15,12 @@ pub const FORMAT_V10: u16 = 10;
 /// new section, so a v10 index is append-compatible but still rejected on
 /// version (its missing confidence forces a re-bake).
 pub const FORMAT_V11: u16 = 11;
+/// The format version this layout describes: v12 adds the optional per-track
+/// `TRACK_COMPOSER` and `TRACK_COMMENT` string sections over v11. The only
+/// layout change from v11 is those sections, so a v11 index is
+/// append-compatible but still rejected on version (its missing composer /
+/// comment forces a re-bake).
+pub const FORMAT_V12: u16 = 12;
 /// Fixed header size.
 pub const HEADER_SIZE: usize = 64;
 /// Size of one section-directory entry.
@@ -80,6 +86,16 @@ pub mod tag {
     /// `TRACK_PROVENANCE`: a field's confidence is meaningful only where its
     /// provenance bit is set.
     pub const TRACK_CONFIDENCE: u16 = 0x0033;
+    /// Per-track composer, a 5-byte `StrRef` into the string heap. Dense (one row
+    /// per track, in TrackId order); optional, present only when at least one
+    /// track carries a composer. An older index omits it and the reader resolves
+    /// an empty composer.
+    pub const TRACK_COMPOSER: u16 = 0x0034;
+    /// Per-track free-text comment, a 5-byte `StrRef` into the string heap.
+    /// Dense (one row per track, in TrackId order); optional, present only when
+    /// at least one track carries a comment. An older index omits it and the
+    /// reader resolves an empty comment.
+    pub const TRACK_COMMENT: u16 = 0x0035;
     /// Reserved for a future incremental segment; never written or read in v9.
     pub const DELTA: u16 = 0x00F0;
 }
@@ -205,7 +221,7 @@ impl Header {
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut b = [0u8; HEADER_SIZE];
         b[0..4].copy_from_slice(&MAGIC);
-        b[4..6].copy_from_slice(&FORMAT_V11.to_le_bytes());
+        b[4..6].copy_from_slice(&FORMAT_V12.to_le_bytes());
         b[6..8].copy_from_slice(&self.flags.to_le_bytes());
         b[8] = self.id_width;
         b[9] = self.off_width;
@@ -229,13 +245,13 @@ impl Header {
     }
 
     /// `Err(Some(v))`: a `.soulidx` of another version; `Err(None)`: not a
-    /// readable v11 header (wrong magic, or a width this reader does not support).
+    /// readable v12 header (wrong magic, or a width this reader does not support).
     pub fn decode(b: &[u8; HEADER_SIZE]) -> Result<Header, Option<u16>> {
         if b[0..4] != MAGIC {
             return Err(None);
         }
         let version = le_u16(b, 4);
-        if version != FORMAT_V11 {
+        if version != FORMAT_V12 {
             return Err(Some(version));
         }
         let h = Header {
@@ -656,16 +672,16 @@ mod tests {
         };
         let b = h.encode();
         assert_eq!(&b[..4], b"SIDX");
-        assert_eq!(u16::from_le_bytes([b[4], b[5]]), 11);
+        assert_eq!(u16::from_le_bytes([b[4], b[5]]), 12);
         assert_eq!(Header::decode(&b), Ok(h));
-        // Any other version (the just-superseded v10 included) is rejected.
-        for prior in [8u8, 9, 10] {
+        // Any other version (the just-superseded v11 included) is rejected.
+        for prior in [8u8, 9, 10, 11] {
             let mut old = b;
             old[4] = prior;
             assert_eq!(Header::decode(&old), Err(Some(u16::from(prior))));
         }
         let mut bad = b;
-        bad[8] = 4; // reserved 4-byte id width: not readable in v11
+        bad[8] = 4; // reserved 4-byte id width: not readable in v12
         assert_eq!(Header::decode(&bad), Err(None));
         let mut magic = b;
         magic[0] = b'X';

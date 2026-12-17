@@ -457,6 +457,10 @@ pub(crate) struct Plan<'a> {
     /// input carried no keys (then the `ARTIST_ENTITY_KEYS` section is omitted).
     artist_entity_keys: Vec<Ref>,
     genre_names: Vec<Ref>,
+    /// Per-track composer / comment `StrRef`, in TrackId order; present in the
+    /// directory (and so written) only when at least one track carries the field.
+    composers: Vec<Ref>,
+    comments: Vec<Ref>,
     leaves: Vec<Ref>,
     album_first: Vec<u32>,
     album_len: Vec<u32>,
@@ -528,6 +532,20 @@ impl<'a> Plan<'a> {
         for &i in &o.aat {
             titles.push(heap.add(&input.tracks[i as usize].title)?);
         }
+        // Per-track composer / comment, in the same record order, interned into
+        // the heap (an empty value is always `(0, 0)` and costs no heap bytes).
+        // Emitted as optional dense StrRef sections, dropped when no track carries
+        // the field. Composer dedups (low cardinality); comment is ~unique.
+        let mut composers = Vec::with_capacity(n);
+        let mut comments = Vec::with_capacity(n);
+        for &i in &o.aat {
+            composers.push(heap.add_shared(&input.tracks[i as usize].composer)?);
+            comments.push(heap.add(&input.tracks[i as usize].comment)?);
+        }
+        // A non-empty StrRef has a non-zero length byte (255 = the long-string
+        // escape, also non-empty); an all-empty library drops the whole section.
+        let has_composer = composers.iter().any(|&(_, l)| l != 0);
+        let has_comment = comments.iter().any(|&(_, l)| l != 0);
         let album_titles = input
             .albums
             .iter()
@@ -909,6 +927,14 @@ impl<'a> Plan<'a> {
                 artist_entity_keys.len() as u64 * ARTIST_ENTITY_KEY_ROW as u64,
             ));
         }
+        // Per-track composer / comment: a dense 5-byte StrRef per track, each
+        // present only when at least one track carries that field.
+        if has_composer {
+            secs.push((tag::TRACK_COMPOSER, composers.len() as u64 * 5));
+        }
+        if has_comment {
+            secs.push((tag::TRACK_COMMENT, comments.len() as u64 * 5));
+        }
         let mut off = (HEADER_SIZE + secs.len() * DIR_ENTRY_SIZE) as u64;
         let mut dir = Vec::with_capacity(secs.len());
         for (tag, len) in secs {
@@ -938,6 +964,8 @@ impl<'a> Plan<'a> {
             artist_sorts,
             artist_entity_keys,
             genre_names,
+            composers,
+            comments,
             leaves,
             album_first,
             album_len,
@@ -1119,6 +1147,20 @@ impl<'a> Plan<'a> {
                 tag::TRACK_CONFIDENCE => {
                     for &c in &self.track_confidence {
                         out.write_all(&c.to_le_bytes())?;
+                    }
+                }
+                tag::TRACK_COMPOSER => {
+                    for &(off, l) in &self.composers {
+                        let mut r = [0u8; 5];
+                        put_str5(&mut r, off, l);
+                        out.write_all(&r)?;
+                    }
+                }
+                tag::TRACK_COMMENT => {
+                    for &(off, l) in &self.comments {
+                        let mut r = [0u8; 5];
+                        put_str5(&mut r, off, l);
+                        out.write_all(&r)?;
                     }
                 }
                 _ => unreachable!("only planned sections are in the directory"),

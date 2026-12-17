@@ -385,6 +385,15 @@ pub struct TrackRec {
     ///
     /// [`provenance`]: Self::provenance
     pub confidence: u16,
+    /// Composer credit, a heap string (resolve via [`Catalog::resolve_str`]).
+    /// Empty (`StrRef::default()`) when the file carries no composer tag, or
+    /// when read from an index baked before the optional `TRACK_COMPOSER`
+    /// section existed. Multi-value composers are joined with `"; "` at scan.
+    pub composer: StrRef,
+    /// Free-text comment, a heap string (resolve via [`Catalog::resolve_str`]).
+    /// Empty when the file carries no comment tag, or when read from an index
+    /// baked before the optional `TRACK_COMMENT` section existed.
+    pub comment: StrRef,
 }
 
 /// Tier-1 folder record. `name` is the folder's **leaf** name; the full

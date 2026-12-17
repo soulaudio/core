@@ -2,12 +2,13 @@
 //! desktop browse) and, behind `build`, a std **baker** (desktop).
 //!
 //! # Versioning
-//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (11) reads
+//! Exact-version: any `format_version` other than [`FORMAT_VERSION`] (12) reads
 //! as an empty catalog; [`IndexReader::is_current`] tells a stale index from an
-//! empty library. Within v11, new **optional sections** may be added (unknown
-//! section tags are skipped); any other layout change bumps the version. v11
-//! added the optional per-track `TRACK_CONFIDENCE` section over v10 (which had
-//! added `TRACK_PROVENANCE` over v9).
+//! empty library. Within v12, new **optional sections** may be added (unknown
+//! section tags are skipped); any other layout change bumps the version. v12
+//! added the optional per-track `TRACK_COMPOSER` and `TRACK_COMMENT` string
+//! sections over v11 (which had added `TRACK_CONFIDENCE` over v10, and v10
+//! `TRACK_PROVENANCE` over v9).
 //!
 //! # Identity
 //! A `TrackId` is the record's position in ArtistAlbumTrack order — dense,
@@ -75,6 +76,10 @@
 //!            (soul-audio-import ConfidenceMask: 2 bits/field, None/Low/Med/High, same field bits
 //!            as TRACK_PROVENANCE); present iff any track's mask ≠ 0, meaningful only where the
 //!            matching provenance bit is set
+//! TRACK_COMPOSER (opt, v12) track_count × 5-byte StrRef (TrackId order): per-track composer
+//!            string; present iff any track carries a composer
+//! TRACK_COMMENT (opt, v12) track_count × 5-byte StrRef (TrackId order): per-track free-text
+//!            comment; present iff any track carries a comment
 //! STRING HEAP last; track titles first, in record order
 //! ```
 //! A track's file is `root / folder_path(folder) / file_name(id)`; the name is
@@ -108,7 +113,7 @@ pub use layout::MAGIC;
 pub use reader::{IndexReader, MAX_FOLDER_DEPTH, MAX_LOCATOR_NAME};
 
 /// The format version this crate reads and writes.
-pub const FORMAT_VERSION: u16 = layout::FORMAT_V11;
+pub const FORMAT_VERSION: u16 = layout::FORMAT_V12;
 
 /// Normalize one path byte for locator-key matching: `\` folds to `/` and ASCII
 /// `A..=Z` lower-cases (non-ASCII bytes pass through). Matches

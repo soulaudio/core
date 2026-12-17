@@ -47,6 +47,8 @@ fn dump_one(
                 println!("title:   {:?}", tags.title);
                 println!("artist:  {:?}", tags.artist);
                 println!("album:   {:?}", tags.album);
+                println!("composer:{:?}", tags.composer);
+                println!("comment: {:?}", tags.comment);
                 println!("facts:   {facts:?}");
                 println!("pictures: {}", tags.pictures.len());
             }

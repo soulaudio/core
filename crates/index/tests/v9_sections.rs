@@ -170,6 +170,39 @@ fn track_confidence_round_trips_and_is_optional() {
 }
 
 #[test]
+fn track_composer_and_comment_round_trip_and_are_optional() {
+    // Record (ArtistAlbumTrack) order: album One (A, C) then Two (B), so baked
+    // TrackIds are 0 = "A" (tracks[1]), 1 = "C" (tracks[2]), 2 = "B" (tracks[0]).
+    let mut i = base();
+    i.tracks[1].composer = "John Coltrane; Lee Morgan".into(); // -> TrackId 0
+    i.tracks[0].comment = "Ripped from vinyl, 2019".into(); // -> TrackId 2
+    let r = bake(&i);
+    assert!(r.section_len(tag::TRACK_COMPOSER).is_some());
+    assert!(r.section_len(tag::TRACK_COMMENT).is_some());
+    assert_eq!(
+        s(&r, r.track(0).unwrap().composer),
+        "John Coltrane; Lee Morgan"
+    );
+    assert_eq!(s(&r, r.track(1).unwrap().composer), "");
+    assert_eq!(s(&r, r.track(2).unwrap().composer), "");
+    assert_eq!(s(&r, r.track(0).unwrap().comment), "");
+    assert_eq!(
+        s(&r, r.track(2).unwrap().comment),
+        "Ripped from vinyl, 2019"
+    );
+
+    // Absent: a catalog with no composer / comment omits both sections, yet every
+    // track reads back an empty StrRef (len 0).
+    let r2 = bake(&base());
+    assert_eq!(r2.section_len(tag::TRACK_COMPOSER), None);
+    assert_eq!(r2.section_len(tag::TRACK_COMMENT), None);
+    for id in 0..r2.track_count() {
+        assert_eq!(r2.track(id).unwrap().composer.len, 0, "composer {id}");
+        assert_eq!(r2.track(id).unwrap().comment.len, 0, "comment {id}");
+    }
+}
+
+#[test]
 fn absent_features_cost_no_sections() {
     let mut i = base();
     for t in &mut i.tracks {
@@ -189,6 +222,8 @@ fn absent_features_cost_no_sections() {
         tag::JOURNAL,
         tag::TRACK_PROVENANCE,
         tag::TRACK_CONFIDENCE,
+        tag::TRACK_COMPOSER,
+        tag::TRACK_COMMENT,
     ] {
         assert_eq!(r.section_len(t), None, "tag {t:#06x}");
     }
