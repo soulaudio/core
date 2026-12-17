@@ -10,7 +10,19 @@
 //! to its speaker independently of position.
 
 /// The widest channel count the deck's scratch buffers are sized for.
+///
+/// `embedded-profile` caps this to **2**: the Soul Audio Listener DAP is a
+/// stereo device and declines multichannel files (the companion import app
+/// downmixes/transcodes them to stereo) — see soulaudio/listener#114. This is
+/// the dominant AXI-SRAM lever: it sizes `Deck`'s `in_buf` (`IN_FIFO×MAX_CH×4` =
+/// 80 KiB at 8), `rs_buf`/`out_buf`/`dsp_buf`, and the downmix tables, so capping
+/// to 2 reclaims ~78 KiB. `Deck::channel_map` then returns `ChannelMismatch` for
+/// any source wider than stereo (graceful decline, not a crash). Desktop/default
+/// keeps 8 for the full ITU-R BS.775 multichannel→stereo downmix the import app uses.
+#[cfg(not(feature = "embedded-profile"))]
 pub const MAX_CHANNELS: usize = 8;
+#[cfg(feature = "embedded-profile")]
+pub const MAX_CHANNELS: usize = 2;
 
 /// WAVEFORMATEXTENSIBLE speaker-position bits.
 pub mod speaker {
