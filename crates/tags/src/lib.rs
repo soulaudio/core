@@ -94,6 +94,9 @@ pub enum Field {
     /// audiophile-canonical "year" prefers this, falling back to `Date`.
     OriginalDate,
     Genre,
+    /// Free-text comment: Vorbis `COMMENT`, ID3 `COMM` (its language + descriptor
+    /// are skipped, only the text surfaces), MP4 `©cmt`. A single value (first wins).
+    Comment,
     /// Composer credit (writing role): Vorbis `COMPOSER`, ID3 `TCOM`, MP4 `©wrt`. Multi-value.
     Composer,
     /// Producer credit (production role): Vorbis `PRODUCER`, ID3 `TXXX:PRODUCER` /

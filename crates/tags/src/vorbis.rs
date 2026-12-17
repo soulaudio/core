@@ -51,6 +51,8 @@ pub fn map_vorbis_key(key: &str) -> Option<Field> {
         Some(Field::OriginalDate)
     } else if key.eq_ignore_ascii_case("GENRE") {
         Some(Field::Genre)
+    } else if key.eq_ignore_ascii_case("COMMENT") {
+        Some(Field::Comment)
     } else if key.eq_ignore_ascii_case("COMPOSER") {
         Some(Field::Composer)
     } else if key.eq_ignore_ascii_case("PRODUCER") {

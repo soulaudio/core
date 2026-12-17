@@ -50,6 +50,12 @@ pub struct TrackInput {
     /// tag (or the whole mask when nothing was inferred). Emitted into the
     /// optional `TRACK_CONFIDENCE` section, which pairs with `provenance`.
     pub confidence: u16,
+    /// Composer credit (multi-value joined with `"; "`), empty when untagged.
+    /// Emitted into the optional `TRACK_COMPOSER` string section.
+    pub composer: String,
+    /// Free-text comment, empty when untagged. Emitted into the optional
+    /// `TRACK_COMMENT` string section.
+    pub comment: String,
     /// MusicBrainz recording id (text), empty when untagged.
     pub mbid: String,
     /// Disc subtitle; the first non-empty one per (album, disc) is baked.

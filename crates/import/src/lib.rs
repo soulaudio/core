@@ -590,6 +590,15 @@ pub struct RawTrack {
     /// the primary). More than one when the genre tag split on `; / ,`.
     #[cfg_attr(feature = "serde", serde(default))]
     genre_list: Vec<String>,
+    /// The track's composer tag (multi-value joined with `"; "`), empty when
+    /// untagged. A display/edit string; the credit roles carry the structured
+    /// form. `#[serde(default)]`: additive, an older cache loads as empty.
+    #[cfg_attr(feature = "serde", serde(default))]
+    composer: String,
+    /// The track's free-text comment tag, empty when untagged. `#[serde(default)]`
+    /// for the same cache-compatibility reason.
+    #[cfg_attr(feature = "serde", serde(default))]
+    comment: String,
     /// The track's compilation flag (`TCMP`/`COMPILATION`/`cpil`). The album is
     /// a compilation if ANY of its tracks carries this (or its album-artist is
     /// "Various Artists").
@@ -878,6 +887,15 @@ fn extract_raw(path: &Path, root: &Path) -> RawTrack {
         track_credits,
         album_credits,
         genre_list,
+        // The composer display string joins the multi-value COMPOSER list with
+        // the editor's "; " separator; the comment is the raw tag, trimmed.
+        composer: tags.composers.join("; "),
+        comment: tags
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned(),
         compilation: tags.compilation,
         inferred,
         provenance,
@@ -1256,6 +1274,8 @@ fn build_catalog(raw: &[RawTrack], root: &Path) -> (CatalogInput, AlbumDirs) {
             channels: r.channels,
             file_name: r.file_name.clone(),
             mbid: r.mbid.clone(),
+            composer: r.composer.clone(),
+            comment: r.comment.clone(),
             disc_subtitle,
             flags,
             provenance: res.provenance.bits(),
@@ -1528,7 +1548,10 @@ fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
 /// number, so an all-digit album/artist name ("23", "1989") now resolves to
 /// itself instead of "Unknown"; a pre-v12 cache holds the old "Unknown"
 /// extraction for those files, so re-extract to pick up the real name.
-pub const SCAN_CACHE_VERSION: u32 = 12;
+/// v13 (composer / comment): `RawTrack` gained `composer` and `comment` strings
+/// (the .soulidx v12 `TRACK_COMPOSER` / `TRACK_COMMENT` sections); a pre-v13
+/// cache captured neither, so re-extract to read them from the files' tags.
+pub const SCAN_CACHE_VERSION: u32 = 13;
 
 /// Version of the persisted [`Identity`] (the header of
 /// [`Identity::encode`]'s bytes). Bump only for a change to the identity

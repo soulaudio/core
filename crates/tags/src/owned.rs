@@ -55,6 +55,8 @@ pub struct Tags {
     /// from `date` (the reissue/release date); the importer prefers it.
     pub original_date: Option<String>,
     pub genre: Option<String>,
+    /// Free-text comment tag, if present (first value wins).
+    pub comment: Option<String>,
     pub composer: Option<String>,
     /// Every COMPOSER value in order (multi-value / repeated tag), for writing credits.
     pub composers: Vec<String>,
@@ -188,6 +190,9 @@ impl TagSink for OwnedTags {
             }
             Field::Genre => {
                 self.tags.genre.get_or_insert_with(|| value.into());
+            }
+            Field::Comment => {
+                self.tags.comment.get_or_insert_with(|| value.into());
             }
             Field::Composer => {
                 self.tags.composer.get_or_insert_with(|| value.into());
@@ -583,6 +588,27 @@ mod tests {
         assert_eq!(tags.artist.as_deref(), Some("Eric Clapton"));
         assert_eq!(tags.artist_sort.as_deref(), Some("Clapton, Eric"));
         assert_eq!(tags.album_artist_sort.as_deref(), Some("Clapton, Eric"));
+    }
+
+    #[test]
+    fn read_owned_reads_the_comment_vorbis_comment() {
+        let bytes = flac_fixture(&[
+            "TITLE=Blue Train",
+            "COMMENT=Ripped from vinyl, 2019",
+            "COMPOSER=John Coltrane",
+        ]);
+        let mut src = SliceSource::new(&bytes);
+        let (tags, _facts) = read_owned(&mut src).unwrap();
+        assert_eq!(tags.comment.as_deref(), Some("Ripped from vinyl, 2019"));
+        assert_eq!(tags.composer.as_deref(), Some("John Coltrane"));
+    }
+
+    #[test]
+    fn read_owned_has_no_comment_when_untagged() {
+        let bytes = flac_fixture(&["TITLE=X"]);
+        let mut src = SliceSource::new(&bytes);
+        let (tags, _facts) = read_owned(&mut src).unwrap();
+        assert_eq!(tags.comment, None);
     }
 
     #[test]

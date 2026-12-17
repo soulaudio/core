@@ -64,6 +64,8 @@ struct Sections {
     artist_entity_keys: Sec,
     track_provenance: Sec,
     track_confidence: Sec,
+    track_composer: Sec,
+    track_comment: Sec,
 }
 
 impl Sections {
@@ -105,6 +107,8 @@ impl Sections {
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys = s,
             tag::TRACK_PROVENANCE => self.track_provenance = s,
             tag::TRACK_CONFIDENCE => self.track_confidence = s,
+            tag::TRACK_COMPOSER => self.track_composer = s,
+            tag::TRACK_COMMENT => self.track_comment = s,
             _ => {} // unknown or not-yet-read optional section: skipped
         }
     }
@@ -143,6 +147,8 @@ impl Sections {
             tag::ARTIST_ENTITY_KEYS => self.artist_entity_keys,
             tag::TRACK_PROVENANCE => self.track_provenance,
             tag::TRACK_CONFIDENCE => self.track_confidence,
+            tag::TRACK_COMPOSER => self.track_composer,
+            tag::TRACK_COMMENT => self.track_comment,
             _ => return None,
         };
         s.present().then_some(s)
@@ -304,6 +310,15 @@ fn optional_sections(sec: &mut Sections, h: &Header) {
         sec.track_confidence,
         exact(sec.track_confidence, h.track_count, 2),
     );
+    // Dense per-track composer / comment: exactly one 5-byte StrRef per track.
+    sec.track_composer = keep(
+        sec.track_composer,
+        exact(sec.track_composer, h.track_count, 5),
+    );
+    sec.track_comment = keep(
+        sec.track_comment,
+        exact(sec.track_comment, h.track_count, 5),
+    );
 }
 
 fn read_exact_at<S: SeekSource>(
@@ -349,7 +364,7 @@ impl<S: SeekSource> IndexReader<S> {
         r.h = h;
         r.sec = sec;
         r.w = usize::from(h.id_width);
-        r.version = Some(FORMAT_V11);
+        r.version = Some(FORMAT_V12);
         r
     }
 
@@ -365,7 +380,7 @@ impl<S: SeekSource> IndexReader<S> {
     /// the (empty) catalog is a stale, missing or corrupt index, not an empty
     /// library.
     pub fn is_current(&self) -> bool {
-        self.version == Some(FORMAT_V11)
+        self.version == Some(FORMAT_V12)
     }
 
     /// Consume the reader, returning the source.
@@ -633,6 +648,31 @@ impl<S: SeekSource> IndexReader<S> {
         }
     }
 
+    /// The per-track composer string ref of track `id`, read from the optional
+    /// dense `TRACK_COMPOSER` section. An absent section (no track carries a
+    /// composer, or an index baked before v12) or an out-of-range id reads back
+    /// an empty `StrRef`, the pre-section default.
+    fn track_composer(&self, id: TrackId) -> StrRef {
+        let mut b = [0u8; 5];
+        if self.row(self.sec.track_composer, id, 5, &mut b).is_ok() {
+            self.str_ref(&b).unwrap_or_default()
+        } else {
+            StrRef::default()
+        }
+    }
+
+    /// The per-track comment string ref of track `id`, read from the optional
+    /// dense `TRACK_COMMENT` section. Absent / out-of-range reads back an empty
+    /// `StrRef` (see [`track_composer`](Self::track_composer)).
+    fn track_comment(&self, id: TrackId) -> StrRef {
+        let mut b = [0u8; 5];
+        if self.row(self.sec.track_comment, id, 5, &mut b).is_ok() {
+            self.str_ref(&b).unwrap_or_default()
+        } else {
+            StrRef::default()
+        }
+    }
+
     /// `(album, flags)` of track `id` (one track-row read, no rate lookup).
     fn track_album_flags(&self, id: TrackId) -> Result<(AlbumId, u8), CatalogError> {
         let (w, c) = (self.w, track_cols(self.w));
@@ -896,6 +936,8 @@ impl<S: SeekSource> Catalog for IndexReader<S> {
             flags: r[c.flags],
             provenance: self.track_provenance(id),
             confidence: self.track_confidence(id),
+            composer: self.track_composer(id),
+            comment: self.track_comment(id),
         })
     }
 

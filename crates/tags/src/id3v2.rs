@@ -670,6 +670,35 @@ fn handle_uslt<S: embedded_io::Read>(
     Ok(())
 }
 
+/// `COMM` (comment): same layout as [`USLT`](handle_uslt), i.e. `encoding ·
+/// language(3) · short-description (NUL-terminated, in that encoding) · comment
+/// text`. The language and short description are skipped; only the comment text
+/// is surfaced, under [`Field::Comment`]. (iTunes' `iTunNORM`/`iTunSMPB` live in
+/// their own descriptor, but they ride a separate `COMM` with a non-empty
+/// description we discard along with the rest of the descriptor; the first plain
+/// COMMENT wins at the owned-sink layer via `get_or_insert_with`.)
+fn handle_comm<S: embedded_io::Read>(
+    src: &mut S,
+    raw_len: usize,
+    scratch: &mut [u8],
+    sink: &mut impl TagSink,
+) -> Result<(), TagError> {
+    // Need at least the encoding byte + 3-byte language to be a valid COMM.
+    if raw_len < 4 {
+        return Ok(());
+    }
+    let mut enc = [0u8; 1];
+    read_exact(src, &mut enc)?;
+    let mut lang = [0u8; 3];
+    read_exact(src, &mut lang)?; // ISO-639-2 language code, not modeled (skipped)
+    let mut budget = raw_len - 4;
+    let desc_consumed = skip_encoded_string(src, enc[0], budget)?;
+    budget -= desc_consumed;
+    let text = decode_text(src, enc[0], budget, scratch)?;
+    sink.text(Some(Field::Comment), "COMM", text);
+    Ok(())
+}
+
 fn handle_frame<S: SeekSource>(
     src: &mut S,
     ver_major: u8,
@@ -683,6 +712,7 @@ fn handle_frame<S: SeekSource>(
         "UFID" | "UFI" => handle_ufid(src, raw_len, scratch, sink),
         "RVA2" => handle_rva2(src, raw_len, scratch, sink),
         "USLT" => handle_uslt(src, raw_len, scratch, sink),
+        "COMM" | "COM" => handle_comm(src, raw_len, scratch, sink),
         "TRCK" | "TRK" => handle_num_total(src, raw_len, id, Field::TrackNumber, scratch, sink),
         "TPOS" | "TPA" => handle_num_total(src, raw_len, id, Field::DiscNumber, scratch, sink),
         "APIC" | "PIC" => handle_apic(src, ver_major, raw_len, sink),
@@ -1486,6 +1516,41 @@ mod tests {
                 .iter()
                 .any(|(f, k, v)| f.is_none() && k == "USLT" && v == "just words"),
             "descriptor skipped, text surfaced: {:?}",
+            c.fields
+        );
+    }
+
+    #[test]
+    fn id3v2_comm_surfaces_comment_text_to_the_sink() {
+        // COMM shares USLT's layout: encoding + 3-byte language + NUL-terminated
+        // short description + text. The language and description are skipped; the
+        // text surfaces under Field::Comment.
+        let tag = id3v23(&[comm_frame(b"eng", "", "Ripped from vinyl")]);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_id3v2(&mut SliceSource::new(&tag), &mut scratch, &mut c).unwrap();
+        assert!(
+            c.fields.iter().any(|(f, k, v)| *f == Some(Field::Comment)
+                && k == "COMM"
+                && v == "Ripped from vinyl"),
+            "COMM -> (Comment, \"COMM\", text): {:?}",
+            c.fields
+        );
+    }
+
+    #[test]
+    fn id3v2_comm_skips_a_non_empty_description() {
+        // iTunes writes a described COMM (e.g. "iTunNORM"); the description is
+        // skipped so only the comment text itself surfaces.
+        let tag = id3v23(&[comm_frame(b"eng", "iTunNORM", "loudness blob")]);
+        let mut scratch = [0u8; 256];
+        let mut c = Collect::default();
+        read_id3v2(&mut SliceSource::new(&tag), &mut scratch, &mut c).unwrap();
+        assert!(
+            c.fields
+                .iter()
+                .any(|(f, _k, v)| *f == Some(Field::Comment) && v == "loudness blob"),
+            "description skipped, text surfaced: {:?}",
             c.fields
         );
     }

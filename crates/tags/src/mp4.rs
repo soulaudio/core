@@ -59,6 +59,7 @@ const TRKN: [u8; 4] = *b"trkn";
 const DISK: [u8; 4] = *b"disk";
 const DAY: [u8; 4] = [0xA9, b'd', b'a', b'y']; // ©day
 const GEN: [u8; 4] = [0xA9, b'g', b'e', b'n']; // ©gen
+const CMT: [u8; 4] = [0xA9, b'c', b'm', b't']; // ©cmt (free-text comment)
 const COVR: [u8; 4] = *b"covr";
 const WRT: [u8; 4] = [0xA9, b'w', b'r', b't']; // ©wrt
 const SOAR: [u8; 4] = *b"soar"; // sort artist
@@ -147,6 +148,7 @@ fn field_for_key(key: [u8; 4]) -> Option<Field> {
         SOAA => Some(Field::AlbumArtistSort),
         DAY => Some(Field::Date),
         GEN => Some(Field::Genre),
+        CMT => Some(Field::Comment),
         WRT => Some(Field::Composer),
         _ => None,
     }
@@ -164,6 +166,7 @@ fn raw_key_str(key: [u8; 4]) -> &'static str {
         AART => "aART",
         DAY => "©day",
         GEN => "©gen",
+        CMT => "©cmt",
         WRT => "©wrt",
         LYR => "©lyr",
         TRKN => "trkn",
