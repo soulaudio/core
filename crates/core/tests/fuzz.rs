@@ -544,6 +544,12 @@ fn minimal_caf_with_chan(form: u8) -> Vec<u8> {
 /// The generated `chan` seeds must be **valid CAFs that actually carry a
 /// layout** — a seed the decoder rejects would leave the parser the mutations
 /// are meant to reach almost uncovered, and nothing else here would notice.
+///
+/// Not under `embedded-profile`: the seeds are 5.1, and that profile is
+/// stereo-only (`channels::MAX_CHANNELS = 2`, soulaudio/listener#114), so a
+/// 6-channel layout parses to `None` there. The `chan`-mutation fuzz cases below
+/// still run (they only assert the decoder doesn't crash, which holds regardless).
+#[cfg(not(feature = "embedded-profile"))]
 #[test]
 fn the_generated_caf_chan_seeds_are_valid_and_carry_a_layout() {
     use soul_audio_core::channels::{ChannelLayout, speaker::*};

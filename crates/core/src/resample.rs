@@ -21,7 +21,22 @@
 //! (the group delay); that look-ahead is a one-time startup latency, so
 //! steady-state input demand is ≈ `output_frames × in/out`.
 
+/// Max channels the resampler reserves per-channel history for
+/// (`hist: [[f32; MAX_HISTORY]; MAX_CHANNELS]`, resident in `Deck`'s
+/// `Option<Resampler>`).
+///
+/// `embedded-profile` caps this to **2**, matching the stereo-only DAP
+/// (soulaudio/listener#114). This is SAFE because the resampler is built with the
+/// *source* channel count and runs before the stereo fold — but on embedded
+/// `Deck::channel_map` (also capped via `channels::MAX_CHANNELS`) declines any
+/// source wider than stereo with `ChannelMismatch` *before* a resampler is
+/// constructed, so the resampler never sees more than 2 channels. Capping this
+/// WITHOUT the `channels::MAX_CHANNELS` cap would be a multichannel regression —
+/// the two MUST stay in lockstep. Reclaims ~15 KiB of the 20 KiB history.
+#[cfg(not(feature = "embedded-profile"))]
 const MAX_CHANNELS: usize = 8;
+#[cfg(feature = "embedded-profile")]
+const MAX_CHANNELS: usize = 2;
 /// Per-channel history capacity (frames). Bounds the supported downsample factor
 /// for a given tier; construction errors if the declared ratio range needs more.
 const MAX_HISTORY: usize = 640;

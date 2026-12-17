@@ -17,6 +17,11 @@
 //! ```text
 //! cargo test -p soul-audio-core --test downmix_conformance -- --ignored --nocapture
 //! ```
+//!
+//! Not under `embedded-profile`: that profile is stereo-only and declines
+//! multichannel instead of downmixing (soulaudio/listener#114), so there is no
+//! fold to check against ffmpeg there. Matches the gated multichannel suites.
+#![cfg(not(feature = "embedded-profile"))]
 
 use std::io::Write;
 use std::process::Command;

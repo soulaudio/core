@@ -900,6 +900,11 @@ mod tests {
         b
     }
 
+    // Parses 4/5/6-channel CAF layouts; the `embedded-profile` build is stereo-only
+    // (`channels::MAX_CHANNELS = 2`, multichannel declined — soulaudio/listener#114),
+    // so the >2-channel layouts here don't apply there. The decline path stays
+    // covered by `chan_declines_rather_than_guesses` under both profiles.
+    #[cfg(not(feature = "embedded-profile"))]
     #[test]
     fn chan_parses_all_three_forms() {
         use crate::channels::speaker::*;
