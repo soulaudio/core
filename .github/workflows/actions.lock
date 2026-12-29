@@ -11,6 +11,9 @@ workflows:
     '.github/workflows/ci-codeql.yml':
         - 'actions/checkout@v7.0.1'
         - 'github/codeql-action@52cf1852265d99e9bea071b03366fc777a602909'
+    '.github/workflows/ci-guardrails.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/ci-ios.yml':
         - 'actions/checkout@v7.0.1'
         - 'swatinem/rust-cache@v2.9.3'
@@ -39,7 +42,9 @@ workflows:
     '.github/workflows/ci-windows.yml':
         - 'actions/checkout@v7.0.1'
         - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/pr-title.yml': []
+    '.github/workflows/pr-title.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'swatinem/rust-cache@v2.9.3'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'

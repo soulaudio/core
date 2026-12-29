@@ -1,4 +1,4 @@
-# lefthook.yml — git hooks for soul-audio-core.
+# lefthook.yml — git hooks for soul-audio-core (docs/guardrails/gates.md).
 #
 # Requires the lefthook binary. Install one of:
 #   go install github.com/evilmartians/lefthook@latest
@@ -8,28 +8,49 @@
 # (If you use a global `core.hooksPath` dispatcher that delegates to lefthook,
 #  don't run `lefthook install` — it would target the global dir. See README.)
 
-# Fast checks — keep commits quick. `xtask precommit` runs tree-wide `fmt` and
-# scopes `clippy` to the crates with staged changes (a shared no_std / workspace
-# change falls back to full clippy). Runs whenever Rust/Cargo files are staged.
+# Fast checks — keep commits quick. `rustfmt` formats the staged Rust files and
+# re-stages them; then `xtask precommit` runs tree-wide `fmt --check` and scopes
+# `clippy` to the crates with staged changes (a shared no_std / workspace change
+# falls back to full clippy).
 pre-commit:
+  piped: true
   commands:
+    fmt:
+      priority: 1
+      glob: "*.rs"
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
     checks:
+      priority: 2
       glob: "*.{rs,toml}"
       run: cargo xtask precommit
 
-# Commit-message policy: Conventional Commits + a clean history (no AI /
-# attribution trailers). Pure-Rust check so it behaves identically on every
-# platform — `{1}` is the path to the commit-message file git passes in.
+# Commit-message convention (ADR 0010). Pure-Rust check so it behaves
+# identically on every platform — `{1}` is the path git passes in.
 commit-msg:
   commands:
     policy:
       run: cargo xtask check-commit-msg {1}
 
-# Change-scoped gate before pushing: tree-wide `fmt` + `clippy`/tests for the
-# changed host crates. A shared no_std crate or a workspace-level change falls
-# back to the full gate (host tests + the thumbv7em cross-builds). The full gate
-# is also run in CI on the dev->main PR, which is the authoritative backstop.
+# Before pushing:
+# - gate: change-scoped `fmt` + `clippy`/build/tests for the changed host crates.
+#   A shared no_std crate or a workspace-level change falls back to the full
+#   gate (host tests + the thumbv7em cross-builds). CI is the backstop.
+# - guardrails: run on every push, docs-only included — the commit checker vs
+#   the shared vectors, ADR wiring + per-ADR tests, size limits, toolchain pin,
+#   and the agent-config check.
 pre-push:
+  piped: true
   commands:
     gate:
+      priority: 1
       run: cargo xtask verify
+    commit-vectors:
+      priority: 2
+      run: cargo xtask commit-vectors
+    adr-size-toolchain:
+      priority: 3
+      run: cargo test -p architecture-tests --test adr --test adr_0010_commit_convention --test adr_0011_agent_config --test adr_0012_size_and_toolchain
+    agent-config:
+      priority: 4
+      run: python3 scripts/guardrails/agent-config-check.py .

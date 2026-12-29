@@ -43,6 +43,13 @@ that enforcement in both directions, and a meta-test keeps the wiring honest:
    (`crates/architecture-tests/tests/adr.rs`) fails the build if that drifts: a
    cited `ADR NNNN` with no file, an Accepted ADR whose named test does not
    exist, or an Accepted ADR no test cites back.
+4. The same file also checks that line 3 of every ADR is a valid `Status`
+   line, that the index below lists every ADR, and that no architecture test
+   is empty or `#[ignore]`d.
+5. ADRs added with the repo standard (0010 onward) each have their own test
+   file, `crates/architecture-tests/tests/adr_NNNN_<topic>.rs`. ADRs 0001-0009
+   keep their topic files (`layering.rs`, `tiers.rs`, ...), named in their
+   **Enforced by** line.
 
 ## Adding or changing an ADR
 
@@ -65,3 +72,7 @@ The meta-test rejects a half-wired ADR. Superseding keeps the old file (status
 | [0006](0006-the-format-decider-accepts-every-decoded-format.md) | The format-decider accepts every format the workspace decodes | Accepted |
 | [0007](0007-dap-crates-add-no-new-panics.md) | The DAP crates add no new panicking constructs | Accepted |
 | [0008](0008-spec-docs-are-machine-checked.md) | Specification docs are machine-checked against the code | Accepted |
+| [0009](0009-crate-directories-mirror-package-names.md) | Crate directories mirror package names | Accepted |
+| [0010](0010-commits-and-pr-titles-follow-the-shared-convention.md) | Commits and PR titles follow the shared convention | Accepted |
+| [0011](0011-agent-config-lives-in-the-repo.md) | Agent config lives in the repo | Accepted |
+| [0012](0012-size-limits-and-the-toolchain-pin-are-gates.md) | Size limits and the toolchain pin are gates | Accepted |

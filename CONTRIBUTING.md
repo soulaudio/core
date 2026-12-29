@@ -30,13 +30,16 @@ The pinned toolchain is in `rust-toolchain.toml`; `rustup` installs it (and the
 
 ## Commit & PR conventions
 
-- Commit messages and **PR titles** must follow
+- Commit messages and **PR titles** follow
   [Conventional Commits](https://www.conventionalcommits.org): `feat(core): …`,
-  `fix(tags): …`, `test(core): …`, etc. CI enforces this on PR titles (the repo
-  squash-merges, so the PR title becomes the commit subject).
-- Keep history free of tool-attribution trailers - no `Co-Authored-By` for AI
-  tools, no "Generated with …" lines. A local `commit-msg` hook (via
-  [lefthook](https://github.com/evilmartians/lefthook)) enforces both rules; run
+  `fix(tags): …`, `deps: …`, etc. Header max 100 characters, PR title max 90.
+  The full rules are in [docs/guardrails/workflow.md](docs/guardrails/workflow.md).
+- The repo **squash-merges only**, so the PR title becomes the commit on `main`.
+  A trailing issue key like ` (KEY-12)` is optional; leave it out if you have none.
+- Keep history free of tool attribution - no `Co-Authored-By` for AI tools, no
+  "Generated with …" lines. Co-author lines for real people are fine.
+- A local `commit-msg` hook (via [lefthook](https://github.com/evilmartians/lefthook))
+  checks each message, and CI checks the PR title and every PR commit. Run
   `lefthook install` once after cloning.
 - One logical change per PR. Include tests. Make sure `cargo xtask verify`
   passes before opening it.

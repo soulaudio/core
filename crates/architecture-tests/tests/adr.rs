@@ -182,3 +182,106 @@ fn every_adr_is_backed_and_every_citation_resolves() {
         problems.join("\n  ")
     );
 }
+
+/// Every `NNNN-*.md` file under `docs/adr`, as (file name, text), sorted.
+fn adr_files() -> Vec<(String, String)> {
+    let dir = workspace_root().join("docs").join("adr");
+    let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("read docs/adr")
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let numbered = name.len() > 5 && name[..4].bytes().all(|b| b.is_ascii_digit());
+            (numbered && name.ends_with(".md") && &name[4..5] == "-").then(|| {
+                let text = std::fs::read_to_string(e.path()).expect("read an ADR file");
+                (name, text)
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_adr_has_a_valid_status_on_line_3() {
+    let mut problems = Vec::new();
+    for (name, text) in adr_files() {
+        let line = text.lines().nth(2).unwrap_or("").trim_end();
+        let status = line.strip_prefix("- **Status:** ").unwrap_or("");
+        let superseded = status
+            .strip_prefix("Superseded by ADR ")
+            .is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit()));
+        if !(["Proposed", "Accepted", "Deprecated"].contains(&status) || superseded) {
+            problems.push(format!("{name}: line 3 is {line:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "line 3 of an ADR must be `- **Status:** Proposed|Accepted|Deprecated|Superseded by ADR \
+         NNNN` (docs/adr/README.md):\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+#[test]
+fn the_adr_index_lists_every_adr() {
+    let readme = std::fs::read_to_string(workspace_root().join("docs/adr/README.md"))
+        .expect("docs/adr/README.md is the ADR index");
+    let files: BTreeSet<String> = adr_files().into_iter().map(|(n, _)| n).collect();
+    let mut problems: Vec<String> = files
+        .iter()
+        .filter(|f| !readme.contains(&format!("]({f})")))
+        .map(|f| format!("{f} is not linked from the index"))
+        .collect();
+    for link in readme.split("](").skip(1) {
+        let target = link.split(')').next().unwrap_or("");
+        let numbered = target.len() > 5 && target[..4].bytes().all(|b| b.is_ascii_digit());
+        if numbered && target.ends_with(".md") && !files.contains(target) {
+            problems.push(format!("the index links {target}, which does not exist"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "docs/adr/README.md must index every ADR:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+#[test]
+fn no_architecture_test_is_empty_or_ignored() {
+    let dir = workspace_root().join("crates/architecture-tests/tests");
+    let ignore_attr = concat!("#[", "ignore");
+    let mut problems = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .expect("read the tests dir")
+        .flatten()
+    {
+        let path = entry.path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if text.contains(ignore_attr) {
+            problems.push(format!("{name}: has an ignored test"));
+        }
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, l) in lines.iter().enumerate() {
+            if *l == "#[test]" {
+                let sig = lines.get(i + 1).copied().unwrap_or("");
+                let next = lines.get(i + 2).copied().unwrap_or("");
+                if sig.ends_with("{}") || (sig.ends_with('{') && next == "}") {
+                    problems.push(format!("{name}: empty test `{sig}`"));
+                }
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "architecture tests must not be empty or ignored (docs/adr/README.md):\n  {}",
+        problems.join("\n  ")
+    );
+}
