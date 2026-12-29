@@ -30,9 +30,9 @@ disagreed with the shared rule set.
 ## Consequences
 
 - One checker for hooks and CI, pure Rust, same result on every OS.
-- `commit-vectors.json` is a copy of the shared file with two example values
-  (a URL and a co-author address) replaced by `example.com` values, because
-  this repo is public. The cases and their meaning are unchanged.
+- `commit-vectors.json` is a byte-identical copy of the shared file (its
+  examples are public-safe). Never edit it here; re-copy it when the shared
+  file changes.
 - Changing the rules means changing the shared vectors first.
 
 ## Alternatives considered

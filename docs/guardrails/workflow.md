@@ -57,5 +57,5 @@ Decision: [ADR 0010](../adr/0010-commits-and-pr-titles-follow-the-shared-convent
    every header that lands on `main` (`cargo xtask check-main <before>..HEAD`).
 5. `docs/guardrails/commit-vectors.json` holds the 53 shared cases. The checker must accept
    every `valid` case and reject every `invalid` one: `cargo xtask commit-vectors` (pre-push +
-   CI) and ADR 0010's test. The file is the maintainers' shared contract with two example
-   values replaced by `example.com` ones. Do not edit the cases here.
+   CI) and ADR 0010's test. The file is a byte-identical copy of the maintainers' shared
+   contract. Do not edit it here; re-copy it when the shared file changes.
