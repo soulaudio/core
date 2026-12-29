@@ -6,7 +6,7 @@ workflows:
     '.github/workflows/cd-release.yml':
         - 'actions/checkout@v7.0.1'
         - 'anchore/sbom-action@v0.24.4'
-        - 'softprops/action-gh-release@v3.0.5'
+        - 'softprops/action-gh-release@v3.1.1'
         - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/ci-codeql.yml':
         - 'actions/checkout@v7.0.1'
@@ -76,9 +76,9 @@ dependencies:
         commit: 'sha1-23f22cd43608bae7a1f1fa2603d7314dee9538a5'
         owner_id: 67707773
         repo_id: 421101922
-    'softprops/action-gh-release@v3.0.5':
-        ref: 'v3.0.5'
-        commit: 'sha1-88b783939ccdbabad21b9a37510aed7fad5f2e60'
+    'softprops/action-gh-release@v3.1.1':
+        ref: 'v3.1.1'
+        commit: 'sha1-4b16ca36ffa01f3b44351ceb81325d21f48602d5'
         owner_id: 2242
         repo_id: 204253808
     'swatinem/rust-cache@v2.9.3':
