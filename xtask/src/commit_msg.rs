@@ -1,200 +1,392 @@
-//! Commit-message policy check, run by lefthook's `commit-msg` hook as
-//! `cargo xtask check-commit-msg <path-to-message-file>`.
+//! Commit-message and PR-title convention (`docs/guardrails/workflow.md`).
 //!
-//! Pure Rust (no grep/sh) so it behaves identically on Windows, macOS, Linux,
-//! and CI — the same reason the rest of `xtask` exists. It enforces two rules:
+//! Pure Rust (no grep/sh/python) so it behaves identically on Windows, macOS,
+//! Linux and CI — the same reason the rest of `xtask` exists. Commands:
 //!
-//! 1. **Conventional Commits** header: `type(scope)!: description`.
-//! 2. **No AI / attribution** anywhere in the message (Claude, Anthropic, a
-//!    bare "AI", or any co-author / "Generated with" trailer). Project policy:
-//!    the public history stays free of tool attribution.
+//! - `cargo xtask check-commit-msg <file>` — one message (lefthook `commit-msg`).
+//! - `cargo xtask check-pr-title <title>` — a PR title (CI). `KEY_OPTIONAL=1`
+//!   drops the trailing issue-key requirement (this public repo sets it).
+//! - `cargo xtask check-commits <range>` — every non-merge commit in a range
+//!   (CI on a PR: `origin/main..HEAD`).
+//! - `cargo xtask check-main <range>` — headers as they land on `main`.
+//! - `cargo xtask commit-vectors [file]` — self-test against the shared cases in
+//!   `docs/guardrails/commit-vectors.json`.
+//!
+//! The rules (types, scope, subject, 100-char header, 90-char PR title, no AI
+//! attribution) are the shared convention; `commit-vectors.json` is the
+//! contract every checker of that convention must pass (ADR 0010).
 
-use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Allowed Conventional Commits types.
-const TYPES: &[&str] = &[
-    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
+pub const TYPES: &[&str] = &[
+    "feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "chore", "revert", "style",
+    "deps", "release", "ops", "content", "ux", "seo",
 ];
+const MAX_HEADER: usize = 100;
+const MAX_TITLE: usize = 90;
 
-/// Substrings forbidden anywhere in the message (matched case-insensitively).
-const FORBIDDEN: &[&str] = &[
-    "claude",
-    "anthropic",
-    "co-author",
-    "coauthor",
-    "generated with",
-    "noreply@anthropic.com",
-    "\u{1F916}", // 🤖
-];
-
-/// Subject prefixes that are legitimately *not* Conventional Commits.
-const EXEMPT_PREFIXES: &[&str] = &["Merge ", "Revert ", "fixup! ", "squash! ", "amend! "];
-
-/// Entry point for `cargo xtask check-commit-msg <path>`.
-pub fn check(path: Option<String>) -> Result<(), String> {
-    let path = path.ok_or("check-commit-msg: missing commit-message file path")?;
-    let raw = fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
-    check_message(&strip_git_noise(&raw))
-}
-
-/// Drop everything git itself would drop before storing the message: the
-/// verbose-diff section after the scissors line, and comment (`#`) lines.
-fn strip_git_noise(raw: &str) -> String {
-    raw.lines()
-        .take_while(|l| !l.trim_start().starts_with("# ------------------------ >8"))
-        .filter(|l| !l.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Validate the cleaned message body. Kept separate from [`check`] so it is
-/// unit-testable without touching the filesystem.
-fn check_message(body: &str) -> Result<(), String> {
-    check_no_ai(body)?;
-    check_conventional(body)?;
-    Ok(())
-}
-
-fn check_no_ai(body: &str) -> Result<(), String> {
-    let lower = body.to_lowercase();
-    if let Some(pat) = FORBIDDEN.iter().find(|p| lower.contains(**p)) {
-        return Err(ai_error(pat));
+/// Headers git (or the hosting forge) writes itself; always valid.
+fn is_ignored(h: &str) -> bool {
+    const FIXED: &[&str] = &[
+        "Merge pull request ",
+        "Merge branch ",
+        "Merge remote-tracking branch ",
+        "Revert \"",
+        "fixup! ",
+        "squash! ",
+        "amend! ",
+    ];
+    if FIXED.iter().any(|p| h.starts_with(p)) {
+        return true;
     }
-    // A standalone "ai" token — without false-positiving "AIFF", "detail",
-    // "chain", etc. (those are single alphanumeric tokens, not equal to "ai").
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok == "ai")
-    {
-        return Err(ai_error("ai"));
+    // `Merge <sha> into ...`
+    if let Some(rest) = h.strip_prefix("Merge ") {
+        let hex = rest.chars().take_while(char::is_ascii_hexdigit).count();
+        return hex >= 7
+            && rest[hex..].starts_with(" into ")
+            && rest[..hex] == rest[..hex].to_lowercase();
     }
-    Ok(())
+    false
 }
 
-fn ai_error(pat: &str) -> String {
-    format!(
-        "commit message contains a forbidden reference ({pat:?}).\n\
-         Project policy: the history must not mention Claude, Anthropic, AI, or any\n\
-         co-author / \"Generated with\" trailer. Remove that text and commit again."
-    )
-}
-
-fn check_conventional(body: &str) -> Result<(), String> {
-    let subject = body
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .ok_or("commit message is empty")?
-        .trim();
-
-    if EXEMPT_PREFIXES.iter().any(|p| subject.starts_with(p)) {
-        return Ok(());
+/// Why `h` is not a valid header, or `None`.
+pub fn header_error(h: &str) -> Option<String> {
+    let Some((prefix, subject)) = h.split_once(": ") else {
+        return Some("header is not '<type>(<scope>): <subject>'".into());
+    };
+    let shape = || Some("header is not '<type>(<scope>): <subject>'".to_string());
+    if subject.is_empty() || subject.starts_with(char::is_whitespace) {
+        return shape();
     }
-
-    parse_header(subject).map_err(|e| {
-        format!(
-            "commit subject is not a valid Conventional Commit:\n  {subject:?}\n  -> {e}\n\n\
-             Expected:  <type>(<scope>)!: <description>\n\
-             Types:     {}\n\
-             Examples:  feat(core): add WavPack seeking\n           \
-             fix(tags): correct ID3v2.4 size semantics\n           \
-             refactor(engine)!: drop the legacy cursor API",
-            TYPES.join(", ")
-        )
-    })
-}
-
-/// Parse `type(scope)!: description`, erroring with a specific reason.
-fn parse_header(subject: &str) -> Result<(), String> {
-    let (prefix, desc) = subject
-        .split_once(": ")
-        .ok_or("missing the \"<type>: \" prefix (a colon followed by a space)")?;
-    if desc.trim().is_empty() {
-        return Err("the description after the colon is empty".into());
-    }
-
-    // An optional trailing "!" marks a breaking change.
     let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
-
-    let type_ = match prefix.find('(') {
-        Some(open) => {
-            if !prefix.ends_with(')') {
-                return Err("the scope must be wrapped in parentheses, e.g. feat(core):".into());
+    let ty = match prefix.split_once('(') {
+        Some((ty, scope)) => {
+            let Some(scope) = scope.strip_suffix(')') else {
+                return shape();
+            };
+            let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/,-".contains(c);
+            if scope.is_empty() || !scope.chars().all(ok) {
+                return shape();
             }
-            if prefix[open + 1..prefix.len() - 1].trim().is_empty() {
-                return Err("the scope parentheses are empty".into());
-            }
-            &prefix[..open]
+            ty
         }
         None => prefix,
     };
+    if ty.is_empty() || !ty.chars().all(|c| c.is_ascii_lowercase()) {
+        return shape();
+    }
+    if !TYPES.contains(&ty) {
+        return Some(format!("type '{ty}' is not one of: {}", TYPES.join(" ")));
+    }
+    if subject.ends_with('.') {
+        return Some("subject ends with a period".into());
+    }
+    if subject.to_uppercase() == subject && subject.chars().any(|c| c.is_ascii_uppercase()) {
+        return Some("subject is all upper case".into());
+    }
+    let n = h.chars().count();
+    if n > MAX_HEADER {
+        return Some(format!("header is {n} characters (max {MAX_HEADER})"));
+    }
+    None
+}
 
-    if !TYPES.contains(&type_) {
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `needle` occurs in `hay` with a word boundary on both sides.
+fn has_word(hay: &str, needle: &str) -> bool {
+    hay.match_indices(needle).any(|(i, m)| {
+        let before = hay[..i].chars().next_back().is_none_or(|c| !is_word(c));
+        let after = hay[i + m.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word(c));
+        before && after
+    })
+}
+
+/// An AI `Co-Authored-By` trailer or a "Generated with/by <tool>" line.
+fn has_ai_attribution(body: &str) -> bool {
+    const COAUTHORS: &[&str] = &[
+        "claude",
+        "anthropic",
+        "codex",
+        "openai",
+        "gpt",
+        "chatgpt",
+        "copilot",
+        "gemini",
+        "ai assistant",
+        "multica",
+    ];
+    const TOOLS: &[&str] = &["claude", "codex", "chatgpt", "gpt", "copilot"];
+    body.lines().map(str::to_lowercase).any(|l| {
+        if let Some(rest) = l.strip_prefix("co-authored-by:") {
+            if COAUTHORS.iter().any(|w| has_word(rest, w)) {
+                return true;
+            }
+        }
+        ["generated with ", "generated by "].iter().any(|g| {
+            l.match_indices(g).any(|(i, m)| {
+                let rest = &l[i + m.len()..];
+                TOOLS.iter().any(|t| rest.contains(t))
+                    || rest
+                        .match_indices("ai")
+                        .any(|(j, _)| rest[j + 2..].chars().next().is_none_or(|c| !is_word(c)))
+            })
+        })
+    })
+}
+
+/// Why a full commit message is invalid, or `None`.
+pub fn commit_error(msg: &str) -> Option<String> {
+    let msg = msg.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = msg
+        .split('\n')
+        .take_while(|l| !l.trim_start().starts_with("# ------------------------ >8"))
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let Some(&head) = lines.first() else {
+        return Some("empty message".into());
+    };
+    if is_ignored(head) {
+        return None;
+    }
+    if let Some(e) = header_error(head) {
+        return Some(e);
+    }
+    if lines.len() > 1 && !lines[1].trim().is_empty() {
+        return Some("no blank line between the header and the body".into());
+    }
+    if has_ai_attribution(&lines[1..].join("\n")) {
+        return Some("AI attribution (Co-Authored-By / Generated with) is not allowed".into());
+    }
+    None
+}
+
+/// The title ends with ` (KEY-1)` or ` (KEY-1, KEY-2)`.
+fn ends_with_keys(t: &str) -> bool {
+    let Some(inner) = t
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))
+        .map(|(_, k)| k)
+    else {
+        return false;
+    };
+    inner.split(", ").all(|k| {
+        let Some((p, n)) = k.split_once('-') else {
+            return false;
+        };
+        let mut pc = p.chars();
+        pc.next().is_some_and(|c| c.is_ascii_uppercase())
+            && (2..=10).contains(&p.len())
+            && pc.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Why a PR title is invalid, or `None`. `key_optional` drops the key rule.
+pub fn pr_title_error(t: &str, key_optional: bool) -> Option<String> {
+    let n = t.chars().count();
+    if n > MAX_TITLE {
+        return Some(format!("PR title is {n} characters (max {MAX_TITLE})"));
+    }
+    if !key_optional && !ends_with_keys(t) {
+        return Some(
+            "PR title must end with the issue key in parentheses, e.g. ' (KEY-12)'".into(),
+        );
+    }
+    header_error(t)
+}
+
+/// Why a header as it lands on `main` (`<title> (#<n>)`) is invalid, or `None`.
+pub fn main_error(h: &str) -> Option<String> {
+    if is_ignored(h) {
+        return None;
+    }
+    let stripped = h
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (#"))
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map_or(h, |(head, _)| head);
+    header_error(stripped)
+}
+
+/// Run every shared case; returns `(passed, total)` and the failures.
+pub fn run_vectors(path: &Path) -> Result<(usize, usize, Vec<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path:?}: {e}"))?;
+    let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let (mut total, mut fails) = (0, Vec::new());
+    for section in ["commit", "pr_title", "main_commit"] {
+        let check = |v: &str| match section {
+            "commit" => commit_error(v),
+            "pr_title" => pr_title_error(v, false),
+            _ => main_error(v),
+        };
+        let s = &data[section];
+        for v in s["valid"].as_array().ok_or("missing valid list")? {
+            let v = v.as_str().ok_or("valid case is not a string")?;
+            total += 1;
+            if let Some(e) = check(v) {
+                fails.push(format!("{section} valid rejected: {v:?}: {e}"));
+            }
+        }
+        for v in s["invalid"].as_array().ok_or("missing invalid list")? {
+            let v = v[0].as_str().ok_or("invalid case is not [msg, why]")?;
+            total += 1;
+            if check(v).is_none() {
+                fails.push(format!("{section} invalid accepted: {v:?}"));
+            }
+        }
+    }
+    Ok((total - fails.len(), total, fails))
+}
+
+/// `docs/guardrails/commit-vectors.json`, found from this crate or the caller's.
+pub fn default_vectors() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|a| a.join("docs/guardrails/commit-vectors.json"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("docs/guardrails/commit-vectors.json"))
+}
+
+fn git(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
         return Err(format!(
-            "\"{type_}\" is not an allowed type ({})",
-            TYPES.join(", ")
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Check each commit in `range` with `check`; `merges` includes merge commits.
+fn check_range(range: &str, merges: bool, check: fn(&str) -> Option<String>) -> Result<(), String> {
+    let mut args = vec!["rev-list"];
+    if !merges {
+        args.push("--no-merges");
+    }
+    args.push(range);
+    let shas = git(&args)?;
+    let shas: Vec<&str> = shas.split_whitespace().collect();
+    let mut bad = 0;
+    for sha in &shas {
+        let msg = git(&["log", "-1", "--format=%B", sha])?;
+        let input = if merges {
+            msg.lines().next().unwrap_or("").to_string()
+        } else {
+            msg.clone()
+        };
+        if let Some(e) = check(&input) {
+            bad += 1;
+            eprintln!("{} {}: {e}", &sha[..9], msg.lines().next().unwrap_or(""));
+        }
+    }
+    println!("commits: {}/{} ok", shas.len() - bad, shas.len());
+    if bad == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{bad} commit(s) break the convention (docs/guardrails/workflow.md)"
+        ))
+    }
+}
+
+fn fail(kind: &str, e: String) -> Result<(), String> {
+    Err(format!("{kind}: {e}\n  -> docs/guardrails/workflow.md"))
+}
+
+/// Dispatch for the xtask commands listed in the module doc.
+pub fn cli(cmd: &str, arg: Option<String>) -> Result<(), String> {
+    match cmd {
+        "check-commit-msg" => {
+            let path = arg.ok_or("check-commit-msg: missing commit-message file path")?;
+            let raw = std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
+            commit_error(&raw).map_or(Ok(()), |e| fail("commit", e))
+        }
+        "check-pr-title" => {
+            let title = arg.ok_or("check-pr-title: missing title")?;
+            let optional = std::env::var("KEY_OPTIONAL").is_ok_and(|v| v == "1");
+            pr_title_error(&title, optional).map_or(Ok(()), |e| fail("pr-title", e))
+        }
+        "check-commits" => check_range(
+            &arg.ok_or("check-commits: missing range")?,
+            false,
+            commit_error,
+        ),
+        "check-main" => check_range(&arg.ok_or("check-main: missing range")?, true, main_error),
+        "commit-vectors" => {
+            let path = arg.map_or_else(default_vectors, PathBuf::from);
+            let (ok, total, fails) = run_vectors(&path)?;
+            fails.iter().for_each(|f| println!("FAIL {f}"));
+            println!("vectors: {ok}/{total} ok");
+            if fails.is_empty() {
+                Ok(())
+            } else {
+                Err("commit vectors failed".into())
+            }
+        }
+        _ => Err(format!("unknown convention command {cmd:?}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_message;
+    use super::*;
+
+    /// The shared contract: every valid case accepted, every invalid rejected.
+    #[test]
+    fn every_shared_commit_vector_passes() {
+        let (ok, total, fails) = run_vectors(&default_vectors()).expect("read the vectors");
+        assert!(
+            fails.is_empty(),
+            "commit vectors: {ok}/{total}\n{}",
+            fails.join("\n")
+        );
+        assert_eq!(total, 53, "the shared vectors file has 53 cases");
+    }
 
     #[test]
-    fn accepts_valid_headers() {
+    fn repo_specific_headers_stay_valid() {
         for ok in [
-            "feat(core): add WavPack seeking",
-            "fix: handle empty input",
-            "refactor(engine)!: drop the legacy cursor API",
-            "test(core): real-music fixtures across all codecs (#99)",
-            "feat(core): AIFF / AIFF-C container support", // "AIFF" must not trip the "ai" rule
-            "docs: explain the detail of the chain",       // "detail"/"chain" must not trip "ai"
+            "feat(core): AIFF / AIFF-C container support",
+            "perf(embedded-profile): cap the audio pipeline to stereo (−93 KiB on the DAP)",
+            "feat(index): per-track composer and comment (.soulidx v12) (#270)",
         ] {
-            assert!(check_message(ok).is_ok(), "should accept: {ok:?}");
+            assert_eq!(main_error(ok), None, "{ok}");
         }
     }
 
     #[test]
-    fn rejects_bad_headers() {
-        for bad in [
-            "add a thing",          // no type
-            "feat - add a thing",   // no colon-space
-            "wip(core): something", // bad type
-            "feat(): empty scope",  // empty scope
-            "feat(core): ",         // empty description
-        ] {
-            assert!(check_message(bad).is_err(), "should reject: {bad:?}");
-        }
+    fn the_key_is_optional_only_when_asked() {
+        let t = "chore(agents): adopt the shared repo standard";
+        assert!(pr_title_error(t, false).is_some());
+        assert_eq!(pr_title_error(t, true), None);
     }
 
     #[test]
-    fn rejects_ai_attribution() {
-        for bad in [
-            "feat: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
-            "fix: y\n\n\u{1F916} Generated with Claude Code",
-            "feat: add ai inference",
-            "chore: bump anthropic sdk",
-        ] {
-            assert!(check_message(bad).is_err(), "should reject: {bad:?}");
-        }
+    fn git_comment_and_scissors_lines_are_dropped() {
+        let raw = "feat(core): real subject\n\n# Please enter\n# ------------------------ >8\nCo-Authored-By: Claude";
+        assert_eq!(commit_error(raw), None);
     }
 
     #[test]
-    fn exempts_merge_and_revert() {
-        assert!(check_message("Merge branch 'main' into feature").is_ok());
-        assert!(check_message("Revert \"feat: something\"").is_ok());
-    }
-
-    #[test]
-    fn missing_path_errors() {
-        assert!(super::check(None).is_err());
-    }
-
-    #[test]
-    fn strips_comment_lines() {
-        // git-supplied comment lines must be dropped, not validated or scanned.
-        let raw = "feat(core): real subject\n\n# Please enter the commit message\n# anthropic";
-        assert!(check_message(&super::strip_git_noise(raw)).is_ok());
+    fn missing_arguments_error() {
+        assert!(cli("check-commit-msg", None).is_err());
+        assert!(cli("check-pr-title", None).is_err());
     }
 }

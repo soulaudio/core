@@ -19,7 +19,7 @@ mod sbr_tables;
 mod silk_tables;
 mod vorbis_tables;
 
-const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|bench-check|check-commit-msg <file>|gen-resample-tables|gen-convolve-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
+const USAGE: &str = "usage: cargo xtask <verify|ci|precommit|qa-audio|real-lib-check|bench-check|check-commit-msg <file>|check-pr-title <title>|check-commits <range>|check-main <range>|commit-vectors [file]|gen-resample-tables|gen-convolve-tables|gen-filterbank-tables|gen-sbr-tables|gen-ps-tables|gen-vorbis-tables|gen-opus-tables|gen-silk-tables>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -43,7 +43,8 @@ fn main() {
         ]),
         // Release benches vs the v9 budgets (spec §5); its own CI job, never part of `ci`.
         "bench-check" => bench_check::run(),
-        "check-commit-msg" => commit_msg::check(std::env::args().nth(2)),
+        "check-commit-msg" | "check-pr-title" | "check-commits" | "check-main"
+        | "commit-vectors" => commit_msg::cli(&cmd, std::env::args().nth(2)),
         "gen-resample-tables" => resample_tables::run(),
         "check-resample-tables" => resample_tables::check(),
         "gen-convolve-tables" => convolve_tables::run(),

@@ -1,0 +1,7 @@
+# What a machine needs for this repo's agent setup (docs/guardrails/agent-config.md).
+# No .mcp.json and no skills: the programs are the ones the git hooks, the guardrail checks
+# and the rust-analyzer LSP plugin call. rustup installs the pinned toolchain from
+# rust-toolchain.toml on first use.
+programs: [git, cargo, rustup, rust-analyzer, rustfmt, python3, lefthook]
+env: []             # no ${VAR} without a default: there is no .mcp.json
+capabilities: [lsp] # rust-analyzer-lsp is installed by the node setup's lsp capability

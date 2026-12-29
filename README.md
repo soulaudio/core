@@ -313,8 +313,11 @@ gapless WAV→FLAC queue. Needs the `playback` feature (pulled in automatically)
 See `testdata/README.md`.
 
 Git hooks (via [lefthook](https://github.com/evilmartians/lefthook)): pre-commit
-runs fmt + clippy on staged files; pre-push runs the full `cargo xtask verify`.
-Install the lefthook binary and run `lefthook install` once.
+formats and lints staged files; commit-msg checks the commit convention; pre-push
+runs `cargo xtask verify` plus the guardrail checks (ADR tests, size limits,
+toolchain pin, agent config). Install the lefthook binary and run `lefthook install`
+once. Working rules for contributors and coding agents: [AGENTS.md](AGENTS.md) and
+[docs/guardrails/](docs/guardrails/).
 
 The STM32 build is enforced at five layers (toolchain target auto-install →
 compile-time no_std gate → runtime no-alloc proof → dependency-layering test →
